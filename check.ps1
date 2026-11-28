@@ -313,7 +313,7 @@ if (-not $browser) {
 
   Step "守門員 fake-cold／fake-highlight／fake-pending"
   # fake-pending：1.5.0 卡在待同步自動重整（只有待同步才重整、App 寫入和使用者操作時不重整、
-  # 重整前後的報告）。門檻在測試頁縮短成 3 秒，正式值不動。
+  # 重整前後的報告）。門檻在測試頁縮短成 3 秒，正式值不動。brief／connecting 也驗 1.6.0 的 syncedAt／pushedAt。
   foreach ($page in @("fake-cold.html?mode=stuck", "fake-cold.html?mode=ok", "fake-cold.html?mode=stuck&nostorage=1", "fake-cold.html?mode=ok&nostorage=1",
                       "fake-highlight.html?auto=1",
                       "fake-pending.html?mode=pending", "fake-pending.html?mode=connecting", "fake-pending.html?mode=ignoredom",

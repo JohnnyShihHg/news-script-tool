@@ -43,6 +43,10 @@ const {
   writeParts,
   unknownReviewTargets,
   vanishedWrites,
+  noteWriteTimes,
+  confirmSynced,
+  holdDeleted,
+  matchLabelOf,
   reopenForRewrite,
   stuckReasons,
   heldReasonLine,
@@ -409,11 +413,7 @@ function cardHtml(item) {
   const titleDiff = renderDiff(fields.raw_title, fields.raw_title !== undefined ? item.title : "");
   const bodyDiff = renderDiff(fields.raw_body, fields.raw_body !== undefined ? item.body : "");
   const hasDiff = !!(fields.raw_title || fields.raw_body);
-  const matchLabel = item.alreadyInDoc
-    ? "已在文件中"
-    : item.prelisted
-      ? "預列(X)"
-      : { to_cut: "待處理", keep_refresh: "要重貼", removed: "已剔除" }[item.matchStatus];
+  const matchLabel = matchLabelOf(item);
   const matchClass = item.alreadyInDoc ? "removed" : item.matchStatus;
   // The 編輯備註 marker only ever showed up in the output text, so a 勿上網 story was
   // indistinguishable from any other card on screen. Show it where the call is made.
@@ -922,6 +922,14 @@ let guardWaitLogged = false;
 /** 工具寫過、文件裡連續找不到的次數（v0.3.32）：key → 次數。 */
 let vanishStreaks = new Map();
 const VANISH_ROUNDS = 3;
+/**
+ * 被人刪掉不重寫（v0.3.55，logic.js confirmSynced／vanishedWrites）：寫入時間、已確認推上伺服器的、
+ * 判成被刪除的 key，和被刪除的 slug。只在記憶體：重開 App 後 writtenKeys 也是空的，之前寫的稿
+ * 消失既不重寫也不判刪除（跟以前一樣），被刪除的 slug 要靠文件比對 —— 不在文件裡就當待處理。
+ */
+const writeSync = { writtenAt: new Map(), synced: new Set(), deleted: new Set(), deletedSlugs: new Set() };
+/** 守門員 1.6.0 最近一次回報的同步時間（毫秒）：{ syncedAt, pushedAt }。 */
+let guardSync = { syncedAt: 0, pushedAt: 0 };
 let prelistDoneFor = "";
 /** 這次寫入有讀預列清單的播出日；寫入成功才記成「補過」（prelistDoneAfterWrite）。 */
 let prelistAttemptFor = "";
@@ -992,7 +1000,8 @@ async function writeBackToCollab() {
   // Two independent duplicate guards, because each covers a hole the other leaves:
   // the doc comparison can be stale or skipped, while the session record cannot see
   // entries a colleague added from another machine.
-  const already = outgoing.filter((i) => writtenSlugs.has(slugOf(i)) || i.alreadyInDoc);
+  // 被刪除的稿（v0.3.55）文件裡已經沒有了，手動補寫不用再問「已經在文件裡」。
+  const already = outgoing.filter((i) => (writtenSlugs.has(slugOf(i)) && !i.deletedFromDoc) || i.alreadyInDoc);
   if (already.length > 0) {
     const ok = window.confirm(
       `⚠ 這 ${already.length} 則稿件已經在協作文件裡了：\n\n` +
@@ -1045,6 +1054,8 @@ async function writeBackToCollab() {
     // 寫過了：跟自動寫入記一樣的東西（v0.3.44），卡片改成「已在文件、不勾選」。
     // 「上一則寫到哪一節」不動：手動可以任意勾不同節次的稿，拿來推進會讓中間節次的分隔線被跳過。
     recordAutoWrite(outgoing, { writtenKeys, writtenSlugs, writtenStories, writtenPrints }, slugOf);
+    // 手動補寫被刪除的稿：「被刪除」作廢，重新確認同步（v0.3.55）。
+    noteWriteTimes(outgoing, Date.now(), writeSync, slugOf);
     saveWriteSession();
     if (res.message) noteWriteForStatusBar(outgoing.length);
     status.textContent = `✅ ${msg}`;
@@ -1106,17 +1117,19 @@ async function restoreWriteSessionOnce(meta) {
   for (const s of r.closed) closedShows.add(s);
   for (const [show, text] of r.programs) programDividers.set(show, text);
   for (const p of r.prints) writtenPrints.add(p);
+  for (const s of r.deleted) writeSync.deletedSlugs.add(s);
   logDecision(
     `[接續寫入] 上一則寫到 ${r.lastShow || "（無）"}｜已收尾 ${r.closed.join("、") || "（無）"}` +
       (r.programs.length ? `｜節目分隔線 ${r.programs.map(([s, t]) => `${s}→${t}`).join("、")}` : "") +
-      `｜寫過 ${r.prints.length} 則`
+      `｜寫過 ${r.prints.length} 則` +
+      (r.deleted.length ? `｜被刪除不重寫 ${r.deleted.join("、")}` : "")
   );
 }
 
 function saveWriteSession() {
   if (!writeSessionDay) return;
   const json = JSON.stringify(
-    writeSessionSnapshot(writeSessionDay, lastWrittenShow, closedShows, programDividers, writtenPrints)
+    writeSessionSnapshot(writeSessionDay, lastWrittenShow, closedShows, programDividers, writtenPrints, writeSync.deletedSlugs)
   );
   if (json === lastSavedWriteSession) return;
   lastSavedWriteSession = json;
@@ -1283,7 +1296,11 @@ async function inewsRound() {
       lastWrittenShow = meta.resumed_show;
     }
     // 換了播出日：昨天寫過的指紋不算（同一節同一個 slug 隔天重播要照常寫）。
-    if (meta.day && writeSessionDay && meta.day !== writeSessionDay) writtenPrints.clear();
+    // 被刪除的 slug（v0.3.55）也只算當天。
+    if (meta.day && writeSessionDay && meta.day !== writeSessionDay) {
+      writtenPrints.clear();
+      writeSync.deletedSlugs.clear();
+    }
     writeSessionDay = meta.day ?? writeSessionDay;
     saveWriteSession();
     const { added, changed } = diffInewsVersions(inewsVersions, meta.stories);
@@ -1347,13 +1364,14 @@ for (const type of ["mousedown", "keydown", "wheel", "input", "touchstart"]) {
 async function operatingPause() {
   const now = Date.now();
   let busy = reviewing !== null || now - lastMainActivityAt < PAUSE_IDLE_MS;
-  if (!busy) {
-    try {
-      const idle = await invoke("collab_idle_seconds");
-      busy = idle != null && idle * 1000 < PAUSE_IDLE_MS;
-    } catch {
-      /* 問不到協作視窗就當作沒在操作 */
-    }
+  // 每輪都問一次：主視窗在操作時也要更新守門員的同步時間（v0.3.55，被刪除不重寫要用）。
+  try {
+    const r = await invoke("collab_idle_seconds");
+    if (r?.syncedAt || r?.pushedAt) guardSync = { syncedAt: r.syncedAt ?? 0, pushedAt: r.pushedAt ?? 0 };
+    if (!busy) busy = r?.idle != null && r.idle * 1000 < PAUSE_IDLE_MS;
+  } catch (err) {
+    // 問不到協作視窗就當作沒在操作（跟以前一樣）。
+    console.warn("問不到協作視窗的操作狀態", err);
   }
   if (!busy) {
     if (pausedSince) logDecision("[恢復] 使用者停止操作，恢復自動比對與寫入");
@@ -1431,9 +1449,25 @@ async function runInewsPipeline() {
   }
 
   // 1b. 工具寫過、文件裡卻連續找不到的稿：放行重寫（v0.3.32）。文件還沒讀好或剛大量變動時不算。
+  // 已經推上伺服器（守門員看到推送後「已同步」）才消失的，當作有人刪掉，不重寫（v0.3.55）。
   if (collabDocReady && bulkHoldSeconds === 0) {
-    const v = vanishedWrites(items, writtenKeys, vanishStreaks, VANISH_ROUNDS);
+    confirmSynced(items, writeSync, guardSync);
+    const v = vanishedWrites(items, writtenKeys, vanishStreaks, VANISH_ROUNDS, { ...writeSync, slugOf });
     vanishStreaks = v.streaks;
+    for (const key of v.deleted) {
+      const item = items.find((i) => writtenKey(i) === key);
+      writeSync.deleted.add(key);
+      if (item) {
+        writeSync.deletedSlugs.add(slugOf(item));
+        item.deletedFromDoc = true;
+        item.included = false;
+      }
+      logDecision(
+        `[被刪除] ${item ? slugOf(item) : key}：工具寫過、也已經同步到協作工具，之後從文件消失 ${VANISH_ROUNDS} 次比對，` +
+          `當作有人刪除，不重寫（要補寫請勾選後手動寫入，或在文件那一行加「抓新」）`
+      );
+    }
+    if (v.deleted.length) saveWriteSession();
     for (const key of v.release) {
       const item = items.find((i) => writtenKey(i) === key);
       // 版本 key、指紋、slug｜版本全部拿掉（v0.3.45），不然寫入前會被當成寫過、默默濾掉。
@@ -1651,6 +1685,7 @@ async function writeInewsItems(ready) {
     prelistDoneFor = prelistDoneAfterWrite(prelistDoneFor, prelistAttemptFor, true);
     // 記下寫過的，卡片改成「已在文件、不勾選」：下一輪比對也會得到同樣的結果。
     recordAutoWrite(written, { writtenKeys, writtenSlugs, writtenStories, writtenPrints }, slugOf);
+    noteWriteTimes(written, Date.now(), writeSync, slugOf);
     lastWrittenShow = lastShow;
     saveWriteSession();
     noteWriteForStatusBar(written.length);
@@ -2013,9 +2048,7 @@ async function loadSearchHit(hit, btn) {
 function cardStateOf(slug) {
   const card = items.find((i) => slugOf(i) === slug);
   if (!card) return "—";
-  if (card.alreadyInDoc) return "已在文件中";
-  if (card.prelisted) return "預列(X)";
-  return { to_cut: "待處理", keep_refresh: "要重貼", removed: "已剔除" }[card.matchStatus] ?? "有卡片（還沒比對）";
+  return matchLabelOf(card) ?? "有卡片（還沒比對）";
 }
 
 el("rundownSearchBtn")?.addEventListener("click", openRundownSearch);
@@ -2201,6 +2234,8 @@ async function compareWithCollabDoc({ silent = false } = {}) {
       // to do", and BS stories are not part of that unless someone rescues one.
       if (isOutputBucket(item.bucket) || item.included) matched.push(r);
     }
+    // 被人刪掉的 slug（v0.3.55）：換了 key 或版本、重開 App 後也不自動寫，卡片標「被刪除」。
+    holdDeleted(targets, writeSync.deletedSlugs, slugOf);
     const { toCut, keepRefresh, removed, alreadyIn } = summarizeMatches(matched);
     hasCompared = true;
     const autoUnticked = removed + alreadyIn;

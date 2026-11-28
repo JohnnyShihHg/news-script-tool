@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      1.5.0
+// @version      1.6.0
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去。只讀不改文件內容。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -61,7 +61,10 @@
   if (window.__collabGuardConfig) Object.assign(CONFIG, window.__collabGuardConfig);
 
   // 給 App 看的狀態（1.4.0）：開頁補讀完成之前，App 不比對、不寫入。
-  const publicState = { version: "1.5.0", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null };
+  // 1.6.0：syncedAt＝最後一次看到頁面寫「已同步」（而且沒有收不到別人內容）的時間，
+  // pushedAt＝最後一次推送成功的時間（毫秒）。App 用來判斷自己寫的稿有沒有真的推上伺服器：
+  // 推上去之後才從文件消失的，是有人刪掉的，不再自動重寫（使用者 11/28 決定）。
+  const publicState = { version: "1.6.0", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -397,6 +400,8 @@
     } else {
       state.stuckSince = 0;
     }
+    // 1.6.0：給 App 判斷「寫進去的稿推上伺服器了沒」。只認「已同步」，同步中／待同步都不算。
+    if (/^已同步/.test(pageStatus) && !receiveStalled) publicState.syncedAt = Date.now();
     // 自動重整只看「待同步」（1.5.0）：改動卡在本機沒推上去，重整才救得回來。
     if (/待同步/.test(pageStatus)) {
       if (!state.pushStuckSince) state.pushStuckSince = Date.now();
@@ -470,7 +475,10 @@
       (res) => {
         if (isSync) {
           if (res.ok) {
-            if (isWrite) state.lastPushAt = Date.now();
+            if (isWrite) {
+              state.lastPushAt = Date.now();
+              publicState.pushedAt = state.lastPushAt;
+            }
             else {
               state.lastPullAt = Date.now();
               // 另外讀一份副本看收到什麼；頁面自己讀的那份不受影響。

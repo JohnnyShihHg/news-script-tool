@@ -974,7 +974,8 @@ test("after a restart the swept show with a program divider becomes the show bei
 test("the write progress is saved and restored across a restart (v0.3.38)", () => {
   const programs = new Map([["2000", "==== 22 關鍵時刻 ===="]]);
   const saved = JSON.parse(JSON.stringify(L.writeSessionSnapshot("1119", "2000", new Set(["1800", "2000"]), programs)));
-  assert.deepEqual(saved, { version: 1, day: "1119", lastShow: "2000", closed: ["1800", "2000"], programs: { 2000: "==== 22 關鍵時刻 ====" }, prints: [] });
+  // v0.3.55 多了 deleted（被人刪掉不重寫的 slug）。
+  assert.deepEqual(saved, { version: 1, day: "1119", lastShow: "2000", closed: ["1800", "2000"], programs: { 2000: "==== 22 關鍵時刻 ====" }, prints: [], deleted: [] });
   const r = L.restoreWriteSession(saved, { day: "1119", show: "2200", previous_show: "2000" });
   assert.equal(r.lastShow, "2000");
   assert.deepEqual(r.closed, ["1800", "2000"]);
@@ -1797,4 +1798,98 @@ test("row look: ready-to-write gets the arrow and matches the funnel, written is
   // 準備寫入（有箭頭）的數量＝漏斗的「N 則寫入」。
   const all = [out, inDoc, marked, refresh, rescued, filtered, unknown, unticked];
   assert.equal(all.filter((i) => L.rowTone(i) === "out").length, L.computeFunnel(all).outgoing);
+});
+
+// v0.3.55（使用者 11/28）：11/22 專麗文挺宗憲1600 有人刪了三次、工具三次寫回去。已經推上伺服器才消失的
+// 當作有人刪掉，不重寫；從沒推上去就消失的（11/17 淑麗報氣象，同步弄丟）照舊重寫。
+test("a write that vanishes after it synced is treated as deleted, not rewritten (v0.3.55)", () => {
+  const cards = L.inewsItemsFromSummary(inewsSummary("1600", [
+    { slug: "有人刪掉1600", key: "D:1", version: "v1" },
+    { slug: "同步弄丟1600", key: "D:2", version: "v1" },
+  ]));
+  const written = new Set(["D:1|v1", "D:2|v1"]);
+  const sync = { writtenAt: new Map(), synced: new Set(), deleted: new Set(), deletedSlugs: new Set() };
+  L.noteWriteTimes(cards, 1_000_000, sync, appSlugOf);
+  // 寫完那一輪：兩則都在文件裡。D:1 之後推送成功、又看到已同步；D:2 一直沒推上去。
+  for (const c of cards) {
+    c.matchStatus = "in_doc";
+    c.matchedLine = `${appSlugOf(c)} SOT 16:10:00`;
+  }
+  assert.deepEqual(L.confirmSynced(cards, sync, { syncedAt: 1_000_500, pushedAt: 0 }), []); // 舊守門員或還沒推送：不確認
+  assert.deepEqual(L.confirmSynced(cards, sync, { syncedAt: 1_002_000, pushedAt: 1_001_000 }), []); // 推送後「已同步」不到 3 秒
+  assert.deepEqual(L.confirmSynced(cards, sync, { syncedAt: 1_004_000, pushedAt: 1_001_000 }), ["D:1|v1", "D:2|v1"]);
+  sync.synced.delete("D:2|v1"); // D:2 當作從沒確認過（同步弄丟的情境）
+  // 之後兩則都從文件消失 3 輪。
+  for (const c of cards) {
+    c.matchStatus = "to_cut";
+    c.matchedLine = null;
+  }
+  let r = { streaks: new Map() };
+  for (let n = 0; n < 3; n++) r = L.vanishedWrites(cards, written, r.streaks, 3, { ...sync, slugOf: appSlugOf });
+  assert.deepEqual(r.deleted, ["D:1|v1"]);
+  assert.deepEqual(r.release, ["D:2|v1"]);
+  // 判成刪除之後不再計數、不再判一次。
+  sync.deleted.add("D:1|v1");
+  sync.deletedSlugs.add("有人刪掉1600");
+  r = L.vanishedWrites(cards, written, new Map([["D:1|v1", 2]]), 3, { ...sync, slugOf: appSlugOf });
+  assert.deepEqual(r.deleted, []);
+  assert.equal(r.streaks.has("D:1|v1"), false);
+  // 沒帶 sync（舊呼叫）照舊重寫。
+  assert.deepEqual(L.vanishedWrites(cards, written, new Map([["D:1|v1", 2]]), 3).release, ["D:1|v1"]);
+});
+
+test("a write is only confirmed once the line is in the doc (v0.3.55)", () => {
+  const [card] = L.inewsItemsFromSummary(inewsSummary("1600", [{ slug: "還沒出現1600", key: "C:1", version: "v1" }]));
+  const sync = { writtenAt: new Map(), synced: new Set(), deleted: new Set(), deletedSlugs: new Set() };
+  L.noteWriteTimes([card], 1_000_000, sync, appSlugOf);
+  card.matchStatus = "to_cut";
+  card.matchedLine = null;
+  assert.deepEqual(L.confirmSynced([card], sync, { syncedAt: 1_009_000, pushedAt: 1_001_000 }), []);
+  // 推送時間早於寫入（推的是前一次的東西）也不算。
+  card.matchStatus = "in_doc";
+  card.matchedLine = "還沒出現1600 SOT 16:00:00";
+  assert.deepEqual(L.confirmSynced([card], sync, { syncedAt: 1_009_000, pushedAt: 999_000 }), []);
+  assert.deepEqual(L.confirmSynced([card], sync, { syncedAt: 1_009_000, pushedAt: 1_001_000 }), ["C:1|v1"]);
+});
+
+test("a deleted slug stays unwritten under a new key, a restart, until someone writes it by hand (v0.3.55)", () => {
+  const sync = { writtenAt: new Map(), synced: new Set(), deleted: new Set(["D:1|v1"]), deletedSlugs: new Set(["有人刪掉1600"]) };
+  // iNEWS 換了 key、內容也改了：同一個 slug 照樣不自動寫，卡片標「被刪除」。
+  const [renewed, other, refresh] = L.inewsItemsFromSummary(inewsSummary("1600", [
+    { slug: "有人刪掉1600", key: "D:9", version: "v2" },
+    { slug: "別則1600", key: "O:1", version: "v1" },
+    { slug: "有人刪掉1600", key: "D:8", version: "v1" },
+  ]));
+  for (const c of [renewed, other]) {
+    c.matchStatus = "to_cut";
+    c.included = true;
+  }
+  refresh.matchStatus = "keep_refresh"; // 文件裡打了「抓新」：照常重貼
+  refresh.included = true;
+  assert.deepEqual(L.holdDeleted([renewed, other, refresh], sync.deletedSlugs, appSlugOf), [renewed]);
+  assert.equal(renewed.included, false);
+  assert.equal(L.matchLabelOf(renewed), "被刪除");
+  assert.equal(other.included, true);
+  assert.equal(refresh.included, true);
+  // 使用者自己勾了：不擋。
+  renewed.userIncluded = true;
+  renewed.included = true;
+  assert.deepEqual(L.holdDeleted([renewed], sync.deletedSlugs, appSlugOf), []);
+  // 重開 App：存檔帶著被刪除的 slug；內容指紋認回的 key 沒有寫入時間、不算已同步，
+  // 但 slug 在被刪除清單裡，消失也不重寫。
+  const saved = JSON.parse(JSON.stringify(L.writeSessionSnapshot("1122", "1600", new Set(), new Map(), new Set(), sync.deletedSlugs)));
+  const restored = L.restoreWriteSession(saved, { day: "1122", show: "1600" });
+  assert.deepEqual(restored.deleted, ["有人刪掉1600"]);
+  const after = { writtenAt: new Map(), synced: new Set(), deleted: new Set(), deletedSlugs: new Set(restored.deleted) };
+  const [adopted] = L.inewsItemsFromSummary(inewsSummary("1600", [{ slug: "有人刪掉1600", key: "D:1", version: "v1" }]));
+  adopted.matchStatus = "to_cut";
+  adopted.matchedLine = null;
+  const r = L.vanishedWrites([adopted], new Set(["D:1|v1"]), new Map([["D:1|v1", 2]]), 3, { ...after, slugOf: appSlugOf });
+  assert.deepEqual(r.release, []);
+  // 手動補寫：被刪除作廢，之後重新確認。
+  adopted.deletedFromDoc = true;
+  L.noteWriteTimes([adopted], 2_000_000, after, appSlugOf);
+  assert.equal(after.deletedSlugs.has("有人刪掉1600"), false);
+  assert.equal(adopted.deletedFromDoc, undefined);
+  assert.equal(after.writtenAt.get("D:1|v1"), 2_000_000);
 });

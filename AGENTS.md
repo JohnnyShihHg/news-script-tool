@@ -52,6 +52,8 @@
 | 今天寫過的稿的內容指紋（`writtenPrints`） | 前端 `state\write-session.json` | 同播出日接回；換播出日清掉 |
 | `writtenKeys`／`writtenSlugs`／`writtenStories` | 只在記憶體 | 靠比對文件＋內容指紋（`adoptWrittenPrints`）認回 |
 | 消失計數（`vanishStreaks`） | 只在記憶體 | 從 0 重數（最多晚 3 輪重寫，可接受） |
+| 寫入時間、已確認推上伺服器的 key（`writeSync.writtenAt`／`synced`／`deleted`） | 只在記憶體 | 重開前寫的稿沒有寫入時間 → 不算已同步，消失照舊重寫（跟 0.3.54 以前一樣） |
+| 被人刪掉、不再自動寫的 slug（`writeSync.deletedSlugs`） | 前端 `state\write-session.json` 的 `deleted` | 同播出日接回，消失不重寫、新版本也不自動寫；換播出日清掉 |
 | 手動勾選（`userIncluded`） | 只在記憶體 | 不保留（刻意） |
 
 存檔失敗要記進決策紀錄（`saveWriteSession` 用 `noteOnce` 記 `[錯誤]`）。

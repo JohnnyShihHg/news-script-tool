@@ -8,7 +8,9 @@
      ?mode=connecting 一直「連線中」→ 不重整（只有待同步才重整）
      ?mode=ignoredom  待同步，但 App 每 2 秒寫入一次（設 __collabGuardIgnoreDomUntil）→ 不重整
      ?mode=typing     待同步，但使用者每 2 秒打一個字 → 不重整
-     ?mode=brief      待同步 2 秒就恢復已同步 → 不重整（沒超過門檻）
+     ?mode=brief      待同步 2 秒就恢復已同步 → 不重整（沒超過門檻）；1.6.0 起也驗
+                      __collabGuard.syncedAt（恢復已同步之後才有）和 pushedAt（推送成功才有）
+     ?mode=connecting 也驗 syncedAt 一直是 0（沒看過「已同步」）
      載入後 12 秒自動判 PASS/FAIL，寫在 #verdict 和 window.__verdict。手動測試前先清掉
      localStorage、sessionStorage（check.ps1 每次用全新的瀏覽器設定檔）。 -->
 <div id="bar"><span id="s">已同步</span></div>
@@ -24,7 +26,13 @@
   // 重整後（第二次載入）恢復正常，看的是重整前留下的報告。
   const stuckText = { pending: "待同步 3 筆", ignoredom: "待同步 3 筆", typing: "待同步 3 筆", brief: "待同步 1 筆", connecting: "連線中" }[mode];
   if (n === 1 && stuckText) status.textContent = stuckText;
-  if (mode === "brief") setTimeout(() => { status.textContent = "已同步"; }, 2000);
+  const loadedAt = Date.now();
+  if (mode === "brief") {
+    setTimeout(() => { status.textContent = "已同步"; }, 2000);
+    // 假的同步伺服器：守門員載入前換掉 fetch，2.5 秒時推送一次（1.6.0 的 pushedAt）。
+    window.fetch = () => Promise.resolve(new Response("{}", { status: 200 }));
+    setTimeout(() => fetch("/api/sync", { method: "POST" }), 2500);
+  }
   if (mode === "ignoredom") setInterval(() => { window.__collabGuardIgnoreDomUntil = Date.now() + 3000; }, 2000);
   if (mode === "typing") setInterval(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" })), 2000);
 </script>
@@ -56,7 +64,14 @@
           [left === null, "報告讀走後就清掉，只記一次"],
         ]);
       } else {
-        verdict([[n === 1, "沒有重整"], [!(window.__collabGuard || {}).autoReload, "沒有自動重整報告"]]);
+        const g = window.__collabGuard || {};
+        const checks = [[n === 1, "沒有重整"], [!g.autoReload, "沒有自動重整報告"]];
+        if (mode === "brief") {
+          checks.push([g.syncedAt >= loadedAt + 2000, `恢復已同步後記了 syncedAt（${g.syncedAt ? g.syncedAt - loadedAt : 0} 毫秒）`]);
+          checks.push([g.pushedAt >= loadedAt + 2500, `推送成功記了 pushedAt（${g.pushedAt ? g.pushedAt - loadedAt : 0} 毫秒）`]);
+        }
+        if (mode === "connecting") checks.push([g.syncedAt === 0, "沒看過已同步，syncedAt 是 0"]);
+        verdict(checks);
       }
     }, JUDGE_MS);
   })();

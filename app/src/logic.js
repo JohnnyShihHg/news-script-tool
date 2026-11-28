@@ -680,20 +680,98 @@
    * 剛寫完文件還沒同步過來的那一兩輪不算。
    *
    *   streaks -- 上一次的 Map key -> 連續找不到的次數
-   * 回傳 { release: 要重寫的 key, streaks: 新的 Map }。中間有一次找到就重新算。
+   *   sync    -- （v0.3.55，可省略）{ synced: Set, deleted: Set }，見 confirmSynced
+   * 回傳 { release: 要重寫的 key, deleted: 當作被人刪掉的 key, streaks: 新的 Map }。中間有一次找到就重新算。
+   *
+   * 被人刪掉不重寫（v0.3.55，使用者 11/28）：11/22 專麗文挺宗憲1600 有人刪了三次、工具寫回去三次。
+   * 已經確認推上伺服器（sync.synced）之後才消失的，是有人刪的 → 放進 deleted，不重寫；
+   * 從沒確認推上去就消失的，才是 11/17 那種同步弄丟的 → 照舊重寫。已經判成刪除的不再計數。
    */
-  function vanishedWrites(items, writtenKeys, streaks, rounds) {
+  function vanishedWrites(items, writtenKeys, streaks, rounds, sync) {
     const next = new Map();
     const release = [];
+    const deleted = [];
     for (const i of items ?? []) {
       const key = writtenKey(i);
-      if (!key || !writtenKeys?.has(key) || next.has(key) || release.includes(key)) continue;
+      if (!key || !writtenKeys?.has(key) || next.has(key) || release.includes(key) || deleted.includes(key)) continue;
+      // 判成被刪除的不再計數；重開 App 後只剩存檔的 slug（deletedSlugs），用 slug 認。
+      if (sync?.deleted?.has(key) || (sync?.slugOf && sync.deletedSlugs?.has(sync.slugOf(i)))) continue;
       if (i.matchStatus !== "to_cut" || i.matchedLine) continue;
       const n = (streaks?.get(key) ?? 0) + 1;
-      if (n >= rounds) release.push(key);
+      if (n >= rounds) (sync?.synced?.has(key) ? deleted : release).push(key);
       else next.set(key, n);
     }
-    return { release, streaks: next };
+    return { release, deleted, streaks: next };
+  }
+
+  /** 推送完成後要再看到「已同步」多久，才算這次寫入真的推上伺服器（毫秒）。 */
+  const SYNC_CONFIRM_MARGIN_MS = 3000;
+
+  /**
+   * 寫入（自動或手動）後記下時間（v0.3.55）。重寫或手動補寫時，之前的「已同步」「被刪除」都作廢，重新確認。
+   * sync：{ writtenAt: Map key -> 毫秒, synced: Set, deleted: Set, deletedSlugs: Set }
+   */
+  function noteWriteTimes(written, now, sync, slugOf) {
+    for (const i of written ?? []) {
+      const key = writtenKey(i);
+      if (key) {
+        sync.writtenAt.set(key, now);
+        sync.synced.delete(key);
+        sync.deleted.delete(key);
+      }
+      if (slugOf) sync.deletedSlugs?.delete(slugOf(i));
+      delete i.deletedFromDoc;
+    }
+  }
+
+  /**
+   * 確認寫進去的稿已經推上伺服器（v0.3.55）：文件裡找得到這一行，而且守門員（1.6.0）在寫入之後
+   * 有推送成功、推送後又看到「已同步」超過 SYNC_CONFIRM_MARGIN_MS。守門員是舊版（沒有時間）就
+   * 永遠不確認 —— 消失時照舊重寫，跟以前一樣。
+   *   guard：{ syncedAt, pushedAt }（毫秒，可能是 0／null）
+   * 回傳這次新確認的 key。
+   */
+  function confirmSynced(items, sync, guard) {
+    const syncedAt = Number(guard?.syncedAt) || 0;
+    const pushedAt = Number(guard?.pushedAt) || 0;
+    const confirmed = [];
+    if (!syncedAt || !pushedAt) return confirmed;
+    for (const i of items ?? []) {
+      const key = writtenKey(i);
+      if (!key || sync.synced.has(key) || !sync.writtenAt.has(key)) continue;
+      if (i.matchStatus === "to_cut" && !i.matchedLine) continue; // 文件裡還沒看到這一行
+      const at = sync.writtenAt.get(key);
+      if (pushedAt >= at && syncedAt >= pushedAt + SYNC_CONFIRM_MARGIN_MS) {
+        sync.synced.add(key);
+        confirmed.push(key);
+      }
+    }
+    return confirmed;
+  }
+
+  /**
+   * 被人刪掉的稿，同一個 slug 換了 key 或版本也不自動寫（v0.3.55）：卡片不勾、標「被刪除」。
+   * 文件裡有「抓新」（要重貼）或使用者自己勾了的不擋。回傳這次擋下的卡片。
+   */
+  function holdDeleted(items, deletedSlugs, slugOf) {
+    const held = [];
+    if (!deletedSlugs?.size) return held;
+    for (const i of items ?? []) {
+      if (!deletedSlugs.has(slugOf(i)) || i.alreadyInDoc) continue;
+      if (i.matchStatus !== "to_cut" || i.userIncluded !== undefined) continue;
+      i.included = false;
+      i.deletedFromDoc = true;
+      held.push(i);
+    }
+    return held;
+  }
+
+  /** 卡片上「比對結果」那一格的字（v0.3.55 起多了「被刪除」）。 */
+  function matchLabelOf(item) {
+    if (item.alreadyInDoc) return "已在文件中";
+    if (item.prelisted) return "預列(X)";
+    if (item.deletedFromDoc && item.matchStatus === "to_cut") return "被刪除";
+    return { to_cut: "待處理", keep_refresh: "要重貼", removed: "已剔除" }[item.matchStatus];
   }
 
   /**
@@ -1051,7 +1129,7 @@
    * 寫入進度存檔（v0.3.38）：上一則寫到哪一節、哪些節次已收尾、收尾後要接的節目分隔線。
    * 原本只在記憶體，重開 App 就沒了（11/19 22:03 重開，`==== 22 關鍵時刻 ====` 沒寫）。
    */
-  function writeSessionSnapshot(day, lastShow, closed, programs, prints) {
+  function writeSessionSnapshot(day, lastShow, closed, programs, prints, deleted) {
     return {
       version: 1,
       day: String(day ?? ""),
@@ -1060,6 +1138,8 @@
       programs: Object.fromEntries(programs ?? []),
       // 寫過的稿的內容指紋（v0.3.41，見 contentPrint）：重開後也認得出已經寫過的稿。
       prints: [...(prints ?? [])],
+      // 被人刪掉、不再自動寫的 slug（v0.3.55）：重開後也不寫回去。
+      deleted: [...(deleted ?? [])],
     };
   }
 
@@ -1124,7 +1204,8 @@
       closed.includes(lastShow) || lastShow === meta.show || lastShow === meta.previous_show || lastShow === meta.resumed_show;
     if (!willClose) lastShow = "";
     const prints = Array.isArray(saved.prints) ? saved.prints.filter((s) => typeof s === "string" && s) : [];
-    return { lastShow, closed, programs, prints };
+    const deleted = Array.isArray(saved.deleted) ? saved.deleted.filter((s) => typeof s === "string" && s) : [];
+    return { lastShow, closed, programs, prints, deleted };
   }
 
   /** `關鍵KS=關鍵時刻, XX=某節目` -> { 關鍵KS: "關鍵時刻", ... }; null on a malformed part. */
@@ -1370,6 +1451,11 @@
     writeParts,
     unknownReviewTargets,
     vanishedWrites,
+    SYNC_CONFIRM_MARGIN_MS,
+    noteWriteTimes,
+    confirmSynced,
+    holdDeleted,
+    matchLabelOf,
     reopenForRewrite,
     stuckReasons,
     heldReasonLine,

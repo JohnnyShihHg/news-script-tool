@@ -1491,6 +1491,8 @@ const COLLAB_IDLE_SCRIPT: &str = r#"
   // 守門員 1.5.0：卡在待同步而自動重整過，就把那次的紀錄一起帶回來（讀走就清掉）。
   var out = String(secs);
   var g = window.__collabGuard;
+  // 守門員 1.6.0：最後一次看到「已同步」、最後一次推送成功的時間（毫秒），給「被刪除不重寫」判斷。
+  if (g && (g.syncedAt || g.pushedAt)) out += ',' + (g.syncedAt || 0) + ',' + (g.pushedAt || 0);
   if (g && g.autoReload) {
     out += '|' + JSON.stringify(g.autoReload);
     g.autoReload = null;
@@ -1502,13 +1504,30 @@ const COLLAB_IDLE_SCRIPT: &str = r#"
 })();
 "#;
 
-/// `COLLAB_IDLE_SCRIPT` 的回覆：`秒數` 或 `秒數|守門員自動重整紀錄(JSON)`（v0.3.42）。
-fn split_idle_reply(text: &str) -> (Option<u64>, Option<String>) {
+/// `collab_idle_seconds` 回給前端的東西。`synced_at`／`pushed_at` 是守門員 1.6.0 起才有的
+/// 毫秒時間：最後一次看到「已同步」、最後一次推送成功；舊守門員或問不到時是 None。
+#[derive(Serialize, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct CollabIdle {
+    idle: Option<u64>,
+    synced_at: Option<u64>,
+    pushed_at: Option<u64>,
+}
+
+/// `COLLAB_IDLE_SCRIPT` 的回覆：`秒數[,已同步時間,推送時間]`，後面可能接 `|守門員自動重整紀錄(JSON)`
+/// （v0.3.42 起有自動重整紀錄，1.6.0 起有兩個時間）。
+fn split_idle_reply(text: &str) -> (CollabIdle, Option<String>) {
     let text = text.trim();
-    match text.split_once('|') {
-        Some((secs, report)) => (secs.trim().parse().ok(), Some(report.to_string())),
-        None => (text.parse().ok(), None),
-    }
+    let (head, report) = match text.split_once('|') {
+        Some((head, report)) => (head, Some(report.to_string())),
+        None => (text, None),
+    };
+    let mut parts = head.split(',').map(str::trim);
+    let idle = parts.next().and_then(|s| s.parse().ok());
+    let time = |s: Option<&str>| s.and_then(|s| s.parse::<u64>().ok()).filter(|&t| t > 0);
+    let synced_at = time(parts.next());
+    let pushed_at = time(parts.next());
+    (CollabIdle { idle, synced_at, pushed_at }, report)
 }
 
 /// 守門員卡在「待同步」自動重整的那一行決策紀錄（v0.3.42）。11/20 App 寫進去的稿別人看不到，
@@ -1531,39 +1550,51 @@ mod idle_reply_tests {
 
     #[test]
     fn the_idle_reply_carries_the_guard_auto_reload_report() {
-        assert_eq!(split_idle_reply("42"), (Some(42), None));
+        assert_eq!(split_idle_reply("42"), (CollabIdle { idle: Some(42), ..Default::default() }, None));
         let (secs, report) = split_idle_reply(r#"5|{"at":"2026-11-20T09:10:00.000Z","status":"待同步 3 筆","seconds":61,"lastPushAgo":75}"#);
-        assert_eq!(secs, Some(5));
+        assert_eq!(secs.idle, Some(5));
         let line = auto_reload_log_line(&report.unwrap());
         assert!(line.starts_with("[重整] 協作視窗卡在「待同步 3 筆」61 秒"), "{line}");
         assert!(line.contains("上次推送 75 秒前"), "{line}");
         // 壞掉的 JSON 也要記一行，不能讓紀錄消失。
         assert!(auto_reload_log_line("not json").starts_with("[重整]"));
     }
+
+    #[test]
+    fn the_idle_reply_carries_the_guard_sync_times() {
+        // 守門員 1.6.0：秒數後面接「已同步時間,推送時間」，可能再接自動重整紀錄。
+        let (idle, report) = split_idle_reply("7,1795000001000,1795000000500");
+        assert_eq!(idle, CollabIdle { idle: Some(7), synced_at: Some(1795000001000), pushed_at: Some(1795000000500) });
+        assert_eq!(report, None);
+        let (idle, report) = split_idle_reply(r#"3,1795000001000,0|{"status":"待同步 1 筆"}"#);
+        assert_eq!(idle, CollabIdle { idle: Some(3), synced_at: Some(1795000001000), pushed_at: None });
+        assert!(report.unwrap().contains("待同步"));
+    }
 }
 
 /// 操作中暫停（v0.3.15）：協作視窗多久沒有操作（秒）。沒開協作視窗、別的協作操作正在
-/// 進行、或 3 秒內問不到，都回 None（當作沒在操作），不排隊等，免得拖慢每一輪。
+/// 進行、或 3 秒內問不到，都回空的（當作沒在操作），不排隊等，免得拖慢每一輪。
+/// 順便帶回守門員的同步時間（1.6.0，`CollabIdle`）。
 #[tauri::command]
 async fn collab_idle_seconds(
     window: tauri::Window,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<Option<u64>, String> {
+) -> Result<CollabIdle, String> {
     require_main_window(&window)?;
     if app.get_webview_window(COLLAB_WINDOW_LABEL).is_none() {
-        return Ok(None);
+        return Ok(CollabIdle::default());
     }
-    let Ok(_turn) = state.collab_turn.try_lock() else { return Ok(None) };
+    let Ok(_turn) = state.collab_turn.try_lock() else { return Ok(CollabIdle::default()) };
     match tokio::time::timeout(std::time::Duration::from_secs(3), eval_in_collab_locked(&app, &state, COLLAB_IDLE_SCRIPT)).await {
         Ok(Ok(text)) => {
-            let (secs, report) = split_idle_reply(&text);
+            let (idle, report) = split_idle_reply(&text);
             if let (Some(line), Some(dir)) = (report.as_deref().map(auto_reload_log_line), inews_log_dir()) {
                 inews::append_log(&dir, &line);
             }
-            Ok(secs)
+            Ok(idle)
         }
-        _ => Ok(None),
+        _ => Ok(CollabIdle::default()),
     }
 }
 
