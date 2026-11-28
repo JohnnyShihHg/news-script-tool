@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      1.6.0
+// @version      1.7.0
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去。只讀不改文件內容。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -64,7 +64,7 @@
   // 1.6.0：syncedAt＝最後一次看到頁面寫「已同步」（而且沒有收不到別人內容）的時間，
   // pushedAt＝最後一次推送成功的時間（毫秒）。App 用來判斷自己寫的稿有沒有真的推上伺服器：
   // 推上去之後才從文件消失的，是有人刪掉的，不再自動重寫（使用者 11/28 決定）。
-  const publicState = { version: "1.6.0", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "1.7.0", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -122,6 +122,35 @@
   const STALE_RELOAD_KEY = "collabGuardStaleReloadAt";
   const STALE_LOG_KEY = "collabGuardStaleEvents";
   const stale = { count: 0, since: 0, lastDomAt: Date.now(), cursor: "", gap: null, gapConfirmed: false, reason: "" };
+  // 1.7.0：大筆上傳（多半是整份快照）的紀錄，另外存一份，免得把上面的事件紀錄洗掉。
+  // 11/28 Chrome 分頁 15:50 補讀「完成」但畫面還是停在 14:01，小幫手 16:19 重開時跟伺服器
+  // 要的整份也缺那一段，其他電腦卻都正常。懷疑伺服器的快照被一個落後的分頁蓋掉，要有紀錄才知道。
+  const BIG_PUSH_LOG_KEY = "collabGuardBigPushes";
+  const BIG_PUSH_CHARS = 20_000; // 跟 noteIncoming 判斷「整份快照」的門檻一樣
+
+  // 編輯器畫面的樣子：段落數、字數。補讀前後各量一次，看補讀有沒有真的讓畫面變了。
+  function editorShape() {
+    const ed = document.querySelector(".ql-editor");
+    if (!ed) return { lines: 0, chars: 0 };
+    return { lines: ed.children.length, chars: (ed.textContent || "").length };
+  }
+
+  function pushLog(key, entry) {
+    try {
+      const list = JSON.parse(localStorage.getItem(key) || "[]");
+      list.push({ at: new Date().toISOString(), ...entry });
+      localStorage.setItem(key, JSON.stringify(list.slice(-30)));
+    } catch (e) {
+      console.warn("[守門員] 紀錄存不進去", key, e);
+    }
+  }
+
+  function bodySize(body) {
+    if (typeof body === "string") return body.length;
+    if (body && typeof body.size === "number") return body.size; // Blob
+    if (body && typeof body.byteLength === "number") return body.byteLength; // ArrayBuffer／TypedArray
+    return 0;
+  }
 
   // ---- 1. 推送看門狗 ----------------------------------------------------
   //
@@ -478,6 +507,12 @@
             if (isWrite) {
               state.lastPushAt = Date.now();
               publicState.pushedAt = state.lastPushAt;
+              const size = bodySize(init?.body);
+              if (size >= BIG_PUSH_CHARS) {
+                const lagging = stale.gapConfirmed || stale.count > 0;
+                console.info(`[守門員] 大筆上傳 ${size} 字${lagging ? "（這一頁正在收不到別人的內容）" : ""}`);
+                pushLog(BIG_PUSH_LOG_KEY, { size, lagging, hidden: document.hidden, ...editorShape() });
+              }
             }
             else {
               state.lastPullAt = Date.now();
@@ -529,7 +564,10 @@
   //    backfillMaxPerHour 次。快照目前約 10 MB，跟重整一次讀的一樣。
   //  - 補讀失敗或補完還是卡住，才走自動重整（30 秒沒打字、沒有待上傳、10 分鐘一次）。
   // turn：第幾次補讀。逾時之後才回來的回應對不上目前這一次，就不算（1.4.1）。
-  const backfill = { wanted: false, inFlight: false, cold: false, turn: 0, lastAt: 0, lastDoneAt: 0, count: 0, recent: [] };
+  // shapeBefore：補讀發出去時的畫面（1.7.0）。uselessLast：上一次補讀完成了畫面卻完全沒變，
+  // 下次再偵測到收不到就不再補讀（多半是伺服器的快照本身就缺），直接走自動重整。
+  const backfill = { wanted: false, inFlight: false, cold: false, turn: 0, lastAt: 0, lastDoneAt: 0, count: 0, recent: [], shapeBefore: null, uselessLast: false };
+  const BACKFILL_SETTLE_MS = 3000; // 補讀回來後等頁面套上去再量畫面
 
   function logStaleEvent(kind, detail) {
     console.warn(`[守門員] ${kind}`, detail || "");
@@ -629,6 +667,7 @@
     backfill.recent.push(backfill.lastAt);
     backfill.count += 1;
     const turn = ++backfill.turn;
+    backfill.shapeBefore = editorShape();
     if (backfill.cold) publicState.coldAttempts += 1;
     // 逾時保護（1.4.1）：請求一直沒回來，inFlight 會永遠卡住，之後再也不補讀；開頁補讀
     // 卡住的話 App 也會一直等、一直不寫。
@@ -674,6 +713,20 @@
     stale.gap = null;
     stale.gapConfirmed = false;
     logStaleEvent(wasCold ? "開頁補讀完成" : "背景補讀完成", { cursor: stale.cursor });
+    // 「完成」只代表拿到了資料。等頁面套上去，量畫面有沒有變（1.7.0）。
+    const before = backfill.shapeBefore;
+    setTimeout(() => {
+      const after = editorShape();
+      const changed = !before || after.lines !== before.lines || after.chars !== before.chars;
+      if (!wasCold) backfill.uselessLast = !changed;
+      logStaleEvent(changed ? "補讀後畫面有變" : "補讀後畫面沒變", {
+        cold: wasCold,
+        linesBefore: before ? before.lines : null,
+        linesAfter: after.lines,
+        charsBefore: before ? before.chars : null,
+        charsAfter: after.chars,
+      });
+    }, BACKFILL_SETTLE_MS);
   }
 
   // 每秒由 refreshHud 呼叫。回傳「現在是不是收不到別人的內容」。
@@ -692,8 +745,9 @@
       : `收到 ${stale.count} 筆，畫面都沒變（${Math.round((Date.now() - stale.since) / 1000)} 秒）`;
     if (document.hidden) return true; // 背景分頁：等切回來再處理
     if (backfill.wanted || backfill.inFlight) return true;
-    if (requestBackfill(stale.reason)) return true;
-    maybeReloadForStale(pageStatus); // 補讀用完次數或剛補過還是卡住
+    // 上一次補讀畫面完全沒變（1.7.0）：再補一次多半也一樣，直接等時機重整。
+    if (!backfill.uselessLast && requestBackfill(stale.reason)) return true;
+    maybeReloadForStale(pageStatus); // 補讀用完次數、剛補過還是卡住，或補了沒用
     return true;
   }
 

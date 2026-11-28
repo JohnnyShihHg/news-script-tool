@@ -305,7 +305,7 @@ if (-not $browser) {
   Check-Harness "寫入／校正腳本 golden test（fake-quill.html）" "app\tests\fake-quill.html"
 
   Step "守門員 fake-stale.html 每個 mode"
-  foreach ($mode in @("ok", "stale", "gap", "gapok", "hard", "typing", "hidden", "echo", "cold", "coldhidden", "toolwrite", "coldhang")) {
+  foreach ($mode in @("ok", "stale", "gap", "gapok", "hard", "typing", "hidden", "echo", "cold", "coldhidden", "toolwrite", "coldhang", "nochange", "bigpush")) {
     $dom = Open-Page "tools\collab-guard\tests\fake-stale.html" "?mode=$mode" 40000
     $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($dom, '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
     if ($v -like "PASS*") { Pass "守門員 $v" } else { Fail "守門員 mode=${mode}：$v" }

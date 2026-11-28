@@ -15,6 +15,8 @@
      ?mode=coldhidden 同 cold 但視窗縮小＋backfillWhenHidden（App 的協作視窗）→ 照樣補讀
      ?mode=toolwrite 小更新都不顯示，但 App 每 2 秒寫一筆（設 __collabGuardIgnoreDomUntil）→ 照樣補讀
      ?mode=coldhang  開頁補讀第一次請求一直不回（1.4.1）→ 2 秒逾時、2 秒後重試成功；遲到的回應不算
+     ?mode=nochange  同 hard 但補讀次數沒用完（1.7.0）→ 補讀一次、記「補讀後畫面沒變」，不再補讀、直接自動重整一次
+     ?mode=bigpush   正常顯示，頁面上傳一大一小（1.7.0）→ 只有大的那筆記進 collabGuardBigPushes
      （cold、coldhidden、coldhang 以外的 mode 關掉開頁補讀，只測原本的偵測）
      加 &frame=1 測 showAlertFrame 打開。window.__reqs 是頁面發出的拉取網址。
      測試前在 console 清掉：localStorage.clear(); sessionStorage.clear(); window.name = "" -->
@@ -27,7 +29,7 @@
     staleSeconds: 4,
     staleMinUpdates: 3,
     backfillCooldownMinutes: 0.05,
-    backfillMaxPerHour: mode === "hard" || mode === "typing" ? 1 : 10,
+    backfillMaxPerHour: mode === "hard" || mode === "typing" ? 1 : 10,  // nochange 不設上限，看「補了沒用」本身會不會停
     showAlertFrame: params.get("frame") === "1",
     coldBackfill: mode === "cold" || mode === "coldhidden" || mode === "coldhang",
     backfillTimeoutSeconds: 2,
@@ -44,7 +46,10 @@
   let cursor = 100;
   window.fetch = async (input, init) => {
     const isPost = (init?.method || "GET").toUpperCase() === "POST";
-    if (isPost) return new Response("{}", { status: 200 });
+    if (isPost) {
+      window.__posts = (window.__posts || 0) + 1;
+      return new Response("{}", { status: 200 });
+    }
     window.__reqs.push(String(input));
     if (/after=0\b/.test(String(input)) && window.__firstBackfillAt == null) window.__firstBackfillAt = Date.now();
     const after = Number(String(input).match(/after=(\d+)/)[1]);
@@ -65,6 +70,11 @@
   };
   setInterval(async () => {
     if (mode === "echo") await window.fetch("/api/sync", { method: "POST" });
+    if (mode === "bigpush" && !window.__pushedOnce) {
+      window.__pushedOnce = true;
+      await window.fetch("/api/sync", { method: "POST", body: "B".repeat(30_000) });
+      await window.fetch("/api/sync", { method: "POST", body: "small" });
+    }
     const url = `/api/sync?room=x&after=${cursor}`;
     const res = await window.fetch(url, {});
     const p = await res.json();
@@ -72,7 +82,7 @@
     const isSnapshot = p.updates[0]?.update.length > 1000;
     const fixable = mode === "stale" || mode === "gap" || mode === "toolwrite";
     const shows =
-      mode === "ok" || mode === "gapok" || mode === "cold" || mode === "coldhidden" || mode === "coldhang" ||
+      mode === "ok" || mode === "gapok" || mode === "bigpush" || mode === "cold" || mode === "coldhidden" || mode === "coldhang" ||
       (isSnapshot && fixable) ||
       (fixable && window.__fixed);
     if (isSnapshot && fixable) window.__fixed = true;
@@ -102,6 +112,14 @@
     const JUDGE_MS = 15000;
     const backfills = () => window.__reqs.filter((u) => /after=0\b/.test(u));
     const firstBackfillAt = () => (window.__firstBackfillAt == null ? null : window.__firstBackfillAt - window.__t0);
+    const readLog = (key) => {
+      try {
+        return JSON.parse(localStorage.getItem(key) || "[]");
+      } catch (e) {
+        console.warn("讀不到守門員的紀錄", key, e);
+        return [];
+      }
+    };
     const events = () => {
       try {
         return JSON.parse(localStorage.getItem("collabGuardStaleEvents") || "[]").map((e) => e.kind);
@@ -114,9 +132,35 @@
     const loads = Number(localStorage.getItem("fakeLoads") || 0);
     const expect = {
       ok: () => [[backfills().length === 0, "不補讀"]],
-      stale: () => [[backfills().length === 1, "補讀剛好一次"], [!!window.__fixed, "補讀後畫面有更新"]],
+      stale: () => [
+        [backfills().length === 1, "補讀剛好一次"],
+        [!!window.__fixed, "補讀後畫面有更新"],
+        [events().includes("補讀後畫面有變") && !events().includes("補讀後畫面沒變"), "紀錄寫補讀後畫面有變"],
+      ],
       gap: () => [[backfills().length >= 1, "有補讀"], [firstBackfillAt() != null && firstBackfillAt() < 4000, "不用等 4 秒就補讀"]],
       gapok: () => [[backfills().length === 0, "不補讀"]],
+      nochange: () => {
+        const ev = events();
+        const reloadAt = ev.indexOf("補讀後還是收不到，自動重整");
+        const beforeReload = ev.slice(0, reloadAt);
+        const noChange = readLog("collabGuardStaleEvents").find((e) => e.kind === "補讀後畫面沒變");
+        return [
+          [loads === 2, "重整剛好一次"],
+          [ev.filter((k) => k === "補讀後還是收不到，自動重整").length === 1, "紀錄只有一次自動重整"],
+          [beforeReload.filter((k) => k === "排定背景補讀").length === 1, "重整前只補讀一次（補了沒用就不再補）"],
+          [beforeReload.includes("補讀後畫面沒變"), "重整前記了補讀後畫面沒變"],
+          [!!noChange && noChange.linesBefore === noChange.linesAfter && noChange.linesAfter >= 1, "記了補讀前後的行數"],
+        ];
+      },
+      bigpush: () => {
+        const big = readLog("collabGuardBigPushes");
+        return [
+          [window.__posts >= 2, "頁面有上傳"],
+          [big.length === 1 && big[0].size === 30000, `只記大筆上傳（${big.map((b) => b.size).join("、")}）`],
+          [big.length === 1 && big[0].lagging === false && big[0].lines >= 1, "記了當時有沒有落後、行數"],
+          [backfills().length === 0, "不補讀"],
+        ];
+      },
       hard: () => [[loads === 2, "重整剛好一次"], [events().filter((k) => k === "補讀後還是收不到，自動重整").length === 1, "紀錄只有一次自動重整"]],
       typing: () => [[backfills().length <= 1, "補讀最多一次"], [events().includes("補讀後還是收不到，等時機重整"), "打字中改成等時機重整"]],
       hidden: () => [[backfills().length === 0, "背景分頁不補讀"]],
@@ -136,14 +180,14 @@
       window.__verdict = text;
     };
     if (!expect[mode]) { show(`FAIL ${mode}：沒有這個 mode 的判定`); return; }
-    if (mode === "hard" && loads === 1) {
+    if ((mode === "hard" || mode === "nochange") && loads === 1) {
       // 第一次載入：應該在 JUDGE_MS 內自己重整；沒重整就是失敗。
-      setTimeout(() => show(`FAIL hard：${JUDGE_MS / 1000} 秒內沒有自動重整`), JUDGE_MS);
+      setTimeout(() => show(`FAIL ${mode}：${JUDGE_MS / 1000} 秒內沒有自動重整`), JUDGE_MS);
       return;
     }
     setTimeout(() => {
       const checks = expect[mode]();
-      if (mode !== "hard") checks.push([loads === 1, "沒有重整"]);
+      if (mode !== "hard" && mode !== "nochange") checks.push([loads === 1, "沒有重整"]);
       const bad = checks.filter(([ok]) => !ok).map(([, what]) => what);
       show(bad.length ? `FAIL ${mode}：${bad.join("、")}` : `PASS ${mode}`);
     }, JUDGE_MS);
