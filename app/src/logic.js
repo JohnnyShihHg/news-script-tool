@@ -1031,7 +1031,10 @@
     const freshShows = new Set(fresh.filter((f) => f.inews).map((f) => f.inews.show));
     const merged = fresh.map((f) => {
       const p = prevById.get(f.id);
-      if (!(p && f.inews && p.inews.version === f.inews.version)) return f;
+      if (!(p && f.inews && p.inews.version === f.inews.version)) {
+        carryManualLoad(f, previous);
+        return f;
+      }
       p.inews.hold = f.inews.hold ?? null;
       p.inews.recheck = !!f.inews.recheck;
       if (p.time !== f.time && !writtenKeys?.has(writtenKey(p))) {
@@ -1072,10 +1075,63 @@
    */
   function keepManualCards(merged, previous, currentShow) {
     const ids = new Set((merged ?? []).map((i) => i.id));
+    // 同一節同一個 slug 已經有卡片（iNEWS 換了 key 或版本，carryManualLoad 接過去了）就不再留一張，免得重複。
+    const shown = new Set((merged ?? []).filter((i) => i.inews).map((i) => `${i.inews.show}|${cardSlug(i)}`));
     const kept = (previous ?? []).filter(
-      (p) => p.inews?.manual && p.inews.manualFor === currentShow && !ids.has(p.id)
+      (p) =>
+        p.inews?.manual &&
+        p.inews.manualFor === currentShow &&
+        !ids.has(p.id) &&
+        !(cardSlug(p) && shown.has(`${p.inews.show}|${cardSlug(p)}`))
     );
     return [...(merged ?? []), ...kept];
+  }
+
+  /** 卡片的 slug（跟 app.js slugOf 同一個來源：dto 裡的 slug）。 */
+  function cardSlug(item) {
+    return String((item?.dto?.[item.kind] ?? item?.dto ?? {}).slug ?? item?.slug ?? "").trim();
+  }
+
+  /**
+   * 「搜尋 rundown」手動載入＝要寫：可以輸出的分類勾上，而且比對不會再取消（v0.3.15）。
+   * 未知樣式照樣會跳審查。
+   */
+  function tickManualLoad(item) {
+    if (!canOutputBucket(item.bucket)) return;
+    item.included = true;
+    item.defaultIncluded = true;
+    item.userIncluded = true;
+  }
+
+  /**
+   * 載入的那一則畫面上已經有卡片了嗎（v0.3.56）：同一個 key，或同一節同一個 slug（iNEWS key 會換）。
+   */
+  function findLoadedCard(items, loaded) {
+    const slug = cardSlug(loaded);
+    return (items ?? []).find(
+      (i) => i.id === loaded.id || (slug && i.inews && i.inews.show === loaded.inews?.show && cardSlug(i) === slug)
+    );
+  }
+
+  /**
+   * 手動載入的卡片被 iNEWS 新版本換掉時（v0.3.56）：把「手動載入」和使用者的勾選接到新卡片上。
+   * 以前新卡片直接取代、勾選不見，使用者要自己再找出來勾（11/28 296蔡英文投票sou）。
+   * 用「節次｜slug」認，不用 key。
+   */
+  function carryManualLoad(fresh, previous) {
+    if (!fresh?.inews) return;
+    const slug = cardSlug(fresh);
+    const p = (previous ?? []).find(
+      (q) => slug && q.inews?.manual && q.id !== fresh.id && q.inews.show === fresh.inews.show && cardSlug(q) === slug
+    ) ?? (previous ?? []).find((q) => q.inews?.manual && q.id === fresh.id);
+    if (!p) return;
+    fresh.inews.manual = true;
+    fresh.inews.manualFor = p.inews.manualFor;
+    if (typeof p.userIncluded === "boolean") {
+      fresh.userIncluded = p.userIncluded;
+      fresh.included = p.userIncluded;
+      fresh.defaultIncluded = p.defaultIncluded;
+    }
   }
 
   /**
@@ -1482,6 +1538,8 @@
     isRerunStyle,
     isTelStyle,
     keepManualCards,
+    tickManualLoad,
+    findLoadedCard,
     holdLabel,
     findMisfires,
     inewsItemsFromSummary,

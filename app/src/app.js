@@ -51,6 +51,8 @@ const {
   stuckReasons,
   heldReasonLine,
   keepManualCards,
+  tickManualLoad,
+  findLoadedCard,
   diffInewsVersions,
   writtenKey,
   isPendingWrite,
@@ -2011,22 +2013,29 @@ async function loadSearchHit(hit, btn) {
       airTime: hit.air_time,
     });
     const id = `inews-${res.key}`;
-    if (items.some((i) => i.id === id)) {
-      meta.textContent = `「${hit.slug}」已經在卡片裡了。`;
-      btn.textContent = "已在卡片";
-      return;
-    }
     const entry = res.summary.entries?.[0];
     if (!entry) throw new Error("讀到的稿件沒有內容");
     const item = itemFromDto(entry, items.length);
     item.id = id;
     item.inews = { key: res.key, version: res.version, show: res.show, hold: null, recheck: false, manual: true, manualFor: inewsShow };
-    // 手動載入就是要寫：可以輸出的分類直接勾上，而且比對不會再取消（未知樣式照樣會跳審查）。
-    if (canOutputBucket(item.bucket)) {
-      item.included = true;
-      item.defaultIncluded = true;
-      item.userIncluded = true;
+    // 畫面上已經有這則（同 key，或同一節同一個 slug）：直接幫它勾上、選起來（v0.3.56）。
+    // 以前只說「已經在卡片裡了」，使用者還要自己在表格裡找出來勾。
+    const existing = findLoadedCard(items, item);
+    if (existing) {
+      tickManualLoad(existing);
+      selectedId = existing.id;
+      selectedByUser = true;
+      updateStatsFromItems();
+      renderFunnel();
+      render();
+      meta.textContent = existing.included
+        ? `「${hit.slug}」已經在卡片裡了，已幫你勾選，下一輪會比對、寫入。`
+        : `「${hit.slug}」已經在卡片裡了（這個分類不能輸出，沒有勾選）。`;
+      btn.textContent = existing.included ? "已勾選" : "已在卡片";
+      return;
     }
+    // 手動載入就是要寫：可以輸出的分類直接勾上，而且比對不會再取消（未知樣式照樣會跳審查）。
+    tickManualLoad(item);
     items = sortByTime([...items, item]);
     hasCompared = false;
     // 手動載入的那則直接顯示在右邊編輯欄。

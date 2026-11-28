@@ -1893,3 +1893,46 @@ test("a deleted slug stays unwritten under a new key, a restart, until someone w
   assert.equal(adopted.deletedFromDoc, undefined);
   assert.equal(after.writtenAt.get("D:1|v1"), 2_000_000);
 });
+
+// v0.3.56（使用者 11/28）：搜尋 rundown 載入後沒有自動勾選，要自己在表格裡找出來勾（13:42 296蔡英文投票sou）。
+test("loading a story that already has a card ticks that card instead of just saying so (v0.3.56)", () => {
+  const [auto] = L.inewsItemsFromSummary(inewsSummary("1200", [{ slug: "296投票sou", key: "S:1", version: "v1" }]));
+  auto.bucket = "failed"; // 樣式空白：解析失敗，預設不勾
+  auto.included = false;
+  auto.defaultIncluded = false;
+  // 搜尋紀錄存的是舊 key：用「節次｜slug」也認得出是同一則。
+  const [loaded] = L.inewsItemsFromSummary(inewsSummary("1200", [{ slug: "296投票sou", key: "S:0", version: "v0" }]));
+  assert.equal(L.findLoadedCard([auto], loaded), auto);
+  L.tickManualLoad(auto);
+  assert.equal(auto.included, true);
+  assert.equal(auto.userIncluded, true);
+  assert.equal(L.decideInclusion({ status: "to_cut" }, auto.defaultIncluded, auto.userIncluded), true);
+  // 別節同 slug、或沒有 slug 的不算同一則。
+  const [other] = L.inewsItemsFromSummary(inewsSummary("1800", [{ slug: "296投票sou", key: "S:2", version: "v1" }]));
+  assert.equal(L.findLoadedCard([other], loaded), undefined);
+  assert.equal(L.findLoadedCard([{ id: "x", inews: { show: "1200" }, dto: {} }], { id: "y", inews: { show: "1200" }, dto: {} }), undefined);
+});
+
+test("a manually loaded card keeps its tick when iNEWS sends a new version or key (v0.3.56)", () => {
+  const [manual] = L.inewsItemsFromSummary(inewsSummary("1200", [{ slug: "手動那則1200", key: "M:1", version: "v1" }]));
+  manual.inews.manual = true;
+  manual.inews.manualFor = "1200";
+  L.tickManualLoad(manual);
+  // 下一輪 rundown 裡同一則換了版本（同 key）、或換了 key：新卡片預設不勾。
+  for (const [key, version] of [["M:1", "v2"], ["M:9", "v1"]]) {
+    const fresh = L.inewsItemsFromSummary(inewsSummary("1200", [{ slug: "手動那則1200", key, version }]));
+    fresh[0].included = false;
+    fresh[0].defaultIncluded = false;
+    const merged = L.keepManualCards(L.mergeInewsItems([manual], fresh, new Set()), [manual], "1200");
+    assert.equal(merged.length, 1, `${key}|${version} 不重複`);
+    assert.equal(merged[0].included, true, `${key}|${version} 勾選接過來`);
+    assert.equal(merged[0].userIncluded, true);
+    assert.equal(merged[0].inews.manual, true);
+  }
+  // 使用者自己取消勾選的，也照使用者的。
+  manual.userIncluded = false;
+  manual.included = false;
+  const fresh = L.inewsItemsFromSummary(inewsSummary("1200", [{ slug: "手動那則1200", key: "M:9", version: "v1" }]));
+  const merged = L.mergeInewsItems([manual], fresh, new Set());
+  assert.equal(merged.find((i) => i.id === fresh[0].id).included, false);
+});
