@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>fake autotxt</title>
+<!-- 守門員 1.8.0「重整後恢復自動載入 TXT 勾選」的測試頁。仿協作頁面右下角那一區：
+     載入 1 秒後才讀回資料夾（頁面用 IndexedDB 讀，非同步），勾選時頁面自己的 change 處理器
+     記下被呼叫幾次。重整前的勾選用 sessionStorage 預先放好（真的頁面是使用者點擊時守門員記的；
+     headless 做不出 isTrusted 的點擊，那一段只能手動測）。
+     ?mode=on        重整前勾著、有資料夾 → 勾回去，頁面的處理器剛好跑一次，紀錄寫「重整後恢復」
+     ?mode=off       重整前沒勾 → 不動
+     ?mode=nofolder  重整前勾著、但沒選過資料夾 → 不動（沒資料夾勾了也沒用）
+     ?mode=fake      頁面腳本自己送的（不是真的點擊）change → 不記，sessionStorage 沒有東西
+     載入後 4 秒自動判 PASS/FAIL，寫在 #verdict 和 window.__verdict。 -->
+<div id="bar"><span id="s">已同步</span></div>
+<div class="ql-editor"><p>測試</p></div>
+<section id="autoTxtPanel">
+  <label><input id="autoTxtToggle" type="checkbox" /> 自動載入 TXT</label>
+  <span id="autoTxtFolderName">尚未選擇資料夾</span>
+  <span id="autoTxtStatus">未開啟</span>
+</section>
+<script>
+  const params = new URLSearchParams(location.search);
+  const mode = params.get("mode") || "on";
+  window.__collabGuardTestConfig = { coldBackfill: false, autoReloadAfterStuckSeconds: 0 };
+  sessionStorage.clear();
+  if (mode === "on" || mode === "nofolder") sessionStorage.setItem("collabGuardAutoTxtOn", "1");
+  if (mode === "off") sessionStorage.setItem("collabGuardAutoTxtOn", "0");
+  window.__changes = 0;
+  const toggle = document.getElementById("autoTxtToggle");
+  toggle.addEventListener("change", () => {
+    window.__changes += 1;
+    document.getElementById("autoTxtStatus").textContent = toggle.checked ? "監看中" : "未開啟";
+  });
+  if (mode !== "nofolder") setTimeout(() => { document.getElementById("autoTxtFolderName").textContent = "收件匣"; }, 1000);
+</script>
+<script src="../collab-guard.user.js"></script>
+<pre id="verdict">judging…</pre>
+<script>
+  (function () {
+    const show = (text) => { document.getElementById("verdict").textContent = text; window.__verdict = text; };
+    if (mode === "fake") {
+      // 頁面腳本自己勾、自己送 change（isTrusted 是 false）：守門員不能當成使用者的選擇記下來。
+      setTimeout(() => {
+        toggle.checked = true;
+        toggle.dispatchEvent(new Event("change", { bubbles: true }));
+      }, 1500);
+    }
+    setTimeout(() => {
+      let events = [];
+      try {
+        events = JSON.parse(localStorage.getItem("collabGuardStaleEvents") || "[]").map((e) => e.kind);
+      } catch (e) {
+        console.warn("讀不到守門員的事件紀錄", e);
+      }
+      const restored = events.includes("重整後恢復自動載入 TXT 勾選");
+      const checks = {
+        on: [[toggle.checked, "勾回去了"], [window.__changes === 1, `頁面的處理器剛好跑一次（${window.__changes}）`], [restored, "紀錄寫重整後恢復"]],
+        off: [[!toggle.checked, "沒有勾"], [window.__changes === 0, "頁面的處理器沒跑"], [!restored, "沒有恢復紀錄"]],
+        nofolder: [[!toggle.checked, "沒有勾"], [window.__changes === 0, "頁面的處理器沒跑"]],
+        fake: [[sessionStorage.getItem("collabGuardAutoTxtOn") === null, "不是真的點擊不記"], [!restored, "沒有恢復紀錄"]],
+      }[mode];
+      if (!checks) { show(`FAIL ${mode}：沒有這個 mode 的判定`); return; }
+      const bad = checks.filter(([ok]) => !ok).map(([, what]) => what);
+      show(bad.length ? `FAIL ${mode}：${bad.join("、")}` : `PASS ${mode}`);
+    }, 4000);
+  })();
+</script>

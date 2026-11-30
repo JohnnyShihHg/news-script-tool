@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      1.7.0
+// @version      1.8.0
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去。只讀不改文件內容。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -64,7 +64,7 @@
   // 1.6.0：syncedAt＝最後一次看到頁面寫「已同步」（而且沒有收不到別人內容）的時間，
   // pushedAt＝最後一次推送成功的時間（毫秒）。App 用來判斷自己寫的稿有沒有真的推上伺服器：
   // 推上去之後才從文件消失的，是有人刪掉的，不再自動重寫（使用者 11/28 決定）。
-  const publicState = { version: "1.7.0", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "1.8.0", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -1151,6 +1151,64 @@
     };
     tick();
   }
+
+  // ---- 8. 重整後恢復「自動載入 TXT」的勾選（1.8.0）-----------------------------
+  //
+  // 頁面的「自動載入 TXT」不記得有沒有開：重新整理（守門員自動重整或自己按 F5）之後一律
+  // 變回「未開啟」，沒人重新勾就不再抓檔，同事以為壞掉（使用者 12/01 回報）。
+  //
+  // 這裡記下「使用者自己」勾或取消（只認真的點擊，isTrusted），存在這個分頁的
+  // sessionStorage；重整後資料夾載入完，原本是勾著的就照頁面自己的流程勾回去（設 checked、
+  // 送 change 事件）。資料夾權限瀏覽器還記得就會直接開始監看；不記得的話頁面會自己取消
+  // 勾選，不另外提醒（使用者 12/01 決定）。守門員不讀檔、不刪檔。
+  const AUTO_TXT_KEY = "collabGuardAutoTxtOn";
+  const AUTO_TXT_NO_FOLDER = "尚未選擇資料夾";
+
+  function rememberAutoTxtChoice() {
+    document.addEventListener(
+      "change",
+      (e) => {
+        if (!e.isTrusted || !(e.target instanceof HTMLInputElement) || e.target.id !== "autoTxtToggle") return;
+        try {
+          sessionStorage.setItem(AUTO_TXT_KEY, e.target.checked ? "1" : "0");
+        } catch (err) {
+          console.warn("[守門員] 記不下自動載入 TXT 的勾選", err);
+        }
+      },
+      true,
+    );
+  }
+
+  function restoreAutoTxtAfterReload() {
+    let wanted = false;
+    try {
+      wanted = sessionStorage.getItem(AUTO_TXT_KEY) === "1";
+    } catch (e) {
+      console.warn("[守門員] 讀不到自動載入 TXT 的勾選", e);
+    }
+    if (!wanted) return;
+    // 頁面從瀏覽器資料庫讀回資料夾是非同步的，讀完資料夾名稱才會換掉。最多等 30 秒。
+    let tries = 0;
+    const tick = () => {
+      const toggle = document.getElementById("autoTxtToggle");
+      const folder = document.getElementById("autoTxtFolderName");
+      const folderReady = folder && folder.textContent.trim() && folder.textContent.trim() !== AUTO_TXT_NO_FOLDER;
+      if (toggle && !toggle.disabled && folderReady) {
+        if (!toggle.checked) {
+          toggle.checked = true;
+          toggle.dispatchEvent(new Event("change", { bubbles: true }));
+          logStaleEvent("重整後恢復自動載入 TXT 勾選", { folder: folder.textContent.trim() });
+        }
+        return;
+      }
+      if (++tries < 60) setTimeout(tick, 500);
+      else console.info("[守門員] 自動載入 TXT：30 秒內沒等到資料夾，不恢復勾選");
+    };
+    tick();
+  }
+
+  rememberAutoTxtChoice();
+  restoreAutoTxtAfterReload();
 
   // 放在最後：它要用到第 5 節才建立的 scroller。
   restoreScrollAfterReload();

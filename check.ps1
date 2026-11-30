@@ -311,13 +311,14 @@ if (-not $browser) {
     if ($v -like "PASS*") { Pass "守門員 $v" } else { Fail "守門員 mode=${mode}：$v" }
   }
 
-  Step "守門員 fake-cold／fake-highlight／fake-pending"
+  Step "守門員 fake-cold／fake-highlight／fake-pending／fake-autotxt"
   # fake-pending：1.5.0 卡在待同步自動重整（只有待同步才重整、App 寫入和使用者操作時不重整、
   # 重整前後的報告）。門檻在測試頁縮短成 3 秒，正式值不動。brief／connecting 也驗 1.6.0 的 syncedAt／pushedAt。
   foreach ($page in @("fake-cold.html?mode=stuck", "fake-cold.html?mode=ok", "fake-cold.html?mode=stuck&nostorage=1", "fake-cold.html?mode=ok&nostorage=1",
                       "fake-highlight.html?auto=1",
                       "fake-pending.html?mode=pending", "fake-pending.html?mode=connecting", "fake-pending.html?mode=ignoredom",
-                      "fake-pending.html?mode=typing", "fake-pending.html?mode=brief")) {
+                      "fake-pending.html?mode=typing", "fake-pending.html?mode=brief",
+                      "fake-autotxt.html?mode=on", "fake-autotxt.html?mode=off", "fake-autotxt.html?mode=nofolder", "fake-autotxt.html?mode=fake")) {
     $file, $query = $page.Split("?", 2)
     $dom = Open-Page "tools\collab-guard\tests\$file" "?$query" 40000
     $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($dom, '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
