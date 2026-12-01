@@ -1570,6 +1570,21 @@ test("write start per show: 0600 waits, 0700 and the midnight shows of the day b
   assert.equal(L.isBeforeWriteStartShow(card("0600"), JSON.parse(JSON.stringify(START_CFG))), true);
 });
 
+test("auto refresh drops pre-start shows once the show moves on (12/01: 0600 cards sat at the bottom all morning)", () => {
+  const card = (slug, show, extra = {}) => ({ id: slug, slug, inews: { show, ...extra } });
+  const list = [card("依臻氣象", "0600"), card("專住都愛山林0600", "0600"), card("手動0600", "0600", { manual: true }), card("小黃亂切嗆0730", "0900")];
+  const slugs = (xs) => xs.map((x) => x.slug);
+  // 換到 0900 之後：0600 的 iNEWS 卡不再帶著，手動載入的照留。
+  assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, START_CFG, "0900")), ["手動0600", "小黃亂切嗆0730"]);
+  // 正在播 0600：照樣列出（偶爾要手動寫）。
+  assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, START_CFG, "0600")), slugs(list));
+  // 沒設開始寫入時間：什麼都不拿掉。
+  assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, { ...START_CFG, write_start: "" }, "0900")), slugs(list));
+  // 重開 App：設定重新讀進來，結果一樣。
+  assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, JSON.parse(JSON.stringify(START_CFG)), "0900")), ["手動0600", "小黃亂切嗆0730"]);
+  assert.deepEqual(L.dropBeforeWriteStartShows(null, START_CFG, "0900"), []);
+});
+
 test("divider owed: a closed show's divider is due with no story, and survives a restart only through the saved session", () => {
   const owed = (state, items = [], written = new Set()) => L.isDividerOwed(items, written, state, AFTER, toText);
   const programs = new Map();

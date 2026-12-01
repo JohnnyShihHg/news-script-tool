@@ -886,6 +886,15 @@
   }
 
   /**
+   * 自動刷新的清單拿掉開始寫入時間以前的節次（v0.3.57）。例：開始時間 07:00，0600 節的稿
+   * 正在播 0600 時照樣列出（偶爾要手動寫），換到 0700 之後就不再帶著——它們永遠不會自動寫，
+   * 留著只會一直沉在清單最下面、看起來像卡住。手動載入的卡片、目前這一節（currentShow）不動。
+   */
+  function dropBeforeWriteStartShows(items, cfg, currentShow) {
+    return (items ?? []).filter((i) => i?.inews?.show === currentShow || !isBeforeWriteStartShow(i, cfg));
+  }
+
+  /**
    * 已收尾的節次欠著分隔線、即使沒有稿要一起寫（state：{ lastShow, closed, programs }）。
    * 跟寫入時用同一個 composeInewsWrite 算，空的一批算得出文字就是欠著。
    */
@@ -1520,6 +1529,7 @@
     writeStartMinute,
     isBeforeWriteStart,
     isBeforeWriteStartShow,
+    dropBeforeWriteStartShows,
     isDividerOwed,
     needsPrelist,
     applyPrelist,

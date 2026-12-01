@@ -71,6 +71,7 @@ const {
   adoptWrittenPrints,
   isBeforeWriteStart,
   isBeforeWriteStartShow,
+  dropBeforeWriteStartShows,
   isDividerOwed,
   needsPrelist,
   applyPrelist,
@@ -1309,8 +1310,13 @@ async function inewsRound() {
     const hadCards = items.some((i) => i.inews);
     const before = items;
     // 手動載入的卡片（v0.3.15）只活在目前這一節：換節就不接回來。
+    // 開始寫入時間以前的節次（例：0600）換節後不再帶著（v0.3.57），判斷在 logic.js。
     items = sortByTime(
-      keepManualCards(mergeInewsItems(hadCards ? items : [], inewsItemsFromSummary(summary), writtenKeys), before, meta.show)
+      dropBeforeWriteStartShows(
+        keepManualCards(mergeInewsItems(hadCards ? items : [], inewsItemsFromSummary(summary), writtenKeys), before, meta.show),
+        inewsCfg,
+        meta.show
+      )
     );
     rememberInewsVersions(summary);
     if (added.length || changed.length || !hadCards) hasCompared = false;
