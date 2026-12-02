@@ -972,6 +972,8 @@ pub enum RowFate {
     /// 前面有長度 0:00 的直進／LIVE 已經開始播：它播多久沒人知道，依 0:00 推算的
     /// 「已播出」不可信，等製作人重設硬時間（見 `hold_after_open_live`）。
     HeldByOpenLive,
+    /// 排在「預告」底下、長度 0:00 的稿：只是露臉，真的播出時才處理（見 `hold_preview_teasers`）。
+    PreviewTeaser,
 }
 
 /// 新規則的「已播出」：累積時間 ≤ 現在、< 下一個有效節次的開始時間、而且不是殘留稿。
@@ -1131,11 +1133,64 @@ pub fn hold_after_open_live(
         }
         i = end;
     }
+    recount(rows, sel);
+    holds
+}
+
+/// 改過 `fates` 之後重算納入的列和各種計數。
+fn recount(rows: &[RundownRow], sel: &mut Selection) {
     sel.rows = (0..rows.len()).filter(|&j| sel.fates[j] == Some(RowFate::Aired)).collect();
     sel.pending = sel.fates.iter().filter(|f| **f == Some(RowFate::Pending)).count();
     sel.held = sel.fates.iter().filter(|f| **f == Some(RowFate::HeldByOpenLive)).count();
     sel.excluded = sel.fates.iter().filter(|f| matches!(f, Some(f) if *f != RowFate::Aired)).count();
-    holds
+}
+
+/// 預告區的稿（v0.3.58）：標題含預告關鍵字的列（「不預告」不算）往下、到下一個序號以
+/// `page_prefix` 開頭的列（CM、報時）為止，長度 0:00 的列。
+///
+/// 換節前製作人把下一節要播的稿排在「下節預告」底下露臉，長度 0:00、累積時間跟預告
+/// 列一樣，會被判成已播出提前寫進文件；等它真的播出時文件裡已經有這個 slug，就不再
+/// 寫，時間永遠停在預告那一刻（11/22 男追撞噴血1430、11/23 製毒禮儀社0900）。這些列
+/// 改成 `PreviewTeaser` 不處理，真的播出（有長度、不在預告底下）時照常寫。回傳被擋的列。
+pub fn hold_preview_teasers(rows: &[RundownRow], sel: &mut Selection, keyword: &str, page_prefix: &str) -> Vec<usize> {
+    let keyword = keyword.trim();
+    let prefix = page_prefix.trim();
+    if keyword.is_empty() || prefix.is_empty() {
+        return Vec::new();
+    }
+    let negated = format!("不{keyword}");
+    let is_preview = |r: &RundownRow| r.title.contains(keyword) && !r.title.contains(&negated);
+    let mut held = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        if !is_preview(&rows[i]) {
+            i += 1;
+            continue;
+        }
+        // 預告區到這裡結束：CM／報時列、下一個預告列、有長度又有樣式的稿（節目已經接著播了；
+        // 預告底下的普特絲沒有樣式，不算）、有硬時間的非稿件列（下一節的片頭）。露臉的稿本身
+        // 可能被打上硬時間（有樣式、0:00），照樣算預告區。沒有 CM 時也不會一路延伸到下一節的真稿。
+        let ends = |r: &RundownRow| {
+            r.page.trim_start().starts_with(prefix)
+                || is_preview(r)
+                || (r.styled && r.total > 0)
+                || (!r.styled && r.hard.is_some())
+        };
+        let mut j = i + 1;
+        while j < rows.len() && !ends(&rows[j]) {
+            // 沒樣式的列（SOU、空白列）本來就不寫，不用擋，也不要出現在紀錄裡。
+            if rows[j].styled && rows[j].total == 0 && matches!(sel.fates[j], Some(RowFate::Aired | RowFate::Pending)) {
+                sel.fates[j] = Some(RowFate::PreviewTeaser);
+                held.push(j);
+            }
+            j += 1;
+        }
+        i = j;
+    }
+    if !held.is_empty() {
+        recount(rows, sel);
+    }
+    held
 }
 
 /// 匯入時用的檔名：標題加 `.txt`，同名的加 `_2`、`_3`。檔名不能有的字元換成 `_`。
@@ -1698,6 +1753,62 @@ mod tests {
         let mut sel = select_rows(rows, Some(now), &p.current, false, None);
         let holds = hold_after_open_live(rows, &mut sel, now, &p.current, 30);
         (sel, holds)
+    }
+
+    /// 1400 節換節前的預告區（照 12/02 的 rundown 和 11/22 男追撞噴血1430 合成）：
+    /// @@預告 → 預告列 → 露臉的稿 0:00 → 空白列 → CM。
+    fn preview_show() -> HashMap<String, Vec<RundownRow>> {
+        let mut d = HashMap::new();
+        d.insert("1400".to_string(), vec![
+            row("", "片頭", 60, Some(clock(13, 55, 0)), false),
+            styled("A1", "合成前稿1400", 120, None),
+            row("", "@@預告", 0, None, false),
+            styled("*CP3", "預告(慎選有吸引力的)", 0, None),
+            styled("#339", "合成露臉稿1430", 0, None),
+            live("#340", "合成露臉直進1500", "SL", Some(clock(13, 58, 0))),
+            row("", "", 0, None, false),
+            styled("=====", "=====CM4=====", 150, None),
+            styled("A2", "合成後稿1400", 60, None),
+            row("", "(不預告)", 0, None, false),
+            styled("A3", "合成不預告0:00稿", 0, None),
+            row("", "下節預告三", 0, None, false),
+            styled("A4", "合成最後露臉1500", 0, None),
+            row("", "14:55午安片頭", 0, Some(clock(14, 2, 0)), false),
+            styled("A5", "合成片頭後0:00稿", 0, None),
+        ]);
+        d.insert("1300".to_string(), vec![styled("", "片頭", 60, Some(clock(12, 55, 0)))]);
+        d.insert("1500".to_string(), vec![styled("", "片頭", 60, Some(clock(14, 55, 0)))]);
+        d
+    }
+
+    #[test]
+    fn stories_under_a_preview_wait_until_they_really_air() {
+        let d = preview_show();
+        let now = clock(14, 10, 0);
+        let p = plan_at(&d, now, &Default::default());
+        assert_eq!(p.current.slot.show, "1400");
+        let rows = &d["1400"];
+        let mut sel = select_rows(rows, Some(now), &p.current, false, None);
+        assert!(titles(rows, &sel).contains(&"合成露臉稿1430".to_string()), "沒擋的話預告區的稿會被當成已播出");
+        let held = hold_preview_teasers(rows, &mut sel, "預告", "=");
+        // 預告底下到 CM 之間 0:00 的稿（有硬時間、有樣式的也算）、下節預告三底下到片頭之間的稿。
+        assert_eq!(held, [4, 5, 12]);
+        assert_eq!(sel.fates[4], Some(RowFate::PreviewTeaser));
+        let got = titles(rows, &sel);
+        for t in ["合成露臉稿1430", "合成露臉直進1500", "合成最後露臉1500"] {
+            assert!(!got.contains(&t.to_string()), "{t} 不該寫");
+        }
+        // 預告列本身、CM 後的稿、「不預告」底下的稿、有硬時間的片頭之後的稿照常。
+        for t in ["預告(慎選有吸引力的)", "合成後稿1400", "合成不預告0:00稿", "合成片頭後0:00稿"] {
+            assert!(got.contains(&t.to_string()), "{t} 應該照常納入");
+        }
+        assert_eq!(sel.excluded, sel.fates.iter().filter(|f| matches!(f, Some(f) if *f != RowFate::Aired)).count());
+        // 延遲補掃（不看現在時間）一樣擋；關鍵字或序號開頭留空白＝不擋。
+        let mut sweep = select_rows(rows, None, &p.current, false, None);
+        assert_eq!(hold_preview_teasers(rows, &mut sweep, "預告", "="), [4, 5, 12]);
+        let mut off = select_rows(rows, Some(now), &p.current, false, None);
+        assert!(hold_preview_teasers(rows, &mut off, "", "=").is_empty());
+        assert!(hold_preview_teasers(rows, &mut off, "預告", " ").is_empty());
     }
 
     #[test]

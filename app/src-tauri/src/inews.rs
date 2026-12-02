@@ -528,6 +528,11 @@ fn select_now(
     (events, warnings): &mut (&mut Vec<String>, &mut Vec<String>),
 ) -> inews::Selection {
     let mut s = inews::select_rows(rows, Some(now), w, cfg.include_floated, marker);
+    let teasers = inews::hold_preview_teasers(rows, &mut s, &cfg.cutoff_preview_keyword, &cfg.cutoff_page_prefix);
+    if !teasers.is_empty() {
+        let names: Vec<&str> = teasers.iter().map(|&i| rows[i].title.as_str()).collect();
+        events.push(format!("預告區先不寫（排在預告底下、長度 0:00，真的播出時才寫）：{}", names.join("、")));
+    }
     if cfg.hold_after_open_live {
         for h in inews::hold_after_open_live(rows, &mut s, now, w, cfg.open_live_max_minutes) {
             let live = format!("{} {}", clock(h.live_cume), rows[h.live].title);
@@ -541,6 +546,19 @@ fn select_now(
             }
         }
     }
+    s
+}
+
+/// 不看現在時間的判斷（延遲補掃、定時複查、時間校正）：`select_rows` 加上預告區
+/// （排在「預告」底下、長度 0:00 的稿不處理，v0.3.58）。
+fn select_aired(
+    cfg: &InewsConfig,
+    rows: &[RundownRow],
+    w: &inews::Window,
+    marker: inews::MarkerCutoff,
+) -> inews::Selection {
+    let mut s = inews::select_rows(rows, None, w, cfg.include_floated, marker);
+    inews::hold_preview_teasers(rows, &mut s, &cfg.cutoff_preview_keyword, &cfg.cutoff_page_prefix);
     s
 }
 
@@ -956,7 +974,7 @@ impl InewsState {
             if let Some(w) = sweep {
                 rundown_of(self, &mut rundowns, &w.slot.show, &mut retrieved)?;
                 let rows = rows_of(&rundowns, &w.slot.show);
-                let s = inews::select_rows(&rows, None, &w, cfg.include_floated, marker);
+                let s = select_aired(cfg, &rows, &w, marker);
                 events.push(format!(
                     "補掃 {}：範圍 {}，納入 {} 則，最後一則 {}",
                     w.slot.show,
@@ -1000,7 +1018,7 @@ impl InewsState {
                         continue;
                     }
                     let rows = rows_of(&rundowns, &w.slot.show);
-                    let s = inews::select_rows(&rows, None, &w, cfg.include_floated, marker);
+                    let s = select_aired(cfg, &rows, &w, marker);
                     for &i in &s.rows {
                         let key = rundowns[&w.slot.show][i].0.story_key();
                         // 非新聞列（CM、分隔列、主編、片頭、空白 slug）不撿（v0.3.35）：11/19 撿回
@@ -1155,7 +1173,7 @@ impl InewsState {
             if open && !prev.slot.off_air {
                 rundown_of(self, &mut rundowns, &prev.slot.show, &mut retrieved)?;
                 let rows = rows_of(&rundowns, &prev.slot.show);
-                let s = inews::select_rows(&rows, None, prev, cfg.include_floated, marker);
+                let s = select_aired(cfg, &rows, prev, marker);
                 time_rows.extend(
                     s.rows
                         .iter()
