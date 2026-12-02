@@ -522,6 +522,23 @@ impl ShowProbe {
             has_stories: rows.iter().any(|r| !r.floated && r.styled),
         }
     }
+
+    /// 同 `of`，再加上停播節目的判斷（v0.3.59）：slug 開頭對得到 `programs`（例：`關鍵KS`）、
+    /// 而且整份沒有硬時間，就算空節次（停播），不管裡面有沒有殘留的稿。
+    ///
+    /// 12/01、12/02 關鍵時刻的 rundown 留著從新聞 rundown 搬來的 秀燕說交接1100（SO），
+    /// 被當成有稿的一般節次，22 點沒寫「==== 22 關鍵時刻 ====」。新聞節一定有硬時間，
+    /// 兩個條件一起看才不會把還沒打硬時間的新聞節誤判成停播。
+    pub fn of_show<'a>(rows: &[RundownRow], programs: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut probe = Self::of(rows);
+        if probe.has_stories && probe.first_hard.is_none() {
+            let prefixes: Vec<&str> = programs.into_iter().map(str::trim).filter(|p| !p.is_empty()).collect();
+            if rows.iter().any(|r| prefixes.iter().any(|p| r.title.trim().starts_with(p))) {
+                probe.has_stories = false;
+            }
+        }
+        probe
+    }
 }
 
 /// 一個有效節次：名稱、整點、實際開始時間。
@@ -1368,6 +1385,13 @@ mod tests {
         plan_slots(&names, now, spans, 5, true, &mut probe).unwrap()
     }
 
+    /// 同 `plan_at`，探測用 `ShowProbe::of_show`（帶停播節目設定），跟 App 一樣。
+    fn plan_slots_with(d: &HashMap<String, Vec<RundownRow>>, now: u32, spans: &std::collections::BTreeMap<String, String>, programs: &[&str]) -> Plan {
+        let names: Vec<String> = d.keys().cloned().collect();
+        let mut probe = |name: &str| ShowProbe::of_show(d.get(name).map_or(&[][..], |r| r.as_slice()), programs.iter().copied());
+        plan_slots(&names, now, spans, 5, true, &mut probe).unwrap()
+    }
+
     #[test]
     fn earlier_windows_walk_back_over_valid_shows_only() {
         let d = day();
@@ -1655,6 +1679,35 @@ mod tests {
         let p = plan_at(&d, clock(3, 0, 0), &night_spans());
         assert_eq!(p.current.slot.show, "0100");
         assert_eq!(p.current.next.as_ref().unwrap().show, "0600");
+    }
+
+    #[test]
+    fn a_program_rundown_with_a_leftover_story_is_still_off_air() {
+        // 12/01、12/02 的 2200：關鍵時刻 rundown 沒有硬時間，留著一則從新聞 rundown 搬來的稿。
+        let program = vec![
+            row("", "當天錄影來賓名單", 0, None, false),
+            row("", "關鍵KS合成片段", 0, None, false),
+            styled("", "合成殘留稿1100", 0, None),
+        ];
+        assert!(ShowProbe::of(&program).has_stories, "舊判斷：有殘留稿就當一般節次");
+        let probe = ShowProbe::of_show(&program, ["關鍵KS"]);
+        assert!(!probe.has_stories, "對得到節目、沒有硬時間：停播");
+        // 沒設節目、或設定空白：照舊。
+        assert!(ShowProbe::of_show(&program, []).has_stories);
+        assert!(ShowProbe::of_show(&program, [" "]).has_stories);
+        // 新聞節：有硬時間，就算有一列 關鍵KS 開頭（宣傳）也照常是有稿的節次。
+        let mut news = program.clone();
+        news[0].hard = Some(clock(21, 55, 0));
+        assert!(ShowProbe::of_show(&news, ["關鍵KS"]).has_stories);
+        // 新聞節還沒打硬時間、但沒有節目列：照常有稿。
+        let plain = vec![styled("A1", "合成新聞2200", 60, None)];
+        assert!(ShowProbe::of_show(&plain, ["關鍵KS"]).has_stories);
+        // 換到規劃節次：用新判斷，2200 是停播節次。
+        let mut d = weekday_night();
+        d.insert("2200".to_string(), program);
+        let p = plan_slots_with(&d, clock(22, 5, 0), &night_spans(), &["關鍵KS"]);
+        assert_eq!(p.current.slot.show, "2200");
+        assert!(p.current.slot.off_air);
     }
 
     #[test]

@@ -853,7 +853,7 @@ impl InewsState {
                     }
                 }
                 let rows: Vec<RundownRow> = rundowns[show].iter().map(|(e, s)| RundownRow::from_story(s, e.floated)).collect();
-                inews::ShowProbe::of(&rows)
+                inews::ShowProbe::of_show(&rows, cfg.programs.keys().map(String::as_str))
             };
             inews::plan_slots(&names, now, &cfg.slot_spans, cfg.lead_minutes, cfg.off_air_on_empty, &mut probe)
         };
@@ -1413,7 +1413,7 @@ impl InewsState {
                     }
                 }
                 let rows: Vec<RundownRow> = rundowns[show].iter().map(|(e, s)| RundownRow::from_story(s, e.floated)).collect();
-                inews::ShowProbe::of(&rows)
+                inews::ShowProbe::of_show(&rows, cfg.programs.keys().map(String::as_str))
             };
             inews::earlier_windows(names, now, &cfg.slot_spans, cfg.lead_minutes, cfg.off_air_on_empty, &mut probe, 24)
         };
