@@ -86,10 +86,28 @@ const {
   COLLAB_NOT_READY,
   isCollabNotReady,
   slugLineMarker,
+  activityPausesAuto,
   cutDayKey,
   cutLabel,
   cutRows,
   cutStats,
+  CUT_FRAME,
+  cutClockText,
+  cutEditFor,
+  cutWiden,
+  cutSetEdge,
+  cutSetHead,
+  cutKey,
+  cutFrameAt,
+  cutPos,
+  cutTicks,
+  cutTimeOf,
+  cutEdited,
+  cutRequestOf,
+  cutPreviewMap,
+  cutSeekTime,
+  cutFrameOfMedia,
+  cutRequestState,
 } = window.AppLogic;
 
 /** @type {Array<{dto: any, id: string, included: boolean, title: string, body: string, keywords: string, keywordStatus: string, keywordError: string}>} */
@@ -1370,7 +1388,9 @@ const PAUSE_MAX_MS = 180_000;
 let lastMainActivityAt = 0;
 let pausedSince = 0;
 for (const type of ["mousedown", "keydown", "wheel", "input", "touchstart"]) {
-  document.addEventListener(type, () => { lastMainActivityAt = Date.now(); }, true);
+  document.addEventListener(type, () => {
+    if (activityPausesAuto(viewMode)) lastMainActivityAt = Date.now();
+  }, true);
 }
 
 /** 這一輪要不要暫停自動比對與寫入。最長暫停 PAUSE_MAX_MS，之後強制跑一次。 */
@@ -2612,7 +2632,11 @@ ${sec("evening", "晚報", `
 ${sec("cut", "剪輯", `
             ${check("cut.enabled", config.cut.enabled, "顯示「剪輯」分頁（自動剪輯的成品檢查）")}
             ${text("自動剪輯資料夾", "cut.root", config.cut.root)}
-            <div class="muted">自動剪輯程式的輸出資料夾（裡面有 state、review 和每天的成品）。這裡只讀它的紀錄、播成品；按「對」會在 review 資料夾留一個小檔給它算正確率。</div>`)}
+            <div class="muted">自動剪輯程式的輸出資料夾（裡面有 state、review 和每天的成品）。這裡只讀它的紀錄、播成品；按「對」會在 review 資料夾留一個小檔給它算正確率。</div>
+            ${text("剪輯程式資料夾", "cut.program_dir", config.cut.program_dir)}
+            ${text("Python", "cut.python", config.cut.python)}
+            ${text("預覽暫存資料夾（空白＝系統暫存的 news-cut-preview）", "cut.preview_dir", config.cut.preview_dir)}
+            <div class="muted">時間軸的 ch04 預覽和縮圖是叫剪輯程式（python -m news_cut）做的；按「重新出片」只寫一個需求檔，由監看中的剪輯程式出片。</div>`)}
 ${sec("misc", "提醒、外觀與維護", `
             <h4 class="settings-sub">審查與提示音</h4>
             ${check("inews.unknown_review", s.unknown_review, "未知樣式跳出審查視窗（寫入或略過）")}
@@ -3448,7 +3472,9 @@ window.addEventListener("beforeunload", () => { if (evSaveTimer) saveEveningNow(
 // 判斷（分組、標籤、統計）都在 logic.js 的 cutRows／cutLabel／cutStats。
 
 const CUT_RELOAD_MS = 20000;
-let cutDay = { state: {}, reviews: {}, root: "" };
+/** 有重剪需求在等結果時，每 3 秒看一次（§3.2）。 */
+const CUT_RELOAD_PENDING_MS = 3000;
+let cutDay = { state: {}, reviews: {}, root: "", pending: [], results: {} };
 let cutFilter = "all";
 let cutSelected = "";
 /** 右邊目前畫的那一則（slug + 內容），內容沒變就不重畫，播到一半的影片不會被打斷。 */
@@ -3471,34 +3497,67 @@ function cutMsg(text, kind = "") {
 }
 
 function cutOnShow(visible) {
-  if (cutTimer) clearInterval(cutTimer);
+  if (cutTimer) clearTimeout(cutTimer);
   cutTimer = null;
-  if (!visible) return;
+  if (!visible) {
+    const v = el("cutVideo");
+    if (v) v.pause();
+    return;
+  }
   if (!el("cutDate").value) el("cutDate").value = todayIso();
   loadCutDay();
-  // 只在這頁開著、視窗看得到時才重讀。
-  cutTimer = setInterval(() => {
-    if (!document.hidden) loadCutDay();
-  }, CUT_RELOAD_MS);
+}
+
+/** 只在這頁開著、視窗看得到時才重讀；有重剪在等結果就讀快一點。 */
+function cutScheduleReload() {
+  if (cutTimer) clearTimeout(cutTimer);
+  if (viewMode !== "cut") return;
+  const wait = cutDay.pending.length ? CUT_RELOAD_PENDING_MS : CUT_RELOAD_MS;
+  cutTimer = setTimeout(() => {
+    if (document.hidden) cutScheduleReload();
+    else loadCutDay();
+  }, wait);
 }
 
 async function loadCutDay() {
   if (cutLoading) return;
   cutLoading = true;
   const day = cutDayKey(el("cutDate").value);
+  const before = cutDay.results;
   try {
     const data = await invoke("cut_load_day", { day });
-    cutDay = { state: data.state || {}, reviews: data.reviews || {}, root: data.root };
+    cutDay = {
+      state: data.state || {},
+      reviews: data.reviews || {},
+      root: data.root,
+      pending: data.pending || [],
+      results: data.results || {},
+    };
+    cutLogNewResults(before, cutDay.results);
     cutMsg(data.state ? "" : `${el("cutDate").value} 還沒有自動剪輯的紀錄。`);
     const now = new Date();
     el("cutUpdated").textContent = now.toTimeString().slice(0, 8);
   } catch (err) {
-    cutDay = { state: {}, reviews: {}, root: "" };
+    cutDay = { state: {}, reviews: {}, root: "", pending: [], results: {} };
     cutMsg(`⚠ 讀不到自動剪輯資料：${err}（設定 → 剪輯 可以改資料夾）`, "error");
   } finally {
     cutLoading = false;
   }
   renderCut();
+  cutScheduleReload();
+}
+
+/** 重剪結果回來（done\ 多了新的結果檔）記一行決策紀錄。第一次讀（開頁）不記，那些是舊的。 */
+let cutResultsSeen = null;
+function cutLogNewResults(before, now) {
+  const seen = cutResultsSeen;
+  cutResultsSeen = new Set(Object.values(now).map((r) => r.file));
+  if (!seen || before === now) return;
+  for (const [slug, r] of Object.entries(now)) {
+    if (seen.has(r.file)) continue;
+    const st = cutRequestState(slug, [], { [slug]: r }, Date.now());
+    logDecision(`[剪輯] 重剪結果：${slug}　${st.text}`);
+  }
 }
 
 function cutClock(s) {
@@ -3533,6 +3592,7 @@ function renderCut() {
       .join("");
   }
   renderCutDetail();
+  renderCutRequestNote();
 }
 
 function renderCutDetail() {
@@ -3554,18 +3614,51 @@ function renderCutDetail() {
     ? `<video id="cutVideo" class="cut-video" controls preload="metadata" src="${escapeHtml(convertFileSrc(rec.output, "cutvideo"))}"></video>`
     : `<div class="cut-novideo">${rec.status === "已剪輯" ? "找不到成品路徑" : "還沒有成品"}</div>`;
   const right = review?.verdict === "對";
+  // 時間軸跟著「這則目前的成品」：換一則或成品換新（重剪成功）才重來，20 秒重讀不打斷拖到一半的起訖。
+  const editKey = `${cutSelected}|${rec.start}|${rec.end}`;
+  if (editKey !== cutEditKey) {
+    cutEditKey = editKey;
+    cutEdit = cutEditFor(rec);
+    cutPlayer = "product";
+    cutPv = null;
+    cutThumbs = null;
+    cutShownFrame = null;
+    if (cutEdit) cutLoadMedia();
+  }
+  const timeline = cutEdit
+    ? `<div class="cut-player-switch">
+        <button id="cutShowProductBtn" class="small">成品</button>
+        <button id="cutShowPreviewBtn" class="small">ch04 預覽</button>
+        <span id="cutFrameNote" class="muted"></span>
+      </div>
+      <div id="cutTl" class="cut-tl" tabindex="0" title="點或拖：移播放頭；拖藍框兩端：改起點／終點。← → 一格、Shift 一秒、I／O 設起訖、空白播放">
+        <div class="cut-tl-ruler" id="cutTlRuler"></div>
+        <div class="cut-tl-bar"><div class="cut-tl-barfill" id="cutTlBar">BAR</div></div>
+        <div class="cut-tl-strip" id="cutTlStrip"></div>
+        <div class="cut-tl-dim left" id="cutTlDimL"></div>
+        <div class="cut-tl-dim right" id="cutTlDimR"></div>
+        <div class="cut-tl-range" id="cutTlRange"><span class="cut-tl-h in"></span><span class="cut-tl-h out"></span></div>
+        <div class="cut-tl-head" id="cutTlHead"></div>
+      </div>
+      <div class="cut-tl-info" id="cutTlInfo"></div>`
+    : "";
   box.innerHTML = `
     <div class="cut-head">
       <h3>${escapeHtml(cutSelected)}</h3>
       <span class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
     </div>
-    ${video}
+    ${cutEdit ? `<video id="cutVideo" class="cut-video" controls preload="metadata"></video>` : video}
+    ${timeline}
     <div class="cut-actions">
       <button id="cutRightBtn" class="${right ? "" : "primary"}" ${rec.status === "已剪輯" ? "" : "disabled"}
         title="${right ? "撤回「對」" : "這則剪得對（記進正確率）"}">${right ? "撤回「對」" : "對"}</button>
+      ${cutEdit ? `<button id="cutRecutBtn" title="用時間軸上的起訖重新出片（舊成品搬到 舊版\\）">重新出片</button>
+      <button id="cutUndoBtn" title="起訖回到目前成品的位置">還原</button>
+      <button id="cutWidenBtn" title="時間軸前後各多 30 秒（起點錯很多時用）">擴大範圍</button>` : ""}
       <button id="cutRevealBtn" ${rec.output ? "" : "disabled"}>開資料夾</button>
       <span id="cutActionNote" class="muted"></span>
     </div>
+    <div id="cutRequestNote" class="cut-request-note hidden"></div>
     <div class="cut-info">
       ${kv("節次", rec.show)}
       ${kv("樣式", rec.style)}
@@ -3580,6 +3673,344 @@ function renderCutDetail() {
     ${notes.length ? `<ul class="cut-notes">${notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>` : ""}`;
   el("cutRightBtn").addEventListener("click", () => cutSaveVerdict(cutSelected, right ? "" : "對"));
   el("cutRevealBtn").addEventListener("click", () => cutReveal(rec.output));
+  if (cutEdit) cutWireTimeline(rec);
+  renderCutRequestNote();
+}
+
+// --- 時間軸（§4.4）：判斷都在 logic.js（cutEditFor／cutSetEdge／cutKey…），這裡只畫和接事件 ----
+
+/** 這則的起訖（格號）、播放頭、選中端點；只放記憶體，重開 App 回到成品位置（沒送出的修改不保留，刻意）。 */
+let cutEdit = null;
+let cutEditKey = "";
+/** 播放器現在放的：成品 "product"／ch04 預覽 "preview"。 */
+let cutPlayer = "product";
+/** ch04 預覽片段：{token, loading, error, url, map, ready}。map 見 logic.js cutPreviewMap。 */
+let cutPv = null;
+/** 縮圖：{token, loading, error, items:[{url, f}]}。 */
+let cutThumbs = null;
+/** 每次要預覽／縮圖都換新號；回來的號碼不對（已經換別則）就丟掉。 */
+let cutMediaSeq = 0;
+/** requestVideoFrameCallback 讀到畫面上實際那一格：{want, got}（§4.4.1 第 6 點）。 */
+let cutShownFrame = null;
+let cutThumbsDrawn = -1;
+let cutDrag = null;
+
+function cutLoadMedia() {
+  const edit = cutEdit;
+  const day = cutDayKey(el("cutDate").value);
+  const token = ++cutMediaSeq;
+  const from = cutTimeOf(edit, edit.view.a);
+  const to = cutTimeOf(edit, edit.view.b + 1);
+  cutPv = { token, loading: true, asked: Date.now(), seconds: Math.round(to - from) };
+  cutThumbs = { token, loading: true };
+  invoke("cut_thumbs", { day, from, to, count: 24, name: `th${token}` })
+    .then((r) => {
+      if (cutThumbs?.token !== token) return;
+      const items = (r.items || []).map((it) => ({
+        url: convertFileSrc(`${r.dir}\\${it.file}`, "cutvideo"),
+        f: Math.round((it.t - edit.origin) / CUT_FRAME),
+      }));
+      cutThumbs = { token, items };
+      renderCutTimeline();
+    })
+    .catch((err) => {
+      if (cutThumbs?.token !== token) return;
+      cutThumbs = { token, error: String(err) };
+      logDecision(`[剪輯] 縮圖失敗：${cutSelected}　${err}`);
+      renderCutTimeline();
+    });
+  invoke("cut_preview", { day, from, to, name: `pv${token}` })
+    .then((r) => {
+      if (cutPv?.token !== token) return;
+      cutPv = { token, url: convertFileSrc(r.out, "cutvideo"), map: cutPreviewMap(cutEdit, r), ready: false };
+      if (cutPlayer === "preview") cutUsePreview();
+      renderCutTimeline();
+    })
+    .catch((err) => {
+      if (cutPv?.token !== token) return;
+      cutPv = { token, error: String(err) };
+      logDecision(`[剪輯] ch04 預覽失敗：${cutSelected}　${err}`);
+      renderCutTimeline();
+    });
+}
+
+function cutWireTimeline(rec) {
+  const video = el("cutVideo");
+  cutPlayer = "product";
+  if (rec.output) video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+  // 播成品時播放頭跟著走：成品第 i 格＝時間軸第 baseIn + i 格。
+  video.addEventListener("timeupdate", () => {
+    if (cutPlayer !== "product" || !cutEdit || cutDrag) return;
+    cutEdit = cutSetHead(cutEdit, cutEdit.baseIn + Math.floor(video.currentTime / CUT_FRAME));
+    renderCutTimeline();
+  });
+  video.addEventListener("play", () => cutFollowPlayback(video));
+  el("cutShowProductBtn").addEventListener("click", () => cutUseProduct(rec));
+  el("cutShowPreviewBtn").addEventListener("click", () => cutUsePreview());
+  el("cutRecutBtn").addEventListener("click", () => cutSubmitRecut());
+  el("cutUndoBtn").addEventListener("click", () => {
+    cutEdit = { ...cutEdit, inF: cutEdit.baseIn, outF: cutEdit.baseOut, sel: "" };
+    renderCutTimeline();
+  });
+  el("cutWidenBtn").addEventListener("click", () => {
+    cutEdit = cutWiden(cutEdit);
+    cutThumbsDrawn = -1;
+    cutLoadMedia();
+    renderCutTimeline();
+  });
+  const tl = el("cutTl");
+  tl.addEventListener("pointerdown", (e) => {
+    if (!cutEdit) return;
+    const rect = tl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const xIn = cutPos(cutEdit.inF, cutEdit.view) * rect.width;
+    const xOut = cutPos(cutEdit.outF + 1, cutEdit.view) * rect.width;
+    // 兩端各有 7 px 可抓；靠近兩端時抓比較近的那一端。
+    const dIn = Math.abs(x - xIn);
+    const dOut = Math.abs(x - xOut);
+    const kind = Math.min(dIn, dOut) <= 7 ? (dIn <= dOut ? "in" : "out") : "head";
+    cutDrag = { kind, rect };
+    cutEdit = { ...cutEdit, sel: kind === "head" ? cutEdit.sel : kind };
+    tl.setPointerCapture(e.pointerId);
+    tl.focus();
+    cutDragTo(x);
+  });
+  tl.addEventListener("pointermove", (e) => {
+    if (cutDrag) cutDragTo(e.clientX - cutDrag.rect.left);
+  });
+  const end = () => {
+    cutDrag = null;
+  };
+  tl.addEventListener("pointerup", end);
+  tl.addEventListener("pointercancel", end);
+  renderCutTimeline();
+}
+
+function cutDragTo(x) {
+  const f = cutFrameAt(x, cutDrag.rect.width, cutEdit.view);
+  if (cutDrag.kind === "in") {
+    cutEdit = cutSetEdge(cutEdit, "in", f);
+    cutEdit = cutSetHead(cutEdit, cutEdit.inF);
+  } else if (cutDrag.kind === "out") {
+    cutEdit = cutSetEdge(cutEdit, "out", f);
+    cutEdit = cutSetHead(cutEdit, cutEdit.outF);
+  } else {
+    cutEdit = cutSetHead(cutEdit, f);
+  }
+  cutShowHead();
+}
+
+/** 播放頭移動後：換成 ch04 預覽並跳到那一格（預覽還沒好就只動時間軸，縮圖先頂著）。 */
+function cutShowHead() {
+  if (cutPlayer !== "preview") cutUsePreview();
+  else cutSeekHead();
+  renderCutTimeline();
+}
+
+function cutUseProduct(rec) {
+  const video = el("cutVideo");
+  if (!video || !rec.output) return;
+  cutPlayer = "product";
+  delete video.dataset.src;
+  video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+  renderCutTimeline();
+}
+
+function cutUsePreview() {
+  cutPlayer = "preview";
+  const video = el("cutVideo");
+  if (!video || !cutPv?.url) {
+    renderCutTimeline();
+    return;
+  }
+  if (video.dataset.src === cutPv.url) {
+    cutSeekHead();
+    return;
+  }
+  const pv = cutPv;
+  video.pause();
+  video.dataset.src = pv.url;
+  video.src = pv.url;
+  video.addEventListener(
+    "loadeddata",
+    () => {
+      if (cutPv !== pv) return;
+      pv.ready = true;
+      cutSeekHead();
+    },
+    { once: true },
+  );
+}
+
+/** 跳到播放頭那一格的正中間，再用 requestVideoFrameCallback 確認畫面上真的是那一格（不是就再跳一次）。 */
+function cutSeekHead(retry = 1) {
+  const video = el("cutVideo");
+  if (!video || cutPlayer !== "preview" || !cutPv?.ready) return;
+  const t = cutSeekTime(cutPv.map, cutEdit.head);
+  if (t === null) {
+    cutShownFrame = { want: cutEdit.head, got: null };
+    renderCutTimeline();
+    return;
+  }
+  const want = cutEdit.head;
+  if (Math.abs(video.currentTime - t) < CUT_FRAME / 4 && cutShownFrame?.got === want) return;
+  video.currentTime = t;
+  if (typeof video.requestVideoFrameCallback !== "function") return;
+  video.requestVideoFrameCallback((_now, meta) => {
+    if (cutPlayer !== "preview" || cutEdit?.head !== want) return;
+    const got = cutFrameOfMedia(cutPv.map, meta.mediaTime);
+    cutShownFrame = { want, got };
+    if (got !== want && retry > 0) {
+      cutSeekHead(retry - 1);
+      return;
+    }
+    if (got !== want) logDecision(`[剪輯] 預覽畫面格號對不上：要第 ${want} 格，畫面是第 ${got} 格（${cutSelected}）`);
+    renderCutTimeline();
+  });
+}
+
+function renderCutTimeline() {
+  const edit = cutEdit;
+  if (!edit || !el("cutTl")) return;
+  const { view } = edit;
+  const pct = (f) => `${(cutPos(f, view) * 100).toFixed(4)}%`;
+  const ruler = el("cutTlRuler");
+  const ticks = cutTicks(edit);
+  const rulerSig = `${view.a}|${view.b}`;
+  if (ruler.dataset.sig !== rulerSig) {
+    ruler.dataset.sig = rulerSig;
+    ruler.innerHTML = ticks
+      .map((t) => `<span class="cut-tl-tick" style="left:${(t.pos * 100).toFixed(3)}%">${escapeHtml(t.label)}</span>`)
+      .join("");
+  }
+  const strip = el("cutTlStrip");
+  const thumbSig = cutThumbs?.items ? cutThumbs.token : cutThumbs?.error ? -2 : -3;
+  if (cutThumbsDrawn !== thumbSig) {
+    cutThumbsDrawn = thumbSig;
+    if (cutThumbs?.items) {
+      const w = 100 / Math.max(cutThumbs.items.length, 1);
+      strip.innerHTML = cutThumbs.items
+        .map((it) => `<img alt="" src="${escapeHtml(it.url)}" style="left:${pct(it.f)};width:${w.toFixed(3)}%">`)
+        .join("");
+    } else {
+      strip.innerHTML = `<span class="cut-tl-wait">${cutThumbs?.error ? `縮圖失敗：${escapeHtml(cutThumbs.error)}` : "縮圖準備中…"}</span>`;
+    }
+  }
+  const left = pct(edit.inF);
+  const width = `${((cutPos(edit.outF + 1, view) - cutPos(edit.inF, view)) * 100).toFixed(4)}%`;
+  Object.assign(el("cutTlRange").style, { left, width });
+  Object.assign(el("cutTlBar").style, { left, width });
+  el("cutTlRange").classList.toggle("sel-in", edit.sel === "in");
+  el("cutTlRange").classList.toggle("sel-out", edit.sel === "out");
+  el("cutTlDimL").style.width = left;
+  el("cutTlDimR").style.left = pct(edit.outF + 1);
+  el("cutTlHead").style.left = pct(edit.head);
+
+  const edited = cutEdited(edit);
+  const frames = edit.outF - edit.inF + 1;
+  const inT = cutTimeOf(edit, edit.inF);
+  el("cutTlInfo").innerHTML = `
+    <span class="${edited ? "cut-edited" : ""}">起 <b class="mono">${cutClockText(inT)}</b>
+    訖 <b class="mono">${cutClockText(inT + frames * CUT_FRAME)}</b>
+    長 <b class="mono">${(frames * CUT_FRAME).toFixed(2)}</b> 秒（${frames} 格）</span>
+    <span class="muted">播放頭 <span class="mono">${cutClockText(cutTimeOf(edit, edit.head))}</span></span>
+    ${edited ? `<span class="cut-edited">已改，按「重新出片」才生效</span>` : ""}`;
+
+  const req = cutRequestState(cutSelected, cutDay.pending, cutDay.results, Date.now());
+  const busy = req.kind === "waiting" || req.kind === "stale";
+  const mismatch = cutShownFrame && cutShownFrame.got !== null && cutShownFrame.got !== cutShownFrame.want;
+  const recut = el("cutRecutBtn");
+  recut.disabled = !edited || busy || mismatch;
+  recut.classList.toggle("primary", edited && !busy && !mismatch);
+  recut.title = busy ? "上一個重剪需求還在處理" : mismatch ? "預覽畫面的格號跟時間軸對不上，不能送出" : "用時間軸上的起訖重新出片（舊成品搬到 舊版\\）";
+  el("cutUndoBtn").disabled = !edited;
+  el("cutShowProductBtn").classList.toggle("active", cutPlayer === "product");
+  el("cutShowPreviewBtn").classList.toggle("active", cutPlayer === "preview");
+
+  let note = "";
+  if (cutPlayer === "preview") {
+    if (cutPv?.loading) note = `ch04 預覽準備中（${cutPv.seconds} 秒的範圍，約 ${Math.max(3, Math.round(cutPv.seconds / 10))} 秒）…`;
+    else if (cutPv?.error) note = `⚠ ch04 預覽失敗：${cutPv.error}`;
+    else if (cutShownFrame?.got === null) note = "播放頭在預覽範圍外";
+    else if (mismatch) note = `⚠ 畫面是第 ${cutShownFrame.got} 格，時間軸是第 ${cutShownFrame.want} 格：不能送出`;
+    else if (cutShownFrame) note = "畫面格號已確認 ✓";
+  }
+  el("cutFrameNote").textContent = note;
+}
+
+/** 重剪進度那一行（出片中／等錄影／剪輯程式沒在跑／結果）。每次重讀都更新，不重畫整個右邊。 */
+function renderCutRequestNote() {
+  const node = el("cutRequestNote");
+  if (!node) return;
+  const st = cutRequestState(cutSelected, cutDay.pending, cutDay.results, Date.now());
+  node.className = `cut-request-note cut-req-${st.kind}${st.kind === "none" ? " hidden" : ""}`;
+  node.textContent = st.text;
+  if (cutEdit) renderCutTimeline();
+}
+
+async function cutSubmitRecut() {
+  if (!cutEdit || !cutEdited(cutEdit)) return;
+  const slug = cutSelected;
+  const day = cutDayKey(el("cutDate").value);
+  const req = cutRequestOf(cutEdit);
+  const rec = cutDay.state[slug];
+  const range = `${cutClockText(req.start)}–${cutClockText(req.end)}（${req.frames} 格）`;
+  try {
+    await invoke("cut_request", { day, slug, start: req.start, frames: req.frames });
+    await invoke("cut_save_review", { day, slug, verdict: "重剪" });
+    logDecision(`[剪輯] 送出重剪：${slug}　${rec?.start_clock || "?"}–${rec?.end_clock || "?"} → ${range}`);
+  } catch (err) {
+    el("cutActionNote").textContent = `⚠ 送不出去：${err}`;
+    logDecision(`[剪輯] 送出重剪失敗：${slug}　${range}　${err}`);
+    return;
+  }
+  el("cutActionNote").textContent = "";
+  await loadCutDay();
+}
+
+/** 時間軸改了還沒送出就要離開這則：先問。 */
+function cutLeaveOk() {
+  if (!cutEdit || !cutEdited(cutEdit)) return true;
+  return window.confirm(`「${cutSelected}」的起訖改了還沒按「重新出片」，要放棄修改嗎？`);
+}
+
+// ← → I O 空白 Esc（§4.4）。游標在輸入框或設定視窗裡時不搶。
+document.addEventListener("keydown", (e) => {
+  if (viewMode !== "cut" || !cutEdit || e.ctrlKey || e.altKey || e.metaKey) return;
+  if (document.querySelector(".modal-backdrop") || el("settingsBackdrop")) return;
+  const a = document.activeElement;
+  if (a && (a.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName))) return;
+  const r = cutKey(cutEdit, e.key, e.shiftKey);
+  if (r.action === null) return;
+  e.preventDefault();
+  if (r.action === "play") {
+    const video = el("cutVideo");
+    if (video) {
+      if (video.paused) {
+        video.play().catch((err) => {
+          el("cutActionNote").textContent = `⚠ 播不了：${err}`;
+        });
+      } else video.pause();
+    }
+    return;
+  }
+  const moved = r.edit.head !== cutEdit.head;
+  cutEdit = r.edit;
+  if (moved) cutShowHead();
+  else renderCutTimeline();
+});
+
+/** 預覽播放：播放頭跟著畫面上那一格走（requestVideoFrameCallback 每格回報一次）。 */
+function cutFollowPlayback(video) {
+  if (cutPlayer !== "preview" || typeof video.requestVideoFrameCallback !== "function") return;
+  const step = (_now, meta) => {
+    if (cutPlayer !== "preview" || video.paused || !cutEdit) return;
+    cutEdit = cutSetHead(cutEdit, cutFrameOfMedia(cutPv.map, meta.mediaTime));
+    cutShownFrame = { want: cutEdit.head, got: cutEdit.head };
+    renderCutTimeline();
+    video.requestVideoFrameCallback(step);
+  };
+  video.requestVideoFrameCallback(step);
 }
 
 async function cutSaveVerdict(slug, verdict) {
@@ -3607,7 +4038,7 @@ async function cutReveal(path) {
 
 el("cutList").addEventListener("click", (e) => {
   const row = e.target.closest(".cut-row");
-  if (!row) return;
+  if (!row || row.dataset.slug === cutSelected || !cutLeaveOk()) return;
   cutSelected = row.dataset.slug;
   for (const r of el("cutList").querySelectorAll(".cut-row")) r.classList.toggle("selected", r === row);
   renderCutDetail();
@@ -3622,6 +4053,9 @@ el("cutFilters").addEventListener("click", (e) => {
 el("cutShowSkipped").addEventListener("change", renderCut);
 el("cutDate").addEventListener("change", () => {
   cutSelected = "";
+  cutResultsSeen = null;
+  cutEdit = null;
+  cutEditKey = "";
   loadCutDay();
 });
 el("cutReloadBtn").addEventListener("click", loadCutDay);

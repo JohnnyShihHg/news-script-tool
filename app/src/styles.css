@@ -1066,3 +1066,74 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 .cut-kv small { color: var(--muted); font-size: var(--fs-s); }
 .cut-kv span { overflow-wrap: anywhere; }
 .cut-notes { margin: 10px 0 0; padding-left: 1.2em; color: var(--muted); font-size: var(--fs-s); }
+
+/* 時間軸（§4.4）：尺規、BAR、縮圖條三列；藍框＝剪輯範圍，紅線＝播放頭 */
+.cut-player-switch { display: flex; align-items: center; gap: 6px; margin: 8px 0 4px; }
+.cut-player-switch button.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.cut-tl {
+  position: relative;
+  height: 108px;
+  margin-top: 4px;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  cursor: pointer;
+}
+.cut-tl:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cut-tl-ruler { position: absolute; left: 0; right: 0; top: 0; height: 20px; border-bottom: 1px solid var(--border); }
+.cut-tl-tick {
+  position: absolute;
+  top: 0;
+  height: 20px;
+  padding-left: 3px;
+  border-left: 1px solid var(--muted);
+  font-size: 11px;
+  line-height: 20px;
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.cut-tl-bar { position: absolute; left: 0; right: 0; top: 21px; height: 16px; }
+.cut-tl-barfill {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  background: var(--warn);
+  color: #fff;
+  font-size: 10px;
+  line-height: 12px;
+  padding-left: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+}
+.cut-tl-strip { position: absolute; left: 0; right: 0; top: 38px; bottom: 0; background: #000; }
+.cut-tl-strip img { position: absolute; top: 0; height: 100%; object-fit: cover; pointer-events: none; }
+.cut-tl-wait { position: absolute; left: 8px; top: 24px; color: #bbb; font-size: var(--fs-s); }
+.cut-tl-dim { position: absolute; top: 38px; bottom: 0; background: rgba(0, 0, 0, 0.6); pointer-events: none; }
+.cut-tl-dim.left { left: 0; }
+.cut-tl-dim.right { right: 0; }
+.cut-tl-range {
+  position: absolute;
+  top: 38px;
+  bottom: 0;
+  border: 2px solid #3b82f6;
+  border-radius: 2px;
+  pointer-events: none;
+  box-sizing: border-box;
+}
+.cut-tl-h { position: absolute; top: -2px; bottom: -2px; width: 6px; background: #3b82f6; }
+.cut-tl-h.in { left: -2px; }
+.cut-tl-h.out { right: -2px; }
+.cut-tl-range.sel-in .cut-tl-h.in,
+.cut-tl-range.sel-out .cut-tl-h.out { background: #fbbf24; width: 8px; }
+.cut-tl-head { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #ef4444; pointer-events: none; }
+.cut-tl-info { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; font-size: var(--fs-s); }
+.cut-edited, .cut-edited b { color: var(--warn); }
+.cut-request-note { margin: 0 0 10px; padding: 6px 10px; border-radius: 4px; font-size: var(--fs-s); }
+.cut-req-waiting { background: var(--info-bg); color: var(--accent); }
+.cut-req-stale { background: var(--warn-bg); color: var(--warn); }
+.cut-req-ok { background: var(--ok-bg); color: var(--ok); }
+.cut-req-error { background: var(--danger-bg); color: var(--danger); }

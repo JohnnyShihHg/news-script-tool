@@ -55,6 +55,9 @@
     "allow-set-window-size",
     "allow-cut-load-day",
     "allow-cut-save-review",
-    "allow-cut-reveal"
+    "allow-cut-reveal",
+    "allow-cut-request",
+    "allow-cut-preview",
+    "allow-cut-thumbs"
   ]
 }

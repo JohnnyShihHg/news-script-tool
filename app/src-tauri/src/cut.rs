@@ -26,9 +26,17 @@ fn valid_day(day: &str) -> Result<&str, String> {
 fn safe_file_stem(slug: &str) -> String {
     let s: String = slug
         .chars()
-        .map(|c| if c.is_control() || r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
-    let s = s.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    let s = s
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
     if s.is_empty() {
         "_".into()
     } else {
@@ -37,8 +45,10 @@ fn safe_file_stem(slug: &str) -> String {
 }
 
 fn read_json(path: &Path) -> Result<serde_json::Value, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("讀不到 {}：{e}", path.display()))?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{} 格式錯誤：{e}", path.display()))
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("讀不到 {}：{e}", path.display()))?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("{} 格式錯誤：{e}", path.display()))
 }
 
 fn load_day(root: &Path, day: &str) -> Result<serde_json::Value, String> {
@@ -46,11 +56,17 @@ fn load_day(root: &Path, day: &str) -> Result<serde_json::Value, String> {
         return Err(format!("找不到自動剪輯資料夾：{}", root.display()));
     }
     let state_path = root.join("state").join(format!("{day}.json"));
-    let state = if state_path.exists() { read_json(&state_path)? } else { serde_json::Value::Null };
+    let state = if state_path.exists() {
+        read_json(&state_path)?
+    } else {
+        serde_json::Value::Null
+    };
     let mut reviews = serde_json::Map::new();
     let dir = root.join("review").join(day);
     if dir.is_dir() {
-        for entry in std::fs::read_dir(&dir).map_err(|e| format!("讀不到 {}：{e}", dir.display()))? {
+        for entry in
+            std::fs::read_dir(&dir).map_err(|e| format!("讀不到 {}：{e}", dir.display()))?
+        {
             let p = entry.map_err(|e| e.to_string())?.path();
             if p.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
@@ -63,11 +79,22 @@ fn load_day(root: &Path, day: &str) -> Result<serde_json::Value, String> {
             }
         }
     }
-    Ok(serde_json::json!({ "root": root.display().to_string(), "state": state, "reviews": reviews }))
+    let (pending, results) = load_requests(root, day);
+    Ok(serde_json::json!({
+        "root": root.display().to_string(), "state": state, "reviews": reviews,
+        "pending": pending, "results": results,
+    }))
 }
 
 /// verdict 是空字串 = 撤回人工確認（刪掉那個檔）。
-fn save_review(root: &Path, day: &str, slug: &str, verdict: &str, by: &str, at: &str) -> Result<(), String> {
+fn save_review(
+    root: &Path,
+    day: &str,
+    slug: &str,
+    verdict: &str,
+    by: &str,
+    at: &str,
+) -> Result<(), String> {
     if !matches!(verdict, "對" | "重剪" | "") {
         return Err(format!("不認得的確認結果：{verdict}"));
     }
@@ -86,14 +113,18 @@ fn save_review(root: &Path, day: &str, slug: &str, verdict: &str, by: &str, at: 
     std::fs::create_dir_all(&dir).map_err(|e| format!("建立 {} 失敗：{e}", dir.display()))?;
     let body = serde_json::json!({ "slug": slug, "verdict": verdict, "by": by, "at": at });
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("寫入 {} 失敗：{e}", tmp.display()))?;
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("寫入 {} 失敗：{e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("寫入 {} 失敗：{e}", path.display()))
 }
 
 /// 路徑要真的存在、在 root 底下（解開 `..` 和捷徑之後），才放行。
 fn inside_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
-    let root = std::fs::canonicalize(root).map_err(|e| format!("找不到自動剪輯資料夾 {}：{e}", root.display()))?;
+    let root = std::fs::canonicalize(root)
+        .map_err(|e| format!("找不到自動剪輯資料夾 {}：{e}", root.display()))?;
     let p = std::fs::canonicalize(path).map_err(|e| format!("找不到 {}：{e}", path.display()))?;
     if p.starts_with(&root) {
         Ok(p)
@@ -103,7 +134,11 @@ fn inside_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-pub fn cut_load_day(window: tauri::Window, state: tauri::State<'_, AppState>, day: String) -> Result<serde_json::Value, String> {
+pub fn cut_load_day(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    day: String,
+) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
     load_day(&cut_root(&state), valid_day(&day)?)
 }
@@ -119,25 +154,389 @@ pub fn cut_save_review(
     require_main_window(&window)?;
     let by = std::env::var("COMPUTERNAME").unwrap_or_default();
     let at = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-    save_review(&cut_root(&state), valid_day(&day)?, &slug, &verdict, &by, &at)
+    save_review(
+        &cut_root(&state),
+        valid_day(&day)?,
+        &slug,
+        &verdict,
+        &by,
+        &at,
+    )
 }
 
 #[tauri::command]
-pub fn cut_reveal(window: tauri::Window, state: tauri::State<'_, AppState>, path: String) -> Result<(), String> {
+pub fn cut_reveal(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
     require_main_window(&window)?;
     let root = cut_root(&state);
     // 成品還沒出來時，開它應該在的資料夾。
-    let target = if Path::new(&path).exists() { PathBuf::from(&path) } else { root.clone() };
+    let target = if Path::new(&path).exists() {
+        PathBuf::from(&path)
+    } else {
+        root.clone()
+    };
     let p = inside_root(&root, &target)?;
     // canonicalize 在 Windows 會加 \\?\ 前綴，explorer 不認得。
-    let shown = p.display().to_string().trim_start_matches(r"\\?\").to_string();
+    let shown = p
+        .display()
+        .to_string()
+        .trim_start_matches(r"\\?\")
+        .to_string();
     let mut cmd = std::process::Command::new("explorer");
     if p.is_file() {
         cmd.arg(format!("/select,{shown}"));
     } else {
         cmd.arg(shown);
     }
-    cmd.spawn().map(|_| ()).map_err(|e| format!("開啟資料夾失敗：{e}"))
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("開啟資料夾失敗：{e}"))
+}
+
+// --- 重剪需求（§3.2）---------------------------------------------------------------------
+
+/// `requests\YYYYMMDD\` 裡還沒處理的（剪輯程式處理完會搬進 `done\`），和 `done\` 裡每則最新的結果。
+/// 兩樣都從檔案讀，所以重開 App 也接得回「出片中」。
+fn load_requests(
+    root: &Path,
+    day: &str,
+) -> (
+    Vec<serde_json::Value>,
+    serde_json::Map<String, serde_json::Value>,
+) {
+    let dir = root.join("requests").join(day);
+    let mut pending = Vec::new();
+    let mut results = serde_json::Map::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (pending, results);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !name.ends_with(".json")
+            || name.ends_with(".wait.json")
+            || name.ends_with(".result.json")
+        {
+            continue;
+        }
+        let Ok(mut v) = read_json(&p) else { continue };
+        let wait = p.with_file_name(name.replace(".json", ".wait.json"));
+        if let (Some(o), Ok(w)) = (v.as_object_mut(), read_json(&wait)) {
+            o.insert(
+                "waiting".into(),
+                w.get("waiting").cloned().unwrap_or_default(),
+            );
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.insert("file".into(), name.into());
+        }
+        pending.push(v);
+    }
+    let Ok(done) = std::fs::read_dir(dir.join("done")) else {
+        return (pending, results);
+    };
+    for entry in done.flatten() {
+        let p = entry.path();
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let Some(stem) = name.strip_suffix(".result.json") else {
+            continue;
+        };
+        let (Ok(result), Ok(req)) = (
+            read_json(&p),
+            read_json(&p.with_file_name(format!("{stem}.json"))),
+        ) else {
+            continue;
+        };
+        let Some(slug) = req.get("slug").and_then(|s| s.as_str()).map(str::to_string) else {
+            continue;
+        };
+        let at = req
+            .get("at")
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let newer = results
+            .get(&slug)
+            .and_then(|old| {
+                old.get("request")?
+                    .get("at")?
+                    .as_str()
+                    .map(|a| a < at.as_str())
+            })
+            .unwrap_or(true);
+        if newer {
+            results.insert(
+                slug,
+                serde_json::json!({ "file": name, "request": req, "result": result }),
+            );
+        }
+    }
+    (pending, results)
+}
+
+/// 誰、什麼時候送的：`at` 給人看，`stamp` 進檔名（同一則送兩次也不會撞名）。
+struct Sender {
+    by: String,
+    at: String,
+    stamp: String,
+}
+
+fn write_request(
+    root: &Path,
+    day: &str,
+    slug: &str,
+    start: f64,
+    frames: u32,
+    who: &Sender,
+) -> Result<String, String> {
+    if slug.trim().is_empty() {
+        return Err("slug 是空的".into());
+    }
+    if !start.is_finite() || !(90..=26_973).contains(&frames) {
+        return Err(format!("起點或格數不合理（{frames} 格）"));
+    }
+    let end = start + f64::from(frames) * FRAME;
+    let dir = root.join("requests").join(day);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建立 {} 失敗：{e}", dir.display()))?;
+    let name = format!("{}__{}.json", safe_file_stem(slug), who.stamp);
+    let path = dir.join(&name);
+    let body = serde_json::json!({
+        "slug": slug, "start": (start * 1e6).round() / 1e6, "frames": frames, "end": (end * 1e3).round() / 1e3,
+        "by": who.by, "at": who.at, "note": "",
+    });
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("寫入 {} 失敗：{e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("寫入 {} 失敗：{e}", path.display()))?;
+    Ok(name)
+}
+
+#[tauri::command]
+pub fn cut_request(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    day: String,
+    slug: String,
+    start: f64,
+    frames: u32,
+) -> Result<String, String> {
+    require_main_window(&window)?;
+    let now = chrono::Local::now();
+    let who = Sender {
+        by: std::env::var("COMPUTERNAME").unwrap_or_default(),
+        at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+        stamp: now.format("%Y%m%d-%H%M%S").to_string(),
+    };
+    write_request(
+        &cut_root(&state),
+        valid_day(&day)?,
+        &slug,
+        start,
+        frames,
+        &who,
+    )
+}
+
+// --- 預覽片段、縮圖（§3.4、§5.3）：呼叫剪輯程式，ch04 怎麼接檔只在那邊算 -------------------
+
+/// ch04 一格（29.97）。跟剪輯程式 `recording.FRAME` 同一個數。
+const FRAME: f64 = 1001.0 / 30000.0;
+
+/// 預覽資料夾留幾個（片段＋縮圖資料夾）；片段 100 秒約 30 MB，更舊的刪掉。
+const KEEP_PREVIEWS: usize = 12;
+
+fn preview_root(cfg: &news_script_core::config::CutConfig) -> PathBuf {
+    let set = cfg.preview_dir.trim();
+    if set.is_empty() {
+        std::env::temp_dir().join("news-cut-preview")
+    } else {
+        PathBuf::from(set)
+    }
+}
+
+/// 頁面給的名字只收英數、底線、減號，拼不出別的路徑。
+fn valid_name(name: &str) -> Result<&str, String> {
+    if !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(name)
+    } else {
+        Err(format!("預覽名稱不合規則：{name}"))
+    }
+}
+
+fn iso_day(day: &str) -> String {
+    format!("{}-{}-{}", &day[..4], &day[4..6], &day[6..])
+}
+
+/// 最新的 `keep` 個留著，其他 mp4 和縮圖資料夾刪掉。刪不掉（正在播）就下次再刪。
+fn trim_previews(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    items.sort_by_key(|i| std::cmp::Reverse(i.0));
+    for (_, p) in items.into_iter().skip(keep) {
+        let gone = if p.is_dir() {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+        if let Err(e) = gone {
+            eprintln!("[剪輯] 預覽舊檔刪不掉，下次再試：{}：{e}", p.display());
+        }
+    }
+}
+
+/// 剪輯程式每個指令印一行 JSON；取最後一行。
+fn last_json_line(stdout: &str) -> Option<serde_json::Value> {
+    stdout
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+}
+
+fn run_news_cut(
+    cfg: &news_script_core::config::CutConfig,
+    args: &[String],
+) -> Result<serde_json::Value, String> {
+    let mut cmd = std::process::Command::new(cfg.python.trim());
+    cmd.args(["-X", "utf8", "-m", "news_cut"])
+        .args(args)
+        .current_dir(cfg.program_dir.trim());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| {
+        format!(
+            "叫不起剪輯程式（{} -m news_cut，在 {}）：{e}（設定 → 剪輯）",
+            cfg.python, cfg.program_dir
+        )
+    })?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    match last_json_line(&stdout) {
+        Some(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => Ok(v),
+        Some(v) => Err(v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("剪輯程式回報失敗")
+            .to_string()),
+        None => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let tail: String = err
+                .lines()
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" / ");
+            Err(format!("剪輯程式沒有回結果：{tail}"))
+        }
+    }
+}
+
+fn cut_config(state: &AppState) -> news_script_core::config::CutConfig {
+    lock_or_recover(&state.config).cut.clone()
+}
+
+/// ch04 [from, to] 的小預覽片段（全關鍵格、含聲音）。回 `{out, start, frames, frame}`：
+/// 片段第 i 格 = start + i × frame（§4.4.1）。
+#[tauri::command]
+pub async fn cut_preview(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    day: String,
+    from: f64,
+    to: f64,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let cfg = cut_config(&state);
+    let day = iso_day(valid_day(&day)?);
+    let dir = preview_root(&cfg);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建立 {} 失敗：{e}", dir.display()))?;
+    let out = dir.join(format!("{}.mp4", valid_name(&name)?));
+    let args = vec![
+        "preview".into(),
+        "--day".into(),
+        day,
+        "--from".into(),
+        format!("{from:.6}"),
+        "--to".into(),
+        format!("{to:.6}"),
+        "--out".into(),
+        out.display().to_string(),
+    ];
+    tauri::async_runtime::spawn_blocking(move || {
+        trim_previews(&dir, KEEP_PREVIEWS);
+        run_news_cut(&cfg, &args)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// ch04 [from, to] 平均取 `count` 張縮圖。回 `{items: [{file, t, frame}], dir}`。
+#[tauri::command]
+pub async fn cut_thumbs(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    day: String,
+    from: f64,
+    to: f64,
+    count: u32,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let cfg = cut_config(&state);
+    let day = iso_day(valid_day(&day)?);
+    let dir = preview_root(&cfg);
+    let out = dir.join(valid_name(&name)?);
+    let args = vec![
+        "thumbs".into(),
+        "--day".into(),
+        day,
+        "--from".into(),
+        format!("{from:.6}"),
+        "--to".into(),
+        format!("{to:.6}"),
+        "--count".into(),
+        count.clamp(1, 60).to_string(),
+        "--out".into(),
+        out.display().to_string(),
+    ];
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = run_news_cut(&cfg, &args)?;
+        if let Some(o) = v.as_object_mut() {
+            o.insert("dir".into(), out.display().to_string().into());
+        }
+        Ok(v)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // --- 播放：cutvideo 協定 ----------------------------------------------------------------
@@ -161,14 +560,23 @@ fn percent_decode(s: &str) -> Option<String> {
 
 /// `bytes=a-b` / `bytes=a-` / `bytes=-n` → 含頭含尾的 (start, end)。超出檔尾或看不懂回 None。
 fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
-    let spec = header.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let spec = header
+        .trim()
+        .strip_prefix("bytes=")?
+        .split(',')
+        .next()?
+        .trim();
     let (a, b) = spec.split_once('-')?;
     let (start, end) = if a.is_empty() {
         let n: u64 = b.parse().ok()?;
         (len.saturating_sub(n), len.checked_sub(1)?)
     } else {
         let start: u64 = a.parse().ok()?;
-        let end = if b.is_empty() { len.checked_sub(1)? } else { b.parse::<u64>().ok()?.min(len.checked_sub(1)?) };
+        let end = if b.is_empty() {
+            len.checked_sub(1)?
+        } else {
+            b.parse::<u64>().ok()?.min(len.checked_sub(1)?)
+        };
         (start, end)
     };
     (start <= end && start < len).then_some((start, end))
@@ -187,19 +595,25 @@ fn plain(status: u16, msg: &str) -> Resp {
         .unwrap_or_default()
 }
 
-fn serve_video(root: &Path, uri_path: &str, range: Option<&str>) -> Resp {
+/// 成品（自動剪輯資料夾）只放 mp4；預覽資料夾另外放縮圖 jpg。
+fn serve_video(root: &Path, previews: &Path, uri_path: &str, range: Option<&str>) -> Resp {
     use std::io::{Read, Seek, SeekFrom};
     let Some(raw) = percent_decode(uri_path.trim_start_matches('/')) else {
         return plain(400, "路徑格式錯誤");
     };
     let path = PathBuf::from(&raw);
-    let is_mp4 = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-    if !is_mp4 {
-        return plain(403, "只能播 mp4");
-    }
-    let path = match inside_root(root, &path) {
-        Ok(p) => p,
-        Err(e) => return plain(404, &e),
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (mime, allowed): (&str, &[&Path]) = match ext.as_str() {
+        "mp4" => ("video/mp4", &[root, previews]),
+        "jpg" => ("image/jpeg", &[previews]),
+        _ => return plain(403, "只能播 mp4、看縮圖"),
+    };
+    let Some(path) = allowed.iter().find_map(|r| inside_root(r, &path).ok()) else {
+        return plain(404, &format!("不在自動剪輯或預覽資料夾裡：{raw}"));
     };
     let mut f = match std::fs::File::open(&path) {
         Ok(f) => f,
@@ -223,16 +637,27 @@ fn serve_video(root: &Path, uri_path: &str, range: Option<&str>) -> Resp {
         None if len == 0 => (0, 0, false),
         None => (0, (CHUNK - 1).min(len - 1), true),
     };
-    let mut buf = vec![0u8; if len == 0 { 0 } else { (end - start + 1) as usize }];
-    if let Err(e) = f.seek(SeekFrom::Start(start)).and_then(|_| f.read_exact(&mut buf)) {
+    let mut buf = vec![
+        0u8;
+        if len == 0 {
+            0
+        } else {
+            (end - start + 1) as usize
+        }
+    ];
+    if let Err(e) = f
+        .seek(SeekFrom::Start(start))
+        .and_then(|_| f.read_exact(&mut buf))
+    {
         return plain(500, &e.to_string());
     }
     let mut b = tauri::http::Response::builder()
-        .header("Content-Type", "video/mp4")
+        .header("Content-Type", mime)
         .header("Accept-Ranges", "bytes")
         .header("Content-Length", buf.len().to_string());
     b = if partial {
-        b.status(206).header("Content-Range", format!("bytes {start}-{end}/{len}"))
+        b.status(206)
+            .header("Content-Range", format!("bytes {start}-{end}/{len}"))
     } else {
         b.status(200)
     };
@@ -250,10 +675,18 @@ pub fn video_protocol<R: tauri::Runtime>(
         responder.respond(plain(403, "此操作僅限主視窗呼叫"));
         return;
     }
-    let root = cut_root(&ctx.app_handle().state::<AppState>());
+    let state = ctx.app_handle().state::<AppState>();
+    let root = cut_root(&state);
+    let previews = preview_root(&cut_config(&state));
     let uri_path = req.uri().path().to_string();
-    let range = req.headers().get("range").and_then(|v| v.to_str().ok()).map(str::to_string);
-    tauri::async_runtime::spawn_blocking(move || responder.respond(serve_video(&root, &uri_path, range.as_deref())));
+    let range = req
+        .headers()
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    tauri::async_runtime::spawn_blocking(move || {
+        responder.respond(serve_video(&root, &previews, &uri_path, range.as_deref()))
+    });
 }
 
 #[cfg(test)]
@@ -278,7 +711,10 @@ mod tests {
     #[test]
     fn slug_becomes_a_safe_file_name() {
         assert_eq!(safe_file_stem("測試／新聞A"), "測試／新聞A");
-        assert_eq!(safe_file_stem(r#"a/b\c:d*e?f"g<h>i|j"#), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(
+            safe_file_stem(r#"a/b\c:d*e?f"g<h>i|j"#),
+            "a_b_c_d_e_f_g_h_i_j"
+        );
         assert_eq!(safe_file_stem(" ..x.. "), "x");
         assert_eq!(safe_file_stem("..."), "_");
     }
@@ -286,8 +722,24 @@ mod tests {
     #[test]
     fn review_round_trips_and_can_be_withdrawn() {
         let root = temp_root("review");
-        save_review(&root, "20991231", "假新聞A", "對", "PC1", "2099-12-31T07:00:00").unwrap();
-        save_review(&root, "20991231", "假:新聞B", "重剪", "PC1", "2099-12-31T07:01:00").unwrap();
+        save_review(
+            &root,
+            "20991231",
+            "假新聞A",
+            "對",
+            "PC1",
+            "2099-12-31T07:00:00",
+        )
+        .unwrap();
+        save_review(
+            &root,
+            "20991231",
+            "假:新聞B",
+            "重剪",
+            "PC1",
+            "2099-12-31T07:01:00",
+        )
+        .unwrap();
         let day = load_day(&root, "20991231").unwrap();
         assert!(day["state"].is_null());
         assert_eq!(day["reviews"]["假新聞A"]["verdict"], "對");
@@ -310,7 +762,11 @@ mod tests {
     fn state_file_with_bom_is_read() {
         let root = temp_root("state");
         std::fs::create_dir_all(root.join("state")).unwrap();
-        std::fs::write(root.join("state").join("20991231.json"), "\u{feff}{\"假\":{\"slug\":\"假\"}}").unwrap();
+        std::fs::write(
+            root.join("state").join("20991231.json"),
+            "\u{feff}{\"假\":{\"slug\":\"假\"}}",
+        )
+        .unwrap();
         let day = load_day(&root, "20991231").unwrap();
         assert_eq!(day["state"]["假"]["slug"], "假");
         let _ = std::fs::remove_dir_all(&root);
@@ -329,7 +785,10 @@ mod tests {
 
     #[test]
     fn percent_decoding_handles_chinese_and_drive_paths() {
-        assert_eq!(percent_decode("E%3A%5C%E5%89%AA%5Ca.mp4").as_deref(), Some(r"E:\剪\a.mp4"));
+        assert_eq!(
+            percent_decode("E%3A%5C%E5%89%AA%5Ca.mp4").as_deref(),
+            Some(r"E:\剪\a.mp4")
+        );
         assert_eq!(percent_decode("%ZZ"), None);
         assert_eq!(percent_decode("%E5"), None);
     }
@@ -338,26 +797,216 @@ mod tests {
     fn video_only_served_from_inside_root_and_only_mp4() {
         let root = temp_root("video");
         let outside = temp_root("video-outside");
+        let previews = temp_root("video-previews");
+        std::fs::write(previews.join("p.mp4"), b"pp").unwrap();
+        std::fs::write(previews.join("0001.jpg"), b"jj").unwrap();
+        std::fs::write(root.join("x.jpg"), b"x").unwrap();
         std::fs::write(root.join("a.mp4"), b"0123456789").unwrap();
         std::fs::write(root.join("a.txt"), b"x").unwrap();
         std::fs::write(outside.join("b.mp4"), b"x").unwrap();
-        let enc = |p: &Path| p.display().to_string().replace('\\', "%5C").replace(':', "%3A");
+        let enc = |p: &Path| {
+            p.display()
+                .to_string()
+                .replace('\\', "%5C")
+                .replace(':', "%3A")
+        };
 
-        let r = serve_video(&root, &format!("/{}", enc(&root.join("a.mp4"))), Some("bytes=2-5"));
+        let r = serve_video(
+            &root,
+            &previews,
+            &format!("/{}", enc(&root.join("a.mp4"))),
+            Some("bytes=2-5"),
+        );
         assert_eq!(r.status(), 206);
         assert_eq!(r.body(), b"2345");
         assert_eq!(r.headers()["Content-Range"], "bytes 2-5/10");
 
-        let r = serve_video(&root, &format!("/{}", enc(&root.join("a.mp4"))), None);
+        let r = serve_video(
+            &root,
+            &previews,
+            &format!("/{}", enc(&root.join("a.mp4"))),
+            None,
+        );
         assert_eq!(r.status(), 206);
         assert_eq!(r.body(), b"0123456789");
 
-        assert_eq!(serve_video(&root, &format!("/{}", enc(&root.join("a.txt"))), None).status(), 403);
-        assert_eq!(serve_video(&root, &format!("/{}", enc(&outside.join("b.mp4"))), None).status(), 404);
-        let sneaky = root.join("..").join(outside.file_name().unwrap()).join("b.mp4");
-        assert_eq!(serve_video(&root, &format!("/{}", enc(&sneaky)), None).status(), 404);
-        assert_eq!(serve_video(&root, &format!("/{}", enc(&root.join("a.mp4"))), Some("bytes=50-")).status(), 416);
+        assert_eq!(
+            serve_video(
+                &root,
+                &previews,
+                &format!("/{}", enc(&root.join("a.txt"))),
+                None
+            )
+            .status(),
+            403
+        );
+        assert_eq!(
+            serve_video(
+                &root,
+                &previews,
+                &format!("/{}", enc(&outside.join("b.mp4"))),
+                None
+            )
+            .status(),
+            404
+        );
+        let sneaky = root
+            .join("..")
+            .join(outside.file_name().unwrap())
+            .join("b.mp4");
+        assert_eq!(
+            serve_video(&root, &previews, &format!("/{}", enc(&sneaky)), None).status(),
+            404
+        );
+        assert_eq!(
+            serve_video(
+                &root,
+                &previews,
+                &format!("/{}", enc(&root.join("a.mp4"))),
+                Some("bytes=50-")
+            )
+            .status(),
+            416
+        );
+        // 預覽資料夾：片段和縮圖都能看；成品資料夾的 jpg 不放行
+        let r = serve_video(
+            &root,
+            &previews,
+            &format!("/{}", enc(&previews.join("p.mp4"))),
+            None,
+        );
+        assert_eq!(r.status(), 206);
+        assert_eq!(r.body(), b"pp");
+        let r = serve_video(
+            &root,
+            &previews,
+            &format!("/{}", enc(&previews.join("0001.jpg"))),
+            None,
+        );
+        assert_eq!(r.headers()["Content-Type"], "image/jpeg");
+        assert_eq!(
+            serve_video(
+                &root,
+                &previews,
+                &format!("/{}", enc(&root.join("x.jpg"))),
+                None
+            )
+            .status(),
+            404
+        );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&previews);
+    }
+    fn sender(stamp: &str, at: &str) -> Sender {
+        Sender {
+            by: "PC1".into(),
+            at: at.into(),
+            stamp: stamp.into(),
+        }
+    }
+
+    #[test]
+    fn request_is_written_whole_with_frames_and_comes_back_as_pending() {
+        let root = temp_root("req");
+        let name = write_request(
+            &root,
+            "20261208",
+            "合成稿0600",
+            26251.657933,
+            2591,
+            &sender("1", "2026-12-08 10:00:00"),
+        )
+        .unwrap();
+        assert_eq!(name, "合成稿0600__1.json");
+        let (pending, results) = load_requests(&root, "20261208");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["frames"], 2591);
+        assert_eq!(pending[0]["file"], "合成稿0600__1.json");
+        assert!(
+            (pending[0]["end"].as_f64().unwrap() - (26251.657933 + 2591.0 * FRAME)).abs() < 0.001
+        );
+        assert!(results.is_empty());
+        // 剪輯程式說錄影還沒錄完
+        std::fs::write(
+            root.join("requests/20261208/合成稿0600__1.wait.json"),
+            r#"{"waiting":"錄影還沒錄完"}"#,
+        )
+        .unwrap();
+        let (pending, _) = load_requests(&root, "20261208");
+        assert_eq!(pending.len(), 1, "wait 檔不算另一筆需求");
+        assert_eq!(pending[0]["waiting"], "錄影還沒錄完");
+        // 太短、太長、空 slug 都擋
+        assert!(write_request(&root, "20261208", "x", 1.0, 10, &sender("2", "")).is_err());
+        assert!(write_request(&root, "20261208", "x", 1.0, 99_999, &sender("2", "")).is_err());
+        assert!(write_request(&root, "20261208", " ", 1.0, 300, &sender("2", "")).is_err());
+        assert!(write_request(&root, "20261208", "x", f64::NAN, 300, &sender("2", "")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn done_results_keep_only_the_latest_request_per_slug() {
+        let root = temp_root("done");
+        let done = root.join("requests/20261208/done");
+        std::fs::create_dir_all(&done).unwrap();
+        let put = |stem: &str, at: &str, ok: bool| {
+            std::fs::write(
+                done.join(format!("{stem}.json")),
+                format!(r#"{{"slug":"甲0600","at":"{at}"}}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                done.join(format!("{stem}.result.json")),
+                format!(r#"{{"ok":{ok}}}"#),
+            )
+            .unwrap();
+        };
+        put("甲0600__b", "2026-12-08 10:05:00", true);
+        put("甲0600__a", "2026-12-08 10:00:00", false);
+        let (pending, results) = load_requests(&root, "20261208");
+        assert!(pending.is_empty());
+        assert_eq!(results["甲0600"]["result"]["ok"], true);
+        assert_eq!(results["甲0600"]["request"]["at"], "2026-12-08 10:05:00");
+        // load_day 一起帶出來（重開 App 接得回出片中／結果）
+        let day = load_day(&root, "20261208").unwrap();
+        assert_eq!(day["results"]["甲0600"]["result"]["ok"], true);
+        assert_eq!(day["pending"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_names_dates_and_program_output() {
+        assert!(valid_name("pv_12-a").is_ok());
+        for bad in ["", "..\\x", "a/b", "a.mp4", "中文"] {
+            assert!(valid_name(bad).is_err(), "{bad}");
+        }
+        assert_eq!(iso_day("20261208"), "2026-12-08");
+        let out = "索引…\n{\"ok\": true, \"out\": \"x.mp4\", \"frames\": 3}\n";
+        assert_eq!(last_json_line(out).unwrap()["frames"], 3);
+        assert!(last_json_line("Traceback\nboom").is_none());
+    }
+
+    #[test]
+    fn old_previews_are_trimmed_newest_kept() {
+        let dir = temp_root("trim");
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("p{i}.mp4")), b"x").unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(100 - i * 10);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(format!("p{i}.mp4")))
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        trim_previews(&dir, 2);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["p3.mp4", "p4.mp4"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

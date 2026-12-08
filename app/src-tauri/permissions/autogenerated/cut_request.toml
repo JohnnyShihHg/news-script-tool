@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cut-request"
+description = "Enables the cut_request command without any pre-configured scope."
+commands.allow = ["cut_request"]
+
+[[permission]]
+identifier = "deny-cut-request"
+description = "Denies the cut_request command without any pre-configured scope."
+commands.deny = ["cut_request"]

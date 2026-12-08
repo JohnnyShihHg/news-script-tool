@@ -2477,7 +2477,10 @@ fn main() {
             set_window_size,
             cut::cut_load_day,
             cut::cut_save_review,
-            cut::cut_reveal
+            cut::cut_reveal,
+            cut::cut_request,
+            cut::cut_preview,
+            cut::cut_thumbs
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

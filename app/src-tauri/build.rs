@@ -53,6 +53,9 @@ fn main() {
             "cut_load_day",
             "cut_save_review",
             "cut_reveal",
+            "cut_request",
+            "cut_preview",
+            "cut_thumbs",
         ])),
     )
     .expect("failed to run tauri-build");

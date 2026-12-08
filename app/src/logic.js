@@ -119,6 +119,14 @@
   }
 
   /**
+   * 主視窗的操作算不算「操作中」（暫停自動比對與寫入）。剪輯頁拖時間軸、按方向鍵跟文稿清單、
+   * 協作文件都不衝突，不算；不然剪片時自動寫入一直被延後（每次最長 3 分鐘）。
+   */
+  function activityPausesAuto(mode) {
+    return mode !== "cut";
+  }
+
+  /**
    * slug 行前面的標記：`(TEL)`（電連類，後端判定）→ 預列區的 `(X)` → 編輯備註的 `(勿上網)` 等。
    * 標記只在輸出時加，slug 本身不動（比對文件用 slug）。
    */
@@ -1609,7 +1617,203 @@
     return s;
   }
 
+  // --- 剪輯頁時間軸（§4.4、§4.4.1）----------------------------------------------------
+  // 一律用「格號」：以 origin（這則目前成品的起點秒數）為第 0 格，第 n 格＝origin + n × CUT_FRAME。
+  // 起點 inF、終點 outF 都是格號，outF 是成品的最後一格（含）。送出時給剪輯程式 start＋frames，
+  // 它再對齊到錄影檔自己的格子（每檔差不到 1 毫秒，遠小於半格）。
+
+  /** ch04 一格（29.97）。跟剪輯程式 recording.FRAME 同一個數。 */
+  const CUT_FRAME = 1001 / 30000;
+  /** 成品最短 3 秒、最長 900 秒（剪輯程式收需求的範圍）。 */
+  const CUT_MIN_FRAMES = Math.ceil(3 / CUT_FRAME);
+  const CUT_MAX_FRAMES = Math.floor(900 / CUT_FRAME);
+
+  /** 當天 00:00 起算的秒數 → "HH:MM:SS.mmm"；負數（前一天）前面加「前一天 」。 */
+  function cutClockText(sec, withMs = true) {
+    if (!Number.isFinite(sec)) return "";
+    const neg = sec < 0;
+    let ms = Math.round((neg ? sec + 86400 : sec) * 1000);
+    ms = ((ms % 86400000) + 86400000) % 86400000;
+    const p = (n, w = 2) => String(n).padStart(w, "0");
+    const text = `${p(Math.floor(ms / 3600000))}:${p(Math.floor(ms / 60000) % 60)}:${p(Math.floor(ms / 1000) % 60)}`;
+    return (neg ? "前一天 " : "") + (withMs ? `${text}.${p(ms % 1000, 3)}` : text);
+  }
+
+  /** 顯示範圍（格號）：成品前後各留 max(8 秒, 片長 25%)，每「擴大」一次再多 30 秒。 */
+  function cutView(baseIn, baseOut, extra = 0) {
+    const len = (baseOut - baseIn + 1) * CUT_FRAME;
+    const pad = Math.round((Math.max(8, len * 0.25) + 30 * extra) / CUT_FRAME);
+    return { a: baseIn - pad, b: baseOut + pad };
+  }
+
+  /**
+   * 選一則時的編輯狀態；沒有起訖（還沒剪）回 null。
+   * head＝播放頭（格號），sel＝選中的端點（"in"／"out"／""）。
+   */
+  function cutEditFor(rec, extra = 0) {
+    if (!rec || !Number.isFinite(rec.start) || !Number.isFinite(rec.end) || rec.end <= rec.start) return null;
+    const frames = Math.max(Math.round((rec.end - rec.start) / CUT_FRAME), 1);
+    const outF = frames - 1;
+    return { origin: rec.start, baseIn: 0, baseOut: outF, inF: 0, outF, extra, view: cutView(0, outF, extra), head: 0, sel: "" };
+  }
+
+  /** 「擴大範圍」：顯示範圍前後各多 30 秒，起訖不動。 */
+  function cutWiden(edit) {
+    const extra = edit.extra + 1;
+    return { ...edit, extra, view: cutView(edit.baseIn, edit.baseOut, extra) };
+  }
+
+  /**
+   * 把一端放到第 f 格（拖拉、I／O、方向鍵都走這裡）。
+   * 限制：在顯示範圍內、長度 CUT_MIN_FRAMES～CUT_MAX_FRAMES；超過就停在最近的合法格。
+   */
+  function cutSetEdge(edit, edge, f) {
+    const { a, b } = edit.view;
+    let { inF, outF } = edit;
+    const n = Math.round(f);
+    if (edge === "in") {
+      inF = Math.min(Math.max(n, a, outF - CUT_MAX_FRAMES + 1), outF - CUT_MIN_FRAMES + 1);
+    } else {
+      outF = Math.max(Math.min(n, b, inF + CUT_MAX_FRAMES - 1), inF + CUT_MIN_FRAMES - 1);
+    }
+    return { ...edit, inF, outF };
+  }
+
+  /** 播放頭移到第 f 格（限制在顯示範圍內）。 */
+  function cutSetHead(edit, f) {
+    return { ...edit, head: Math.min(Math.max(Math.round(f), edit.view.a), edit.view.b) };
+  }
+
+  /**
+   * 鍵盤（§4.4 表）。key 是 KeyboardEvent.key，回 {edit, action}：
+   * action＝"play"（空白）、"" 或 null（不是剪輯鍵，交給瀏覽器）。
+   * ← →：有選中端點就移那一端，沒有就移播放頭；Shift 一次 30 格（約 1 秒）。
+   */
+  function cutKey(edit, key, shift) {
+    const step = shift ? 30 : 1;
+    if (key === "ArrowLeft" || key === "ArrowRight") {
+      const d = key === "ArrowLeft" ? -step : step;
+      if (edit.sel === "in") return { edit: cutSetHead(cutSetEdge(edit, "in", edit.inF + d), edit.inF + d), action: "" };
+      if (edit.sel === "out") return { edit: cutSetHead(cutSetEdge(edit, "out", edit.outF + d), edit.outF + d), action: "" };
+      return { edit: cutSetHead(edit, edit.head + d), action: "" };
+    }
+    if (key === "i" || key === "I") return { edit: cutSetEdge(edit, "in", edit.head), action: "" };
+    if (key === "o" || key === "O") return { edit: cutSetEdge(edit, "out", edit.head), action: "" };
+    if (key === " ") return { edit, action: "play" };
+    if (key === "Escape") return { edit: { ...edit, sel: "" }, action: "" };
+    return { edit, action: null };
+  }
+
+  /** 時間軸寬 width（px）上的 x → 格號：每格佔一樣寬，點到哪格算哪格。 */
+  function cutFrameAt(x, width, view) {
+    const n = view.b - view.a + 1;
+    const i = Math.floor((x / Math.max(width, 1)) * n);
+    return view.a + Math.min(Math.max(i, 0), n - 1);
+  }
+
+  /** 第 f 格的左緣在時間軸上的比例（0～1）。 */
+  function cutPos(f, view) {
+    return (f - view.a) / (view.b - view.a + 1);
+  }
+
+  /** 尺規刻度：依範圍長度每 5／10／30／60／120 秒一個，落在整秒上。回 [{pos, label}]。 */
+  function cutTicks(edit) {
+    const { a, b } = edit.view;
+    const t0 = edit.origin + a * CUT_FRAME;
+    const t1 = edit.origin + (b + 1) * CUT_FRAME;
+    const span = t1 - t0;
+    // 每格標籤寬約 60 px，右欄約 450 px：最多 8 個刻度才不會擠在一起（12/08 實看）。
+    const step = span <= 40 ? 5 : span <= 80 ? 10 : span <= 240 ? 30 : span <= 480 ? 60 : 120;
+    const ticks = [];
+    for (let t = Math.ceil(t0 / step) * step; t < t1; t += step) {
+      ticks.push({ pos: (t - t0) / span, label: cutClockText(t, false) });
+    }
+    return ticks;
+  }
+
+  /** 第 f 格的時間（秒）。 */
+  function cutTimeOf(edit, f) {
+    return edit.origin + f * CUT_FRAME;
+  }
+
+  /** 起訖改過了沒（還沒送出重新出片）。 */
+  function cutEdited(edit) {
+    return !!edit && (edit.inF !== edit.baseIn || edit.outF !== edit.baseOut);
+  }
+
+  /** 送給剪輯程式的重剪需求：起點那一格的時間、幾格。 */
+  function cutRequestOf(edit) {
+    const frames = edit.outF - edit.inF + 1;
+    return { start: Math.round(cutTimeOf(edit, edit.inF) * 1e6) / 1e6, frames, end: cutTimeOf(edit, edit.inF + frames) };
+  }
+
+  /**
+   * 預覽片段對到時間軸：剪輯程式回的 pv.start 是片段第 0 格的時間，firstPts 是瀏覽器讀到的第 0 格 mediaTime。
+   * 回 {offset}：時間軸第 f 格＝片段第 f − offset 格。
+   */
+  function cutPreviewMap(edit, pv) {
+    return { offset: Math.round((pv.start - edit.origin) / CUT_FRAME), frames: pv.frames, firstPts: pv.firstPts || 0 };
+  }
+
+  /** 時間軸第 f 格在預覽片段裡要跳到的時間（那一格的正中間）；片段沒有這格回 null。 */
+  function cutSeekTime(map, f) {
+    const i = f - map.offset;
+    if (i < 0 || i >= map.frames) return null;
+    return map.firstPts + (i + 0.5) * CUT_FRAME;
+  }
+
+  /** 瀏覽器回報畫面上那一格的 mediaTime → 時間軸格號。 */
+  function cutFrameOfMedia(map, mediaTime) {
+    return Math.round((mediaTime - map.firstPts) / CUT_FRAME) + map.offset;
+  }
+
+  /**
+   * 這則的重剪進度（§3.2、§6）：pending／results 來自 cut_load_day。
+   * 回 {kind, text}：kind＝"none"／"waiting"（出片中）／"stale"（剪輯程式好像沒在跑）／"ok"／"error"。
+   * 送出超過 2 分鐘還沒人處理（也沒有「等錄影」的說明）才算 stale。
+   */
+  function cutRequestState(slug, pending, results, nowMs) {
+    const mine = (pending || []).filter((p) => p && p.slug === slug);
+    if (mine.length) {
+      const p = mine.reduce((x, y) => (String(y.at || "") > String(x.at || "") ? y : x));
+      if (p.waiting) return { kind: "waiting", text: `等錄影：${p.waiting}` };
+      const at = Date.parse(String(p.at || "").replace(" ", "T"));
+      if (Number.isFinite(at) && nowMs - at > 2 * 60 * 1000) {
+        return { kind: "stale", text: "剪輯程式好像沒在跑，重剪需求會等它開了再處理" };
+      }
+      return { kind: "waiting", text: "出片中…" };
+    }
+    const r = (results || {})[slug];
+    if (!r || !r.result) return { kind: "none", text: "" };
+    const res = r.result;
+    const when = String(res.finished || "").slice(11, 16);
+    if (!res.ok) return { kind: "error", text: `重剪失敗${when ? `（${when}）` : ""}：${res.error || "原因不明"}` };
+    const fc = res.frame_check;
+    const check = fc ? `，頭尾格比對：${fc.result}` : "";
+    return { kind: fc && fc.result !== "對上" ? "error" : "ok", text: `已換新片${when ? `（${when}）` : ""}${check}` };
+  }
+
   return {
+    CUT_FRAME,
+    CUT_MIN_FRAMES,
+    CUT_MAX_FRAMES,
+    cutClockText,
+    cutView,
+    cutEditFor,
+    cutWiden,
+    cutSetEdge,
+    cutSetHead,
+    cutKey,
+    cutFrameAt,
+    cutPos,
+    cutTicks,
+    cutTimeOf,
+    cutEdited,
+    cutRequestOf,
+    cutPreviewMap,
+    cutSeekTime,
+    cutFrameOfMedia,
+    cutRequestState,
     cutDayKey,
     cutShowHour,
     cutLabel,
@@ -1651,6 +1855,7 @@
     isRerunStyle,
     isTelStyle,
     slugLineMarker,
+    activityPausesAuto,
     keepManualCards,
     tickManualLoad,
     findLoadedCard,

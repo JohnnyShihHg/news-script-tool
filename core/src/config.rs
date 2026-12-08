@@ -360,15 +360,38 @@ pub struct CutConfig {
     /// 自動剪輯資料夾（裡面有 state\、review\、requests\、MMDD\ 成品）。
     #[serde(default = "default_cut_root")]
     pub root: String,
+    /// 剪輯程式（news-cut）所在資料夾：預覽片段、縮圖用 `python -m news_cut` 在這裡跑。
+    #[serde(default = "default_cut_program_dir")]
+    pub program_dir: String,
+    /// 執行剪輯程式的 Python（完整路徑，或 PATH 上的名字）。
+    #[serde(default = "default_cut_python")]
+    pub python: String,
+    /// 預覽片段、縮圖放哪；空白 = `%TEMP%\news-cut-preview`。
+    #[serde(default)]
+    pub preview_dir: String,
 }
 
 fn default_cut_root() -> String {
     r"E:\自動剪輯".into()
 }
 
+fn default_cut_program_dir() -> String {
+    r"C:\Users\user\Desktop\inews\news-cut".into()
+}
+
+fn default_cut_python() -> String {
+    "python".into()
+}
+
 impl Default for CutConfig {
     fn default() -> Self {
-        Self { enabled: false, root: default_cut_root() }
+        Self {
+            enabled: false,
+            root: default_cut_root(),
+            program_dir: default_cut_program_dir(),
+            python: default_cut_python(),
+            preview_dir: String::new(),
+        }
     }
 }
 
@@ -785,6 +808,8 @@ mod tests {
         let cfg = load_from_str("[ui]\ntheme = \"warm\"\n").unwrap();
         assert!(!cfg.cut.enabled);
         assert_eq!(cfg.cut.root, r"E:\自動剪輯");
+        assert_eq!(cfg.cut.python, "python");
+        assert!(cfg.cut.preview_dir.is_empty());
         let mut cfg = Config::default();
         cfg.cut.enabled = true;
         cfg.cut.root = r"D:\cut".into();

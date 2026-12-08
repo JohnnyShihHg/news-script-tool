@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cut-thumbs"
+description = "Enables the cut_thumbs command without any pre-configured scope."
+commands.allow = ["cut_thumbs"]
+
+[[permission]]
+identifier = "deny-cut-thumbs"
+description = "Denies the cut_thumbs command without any pre-configured scope."
+commands.deny = ["cut_thumbs"]

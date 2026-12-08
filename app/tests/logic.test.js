@@ -147,6 +147,12 @@ test("電連類的 (TEL) 放在 slug 行最前面，(X)、(勿上網) 照舊接�
   assert.equal(L.isNoUpload(entry({ slug_marker: NO_UPLOAD, tel_marker: "(TEL)" }), NO_UPLOAD), true);
 });
 
+test("剪輯頁的操作不算操作中，文稿頁、晚報頁照舊算", () => {
+  assert.equal(L.activityPausesAuto("cut"), false);
+  assert.equal(L.activityPausesAuto("script"), true);
+  assert.equal(L.activityPausesAuto("evening"), true);
+});
+
 test("other markers are unaffected", () => {
   const items = [entry({ slug_marker: "(可上網)" }), entry({ slug_marker: "(版權問題)" })];
   assert.equal(L.selectKeywordTargets(items, NO_UPLOAD).length, 2);
@@ -2027,4 +2033,118 @@ test("cut day key and show hour", () => {
   assert.equal(L.cutShowHour("0700"), "07");
   assert.equal(L.cutShowHour(""), "");
   assert.equal(L.cutShowHour("未知節次"), "");
+});
+
+// 合成的一則：07:17:31.649 起、2591 格（約 86.5 秒）
+const tlRec = { start: 26251.649, end: 26251.649 + 2591 * L.CUT_FRAME, status: "已剪輯" };
+
+test("cut timeline: edit starts on the product, view pads max(8 s, 25%) and widens 30 s a step", () => {
+  const e = L.cutEditFor(tlRec);
+  assert.equal(e.inF, 0);
+  assert.equal(e.outF, 2590);
+  const pad = Math.round((2591 * L.CUT_FRAME * 0.25) / L.CUT_FRAME);
+  assert.deepEqual(e.view, { a: -pad, b: 2590 + pad });
+  const short = L.cutEditFor({ start: 100, end: 100 + 300 * L.CUT_FRAME });
+  assert.equal(short.view.a, -Math.round(8 / L.CUT_FRAME), "短稿至少留 8 秒");
+  const w = L.cutWiden(e);
+  assert.equal(w.view.a, -Math.round((2591 * L.CUT_FRAME * 0.25 + 30) / L.CUT_FRAME));
+  assert.equal(w.inF, 0, "擴大不動起訖");
+  assert.equal(L.cutEditFor({ start: 5, end: 5 }), null);
+  assert.equal(L.cutEditFor({ status: "不出片" }), null);
+});
+
+test("cut timeline: edges stay inside the view and at least 3 s apart", () => {
+  const e = L.cutEditFor(tlRec);
+  assert.equal(L.cutSetEdge(e, "in", -999999).inF, e.view.a);
+  assert.equal(L.cutSetEdge(e, "out", 999999).outF, e.view.b);
+  assert.equal(L.cutSetEdge(e, "in", 2590).inF, 2590 - L.CUT_MIN_FRAMES + 1);
+  assert.equal(L.cutSetEdge(e, "out", 0).outF, L.CUT_MIN_FRAMES - 1);
+  assert.equal(L.cutSetEdge(e, "in", 12.4).inF, 12, "拖到格與格之間 → 最近的一格");
+  const len = (x) => x.outF - x.inF + 1;
+  assert.ok(len(L.cutSetEdge(e, "in", 2590)) * L.CUT_FRAME >= 3);
+  // 長度上限 900 秒
+  const big = L.cutWiden(L.cutWiden(L.cutWiden(L.cutEditFor({ start: 0, end: 890 }))));
+  assert.ok(len(L.cutSetEdge(big, "out", big.view.b)) <= L.CUT_MAX_FRAMES);
+  assert.ok(L.CUT_MAX_FRAMES * L.CUT_FRAME <= 900);
+});
+
+test("cut timeline keys: arrows move one frame (Shift 30), the selected edge or the playhead; I/O set edges", () => {
+  let e = L.cutEditFor(tlRec);
+  assert.equal(L.cutKey(e, "ArrowRight", false).edit.head, 1);
+  assert.equal(L.cutKey(e, "ArrowLeft", true).edit.head, -30);
+  e = { ...e, sel: "in" };
+  let r = L.cutKey(e, "ArrowLeft", false);
+  assert.equal(r.edit.inF, -1);
+  assert.equal(r.edit.head, -1, "移端點時播放頭跟著，畫面顯示那一格");
+  e = { ...L.cutEditFor(tlRec), sel: "out" };
+  assert.equal(L.cutKey(e, "ArrowRight", true).edit.outF, 2620);
+  e = L.cutSetHead(L.cutEditFor(tlRec), 100);
+  assert.equal(L.cutKey(e, "i", false).edit.inF, 100);
+  const in100 = L.cutSetHead(L.cutKey(e, "i", false).edit, 50);
+  assert.equal(L.cutKey(in100, "O", false).edit.outF, 100 + L.CUT_MIN_FRAMES - 1, "終點不能比起點早");
+  assert.equal(L.cutKey(e, " ", false).action, "play");
+  assert.equal(L.cutKey({ ...e, sel: "in" }, "Escape", false).edit.sel, "");
+  assert.equal(L.cutKey(e, "a", false).action, null);
+  assert.equal(L.cutSetHead(e, 1e9).head, e.view.b);
+});
+
+test("cut timeline: pixel ↔ frame, ruler ticks on whole seconds, request is start + frames", () => {
+  const view = { a: -10, b: 89 }; // 100 格
+  assert.equal(L.cutFrameAt(0, 1000, view), -10);
+  assert.equal(L.cutFrameAt(15, 1000, view), -9);
+  assert.equal(L.cutFrameAt(1000, 1000, view), 89);
+  assert.equal(L.cutFrameAt(-5, 1000, view), -10);
+  assert.equal(L.cutPos(-10, view), 0);
+  assert.equal(L.cutPos(40, view), 0.5);
+  const e = L.cutEditFor(tlRec);
+  const ticks = L.cutTicks(e);
+  assert.ok(ticks.length >= 4 && ticks.length <= 8, "不擠：最多 8 個刻度");
+  assert.equal(ticks[0].label, "07:17:30");
+  for (const ext of [0, 1, 3, 10]) {
+    let w = L.cutEditFor(tlRec);
+    for (let k = 0; k < ext; k++) w = L.cutWiden(w);
+    assert.ok(L.cutTicks(w).length <= 8, `擴大 ${ext} 次也不擠`);
+  }
+  for (const t of ticks) assert.ok(t.pos >= 0 && t.pos < 1);
+  const moved = L.cutSetEdge(L.cutSetEdge(e, "in", 60), "out", 2650);
+  assert.ok(L.cutEdited(moved));
+  assert.ok(!L.cutEdited(e));
+  const req = L.cutRequestOf(moved);
+  assert.equal(req.frames, 2591);
+  assert.ok(Math.abs(req.start - (26251.649 + 60 * L.CUT_FRAME)) < 1e-6);
+  assert.ok(Math.abs(req.end - req.start - 2591 * L.CUT_FRAME) < 1e-9);
+});
+
+test("cut timeline: preview frames map to timeline frames both ways, seeking to mid-frame", () => {
+  const e = L.cutEditFor(tlRec);
+  // 預覽從成品起點前 300 格開始，瀏覽器讀到第 0 格 mediaTime 0.033
+  const map = L.cutPreviewMap(e, { start: 26251.649 - 300 * L.CUT_FRAME, frames: 3200, firstPts: 0.033 });
+  assert.equal(map.offset, -300);
+  const t = L.cutSeekTime(map, 0);
+  assert.ok(Math.abs(t - (0.033 + 300.5 * L.CUT_FRAME)) < 1e-9);
+  // 瀏覽器回報的是那一格自己的時間（格的開頭），不是跳去的正中間
+  assert.equal(L.cutFrameOfMedia(map, 0.033 + 300 * L.CUT_FRAME), 0);
+  assert.equal(L.cutFrameOfMedia(map, 0.033 + 300 * L.CUT_FRAME - 0.0004), 0, "時間刻度捨入差一點點也是同一格");
+  assert.equal(L.cutFrameOfMedia(map, 0.033 + 301 * L.CUT_FRAME), 1);
+  assert.equal(L.cutSeekTime(map, -301), null, "片段沒有這格");
+  assert.equal(L.cutSeekTime(map, 2900), null);
+  assert.equal(L.cutClockText(26251.649), "07:17:31.649");
+  assert.equal(L.cutClockText(-60), "前一天 23:59:00.000");
+  assert.equal(L.cutClockText(26251.649, false), "07:17:31");
+});
+
+test("cut request state: waiting, waiting for tape, stale after 2 min, results ok / mismatch / error", () => {
+  const now = Date.parse("2026-12-08T10:05:00");
+  const p = [{ slug: "甲", at: "2026-12-08 10:04:00" }];
+  assert.equal(L.cutRequestState("甲", p, {}, now).kind, "waiting");
+  assert.equal(L.cutRequestState("甲", [{ slug: "甲", at: "2026-12-08 10:01:00" }], {}, now).kind, "stale");
+  assert.match(L.cutRequestState("甲", [{ slug: "甲", at: "2026-12-08 10:01:00", waiting: "錄影還沒錄完" }], {}, now).text, /等錄影/);
+  assert.equal(L.cutRequestState("乙", p, {}, now).kind, "none");
+  const ok = { 甲: { result: { ok: true, finished: "2026-12-08 10:03:10", frame_check: { result: "對上" } } } };
+  assert.deepEqual(L.cutRequestState("甲", [], ok, now), { kind: "ok", text: "已換新片（10:03），頭尾格比對：對上" });
+  const off = { 甲: { result: { ok: true, frame_check: { result: "對不上" } } } };
+  assert.equal(L.cutRequestState("甲", [], off, now).kind, "error");
+  const bad = { 甲: { result: { ok: false, error: "長度 1.0 秒不在 3～900 秒" } } };
+  assert.match(L.cutRequestState("甲", [], bad, now).text, /重剪失敗：長度/);
+  assert.equal(L.cutRequestState("甲", p, bad, now).kind, "waiting", "有新的需求在跑就先顯示出片中");
 });
