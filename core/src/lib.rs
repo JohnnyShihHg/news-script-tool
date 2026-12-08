@@ -116,6 +116,7 @@ fn parse_failed(file_name: &str, header: Header, rest: &str, reason: String, cfg
     let entry = NewsEntry {
         file_name: file_name.to_string(),
         slug: header_value(&header, "新聞名稱(標題)"),
+        tel_marker: clean::tel_marker(&header_value(&header, "樣式"), &editor_note, &cfg.filter).to_string(),
         style: header_value(&header, "樣式"),
         time: header_value(&header, "累積時間"),
         group: header_value(&header, "組"),
@@ -142,6 +143,7 @@ fn bare_failure(file_name: &str, reason: String) -> Outcome {
         group: String::new(),
         title: String::new(),
         slug_marker: String::new(),
+        tel_marker: String::new(),
         body: String::new(),
         raw_title: String::new(),
         raw_body: String::new(),
@@ -291,6 +293,8 @@ fn classify_body(
                     group,
                     title: String::new(),
                     slug_marker: clean::slug_marker(&editor_note, &cfg.annotations),
+                    // slug 已經是 TEL 開頭（舊規則），不再疊 (TEL)。
+                    tel_marker: String::new(),
                     body: String::new(),
                     raw_title: String::new(),
                     raw_body: String::new(),
@@ -358,6 +362,7 @@ fn classify_body(
                 group,
                 title: String::new(),
                 slug_marker: clean::slug_marker(&editor_note, &cfg.annotations),
+                tel_marker: clean::tel_marker(&style, &editor_note, &cfg.filter).to_string(),
                 body: String::new(),
                 raw_title: String::new(),
                 raw_body: String::new(),
@@ -389,6 +394,7 @@ fn classify_body(
                 group,
                 title: String::new(),
                 slug_marker: clean::slug_marker(&editor_note, &cfg.annotations),
+                tel_marker: clean::tel_marker(&style, &editor_note, &cfg.filter).to_string(),
                 body: body_norm,
                 raw_title: String::new(),
                 raw_body: body_raw,
@@ -423,6 +429,7 @@ fn classify_body(
                     title_norm
                 ),
                 slug_marker: clean::slug_marker(&editor_note, &cfg.annotations),
+                tel_marker: clean::tel_marker(&style, &editor_note, &cfg.filter).to_string(),
                 body: String::new(),
                 raw_title: title,
                 raw_body: String::new(),
@@ -445,6 +452,8 @@ fn classify_body(
             warnings.extend(body_warnings);
             if clean::is_flagged_style(&style, &cfg.filter) {
                 warnings.push(format!("樣式「{}」可回寫但請確認", style));
+            } else if clean::is_tel_by_note(&style, &editor_note) {
+                warnings.push(format!("樣式「{}」、編輯備註有「掐」，判定為電連，可回寫但請確認", style));
             }
             push_style_notes(&mut warnings);
 
@@ -461,6 +470,7 @@ fn classify_body(
                     title_norm
                 ),
                 slug_marker: clean::slug_marker(&editor_note, &cfg.annotations),
+                tel_marker: clean::tel_marker(&style, &editor_note, &cfg.filter).to_string(),
                 body: body_norm,
                 raw_title: title,
                 raw_body: body_raw,

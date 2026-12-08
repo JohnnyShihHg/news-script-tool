@@ -230,7 +230,8 @@ fn line_status(
 ) -> Option<MatchResult> {
     let hay = normalize_for_match(line);
     let idx = hay.find(needle)?;
-    let prefix = hay[..idx].trim();
+    let prefix = strip_tel_marker(&hay[..idx]);
+    let prefix = prefix.as_str();
     let status = if prefix.is_empty() {
         MatchStatus::InDoc
     } else if is_refresh_prefix(prefix, refresh_keywords) {
@@ -262,6 +263,16 @@ fn line_status(
         MatchStatus::Removed
     };
     Some(MatchResult { status, matched_line: Some(line.trim().to_string()), cross_day: false })
+}
+
+/// 工具自己寫在電連類 slug 前面的 `(TEL)`（12/08 新規劃）不算「前面有標記」：
+/// `(TEL)slug` 跟沒加標記一樣是已在文件，`(TEL)(抓新)slug` 照樣是抓新。不拿掉的話，工具
+/// 自己寫的電連行下一輪都會變成「已剔除」，新版本、抓新、時間校正都跟以前不一樣。
+/// 只影響每天的比對；晚報照舊把括號標記當沒上網（使用者決定）。
+fn strip_tel_marker(prefix: &str) -> String {
+    static RE: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?i)\(\s*TEL\s*\)").unwrap());
+    RE.replace_all(prefix, "").trim().to_string()
 }
 
 /// Classify every (slug, 累積時間) entry against the work-doc text in one pass.
@@ -437,7 +448,7 @@ fn is_prelisted(slug: &str, matched_line: Option<&str>, today_section: Option<&s
     let hay = normalize_for_match(line);
     let needle = normalize_for_match(slug);
     let Some(idx) = hay.find(&needle) else { return false };
-    hay[..idx].trim().eq_ignore_ascii_case("(x)")
+    strip_tel_marker(&hay[..idx]).eq_ignore_ascii_case("(x)")
 }
 
 /// 今天的段落還不存在或是空的：第一次寫入時可以補預列清單（v0.3.23）。文件裡完全沒有
@@ -721,6 +732,23 @@ YH 合成氣象 06：24：02
 抓新 20後(合成事務所YT) 合成司法報導1800 SOT 19:02:27 中部中心 獨
 合成颱風報導1530 直進 15:30:37
 ";
+
+    #[test]
+    fn the_tools_own_tel_marker_is_not_a_prefix_but_other_marks_still_are() {
+        let doc = "\
+(TEL)合成電連甲1400 SL 14:02:56 社
+（ＴＥＬ）合成電連乙1400 電連 14:10:00
+(TEL)(抓新)合成電連丙1400 SL 14:20:00
+(TEL)(勿上網)合成電連丁1400 TEL 14:30:00
+";
+        assert_eq!(match_slug("合成電連甲1400", doc, &refresh()).status, MatchStatus::InDoc);
+        assert_eq!(match_slug("合成電連乙1400", doc, &refresh()).status, MatchStatus::InDoc);
+        assert_eq!(match_entry("合成電連丙1400", "14:25:00", doc, &refresh()).status, MatchStatus::KeepRefresh);
+        assert_eq!(match_entry("合成電連丙1400", "14:20:00", doc, &refresh()).status, MatchStatus::InDoc);
+        assert_eq!(match_slug("合成電連丁1400", doc, &refresh()).status, MatchStatus::Removed);
+        // 晚報照舊：(TEL) 也是括號標記，算沒上網（使用者決定不改）。
+        assert_eq!(match_evening("合成電連甲1400", doc, &[]).status, EveningStatus::NoOnline);
+    }
 
     #[test]
     fn slug_with_no_prefix_is_already_in_the_doc() {
@@ -2093,6 +2121,19 @@ mod prelist_tests {
         let after = format!("{DOC}\n(X)高雄兩撞車0600 短sot 07:09:45\n危險！未禮讓直行\n");
         let days = day_sections(&after, "1113", "1112");
         let r = match_in_days(q("高雄兩撞車0600", "08:15:00"), &days, &after, &kw(), None);
+        assert_eq!(r.status, MatchStatus::Removed);
+    }
+
+    #[test]
+    fn a_prelisted_tel_story_behaves_like_any_other_prelisted_story() {
+        // 預列區手打成 (TEL)(X) 也認得是預列；工具寫成 (TEL)(X) 之後一樣算已處理。
+        let doc = DOC.replace("（X）亂搞調味料0630", "(TEL)(X)亂搞調味料0630");
+        let days = day_sections(&doc, "1113", "1112");
+        let r = match_in_days(q("亂搞調味料0630", "07:20:00"), &days, &doc, &kw(), None);
+        assert_eq!(r.status, MatchStatus::PreListed);
+        let after = format!("{doc}\n(TEL)(X)亂搞調味料0630 SL 07:20:00\n標題\n");
+        let days = day_sections(&after, "1113", "1112");
+        let r = match_in_days(q("亂搞調味料0630", "08:15:00"), &days, &after, &kw(), None);
         assert_eq!(r.status, MatchStatus::Removed);
     }
 

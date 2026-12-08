@@ -1,4 +1,4 @@
-const { invoke } = window.__TAURI__.core;
+const { invoke, convertFileSrc } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 // Pure decision rules live in logic.js so they can be unit-tested without a DOM;
 // this file keeps only wiring, rendering and IPC. See app/tests/logic.test.js.
@@ -85,6 +85,11 @@ const {
   noteChange,
   COLLAB_NOT_READY,
   isCollabNotReady,
+  slugLineMarker,
+  cutDayKey,
+  cutLabel,
+  cutRows,
+  cutStats,
 } = window.AppLogic;
 
 /** @type {Array<{dto: any, id: string, included: boolean, title: string, body: string, keywords: string, keywordStatus: string, keywordError: string}>} */
@@ -894,8 +899,8 @@ function outputFieldsOf(i) {
     bucket: i.bucket,
     included: i.included,
     slug: fields.slug,
-    // 預列區的 (X) 稿（v0.3.23）：寫入時 slug 前面加 (X)，跟早班手打的一樣。
-    slug_marker: (i.prelisted ? "(X)" : "") + (fields.slug_marker ?? ""),
+    // 預列區的 (X) 稿（v0.3.23）：寫入時 slug 前面加 (X)，跟早班手打的一樣。電連類最前面加 (TEL)。
+    slug_marker: slugLineMarker(fields, i.prelisted),
     style: fields.style,
     time: fields.time,
     group: fields.group,
@@ -2604,6 +2609,10 @@ ${sec("evening", "晚報", `
             ${text("晚報時段：結束（HH:MM，兩端都算）", "evening.window_end", config.evening.window_end)}
             ${text("本地沒紀錄時讀 iNEWS 的哪一節", "evening.inews_show", config.evening.inews_show)}
             <div class="muted">按「抓晚報稿」時，先從這台電腦的本地紀錄挑這段時間播出的稿（保留 14 天）；沒有的話直接讀 iNEWS 這一節，挑這段時間已經播出的稿（只限今天）。兩個都沒有才要用「更多 → 匯入資料夾」。</div>`)}
+${sec("cut", "剪輯", `
+            ${check("cut.enabled", config.cut.enabled, "顯示「剪輯」分頁（自動剪輯的成品檢查）")}
+            ${text("自動剪輯資料夾", "cut.root", config.cut.root)}
+            <div class="muted">自動剪輯程式的輸出資料夾（裡面有 state、review 和每天的成品）。這裡只讀它的紀錄、播成品；按「對」會在 review 資料夾留一個小檔給它算正確率。</div>`)}
 ${sec("misc", "提醒、外觀與維護", `
             <h4 class="settings-sub">審查與提示音</h4>
             ${check("inews.unknown_review", s.unknown_review, "未知樣式跳出審查視窗（寫入或略過）")}
@@ -2905,6 +2914,7 @@ async function openSettings() {
       // have been editing, so the next 匯入資料夾 picks up the new folder instead.
       const newFolder = updated.import?.default_folder ?? "";
       applyEveningConfig(updated);
+      applyCutConfig(updated);
       // 新的間隔、寫入模式、分隔線馬上生效，不用重開自動刷新。
       applyInewsConfig(updated);
       if (!currentFolder) await initFromConfig();
@@ -2949,19 +2959,27 @@ function todayIso() {
 
 function setMode(mode) {
   viewMode = mode;
+  const script = mode === "script";
   const evening = mode === "evening";
-  el("scriptToolbar").classList.toggle("hidden", evening);
+  const cut = mode === "cut";
+  el("scriptToolbar").classList.toggle("hidden", !script);
   el("eveningToolbar").classList.toggle("hidden", !evening);
-  el("scriptStatus").classList.toggle("hidden", evening);
+  el("cutToolbar").classList.toggle("hidden", !cut);
+  el("scriptStatus").classList.toggle("hidden", !script);
   el("eveningStatus").classList.toggle("hidden", !evening);
-  // 文稿頁整頁不捲、表格自己捲（v0.3.51）；晚報頁照舊整頁捲。
-  document.body.classList.toggle("script-mode", !evening);
+  el("cutStatus").classList.toggle("hidden", !cut);
+  // 文稿頁整頁不捲、表格自己捲（v0.3.51）；晚報頁照舊整頁捲；剪輯頁跟文稿頁一樣清單自己捲。
+  document.body.classList.toggle("script-mode", script);
+  document.body.classList.toggle("cut-mode", cut);
   // 表格藏起來時量不到位置，回到文稿頁再對準一次選取光影。
-  if (!evening) placeGlide();
-  el("scriptView").classList.toggle("hidden", evening);
+  if (script) placeGlide();
+  el("scriptView").classList.toggle("hidden", !script);
   el("eveningView").classList.toggle("hidden", !evening);
-  el("modeScriptBtn").classList.toggle("active", !evening);
+  el("cutView").classList.toggle("hidden", !cut);
+  el("modeScriptBtn").classList.toggle("active", script);
   el("modeEveningBtn").classList.toggle("active", evening);
+  el("modeCutBtn").classList.toggle("active", cut);
+  cutOnShow(cut);
 }
 
 function evStatus(text, isError = false) {
@@ -3372,6 +3390,7 @@ function renderEvening() {
 
 el("modeScriptBtn").addEventListener("click", () => setMode("script"));
 el("modeEveningBtn").addEventListener("click", () => setMode("evening"));
+el("modeCutBtn").addEventListener("click", () => setMode("cut"));
 el("evImportBtn").addEventListener("click", importEvening);
 el("evRecordsBtn").addEventListener("click", importEveningFromRecords);
 el("evOpenCollabBtn").addEventListener("click", () => openCollab(el("evStatus")));
@@ -3415,9 +3434,195 @@ window.addEventListener("beforeunload", () => { if (evSaveTimer) saveEveningNow(
 
 (async () => {
   try {
-    applyEveningConfig(await invoke("get_config"));
+    const config = await invoke("get_config");
+    applyEveningConfig(config);
+    applyCutConfig(config);
   } catch (err) {
     console.error("讀取晚報設定失敗", err);
   }
   await loadEvening();
 })();
+
+// --- 剪輯頁（剪輯頁_規格.md 第 2 階段：清單、播成品、「對」、開資料夾）-------------------------
+// 資料是自動剪輯程式寫的 state 檔，這裡只讀；按「對」寫 review 檔給它算正確率。
+// 判斷（分組、標籤、統計）都在 logic.js 的 cutRows／cutLabel／cutStats。
+
+const CUT_RELOAD_MS = 20000;
+let cutDay = { state: {}, reviews: {}, root: "" };
+let cutFilter = "all";
+let cutSelected = "";
+/** 右邊目前畫的那一則（slug + 內容），內容沒變就不重畫，播到一半的影片不會被打斷。 */
+let cutShownSig = "";
+let cutTimer = null;
+let cutLoading = false;
+
+function applyCutConfig(config) {
+  const on = Boolean(config.cut?.enabled);
+  el("modeCutBtn").classList.toggle("hidden", !on);
+  if (!on && viewMode === "cut") setMode("script");
+  else if (viewMode === "cut") loadCutDay(); // 改了資料夾，馬上照新的讀
+}
+
+function cutMsg(text, kind = "") {
+  const node = el("cutMsg");
+  node.className = kind ? `compare-status ${kind}` : "compare-status";
+  node.classList.toggle("hidden", !text);
+  node.textContent = text;
+}
+
+function cutOnShow(visible) {
+  if (cutTimer) clearInterval(cutTimer);
+  cutTimer = null;
+  if (!visible) return;
+  if (!el("cutDate").value) el("cutDate").value = todayIso();
+  loadCutDay();
+  // 只在這頁開著、視窗看得到時才重讀。
+  cutTimer = setInterval(() => {
+    if (!document.hidden) loadCutDay();
+  }, CUT_RELOAD_MS);
+}
+
+async function loadCutDay() {
+  if (cutLoading) return;
+  cutLoading = true;
+  const day = cutDayKey(el("cutDate").value);
+  try {
+    const data = await invoke("cut_load_day", { day });
+    cutDay = { state: data.state || {}, reviews: data.reviews || {}, root: data.root };
+    cutMsg(data.state ? "" : `${el("cutDate").value} 還沒有自動剪輯的紀錄。`);
+    const now = new Date();
+    el("cutUpdated").textContent = now.toTimeString().slice(0, 8);
+  } catch (err) {
+    cutDay = { state: {}, reviews: {}, root: "" };
+    cutMsg(`⚠ 讀不到自動剪輯資料：${err}（設定 → 剪輯 可以改資料夾）`, "error");
+  } finally {
+    cutLoading = false;
+  }
+  renderCut();
+}
+
+function cutClock(s) {
+  return String(s || "").slice(0, 5);
+}
+
+function cutSeconds(rec) {
+  return Number.isFinite(rec.start) && Number.isFinite(rec.end) ? Math.round(rec.end - rec.start) : null;
+}
+
+function renderCut() {
+  const s = cutStats(cutDay.state, cutDay.reviews);
+  const rate = s.rate === null ? "—" : `${s.rate}%`;
+  el("cutStatsLine").textContent = `已剪 ${s.done}｜待確認 ${s.pending}｜不出片 ${s.noclip}｜正確率 ${rate}`;
+  el("cutStatsLine").title = `人工看過 ${s.seen} 則：對 ${s.right}、重剪 ${s.wrong}`;
+  const rows = cutRows(cutDay.state, cutDay.reviews, { filter: cutFilter, showSkipped: el("cutShowSkipped").checked });
+  const list = el("cutList");
+  if (!rows.length) {
+    list.innerHTML = `<div class="empty-state">${cutFilter === "all" ? "沒有稿。" : "這個篩選沒有稿。"}</div>`;
+  } else {
+    list.innerHTML = rows
+      .map((r) => {
+        if (r.type === "divider") return `<div class="cut-divider">==== ${escapeHtml(r.hour || "？")} ====</div>`;
+        const secs = cutSeconds(r.rec);
+        return `<button class="cut-row${r.slug === cutSelected ? " selected" : ""}" data-slug="${escapeHtml(r.slug)}">
+          <span class="mono">${escapeHtml(cutClock(r.written))}</span>
+          <span class="cut-slug">${escapeHtml(r.slug)}</span>
+          <span class="mono muted">${secs === null ? "" : `${secs}s`}</span>
+          <span class="cut-tag cut-${r.label.kind}">${escapeHtml(r.label.text)}</span>
+        </button>`;
+      })
+      .join("");
+  }
+  renderCutDetail();
+}
+
+function renderCutDetail() {
+  const box = el("cutDetail");
+  const rec = cutDay.state[cutSelected];
+  const review = cutDay.reviews[cutSelected];
+  const sig = rec ? JSON.stringify([cutSelected, rec, review || null]) : "";
+  if (sig === cutShownSig) return;
+  cutShownSig = sig;
+  if (!rec) {
+    box.innerHTML = `<div class="empty-state">左邊點一則來看成品。</div>`;
+    return;
+  }
+  const label = cutLabel(rec, review);
+  const secs = cutSeconds(rec);
+  const kv = (k, v) => (v ? `<div class="cut-kv"><small>${k}</small><span>${escapeHtml(String(v))}</span></div>` : "");
+  const notes = [rec.reason, ...(rec.notes || [])].filter(Boolean);
+  const video = rec.output
+    ? `<video id="cutVideo" class="cut-video" controls preload="metadata" src="${escapeHtml(convertFileSrc(rec.output, "cutvideo"))}"></video>`
+    : `<div class="cut-novideo">${rec.status === "已剪輯" ? "找不到成品路徑" : "還沒有成品"}</div>`;
+  const right = review?.verdict === "對";
+  box.innerHTML = `
+    <div class="cut-head">
+      <h3>${escapeHtml(cutSelected)}</h3>
+      <span class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
+    </div>
+    ${video}
+    <div class="cut-actions">
+      <button id="cutRightBtn" class="${right ? "" : "primary"}" ${rec.status === "已剪輯" ? "" : "disabled"}
+        title="${right ? "撤回「對」" : "這則剪得對（記進正確率）"}">${right ? "撤回「對」" : "對"}</button>
+      <button id="cutRevealBtn" ${rec.output ? "" : "disabled"}>開資料夾</button>
+      <span id="cutActionNote" class="muted"></span>
+    </div>
+    <div class="cut-info">
+      ${kv("節次", rec.show)}
+      ${kv("樣式", rec.style)}
+      ${kv("寫入", rec.written)}
+      ${kv("起訖", rec.start_clock ? `${rec.start_clock} – ${rec.end_clock}` : "")}
+      ${kv("長度", secs === null ? "" : `${secs} 秒`)}
+      ${kv("2B 帶子", rec.tape_file)}
+      ${kv("片尾檢查", rec.check)}
+      ${kv("人工確認", review ? `${review.verdict}（${review.by || "?"} ${String(review.at || "").slice(11, 16)}）` : "")}
+      ${kv("成品", rec.output)}
+    </div>
+    ${notes.length ? `<ul class="cut-notes">${notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>` : ""}`;
+  el("cutRightBtn").addEventListener("click", () => cutSaveVerdict(cutSelected, right ? "" : "對"));
+  el("cutRevealBtn").addEventListener("click", () => cutReveal(rec.output));
+}
+
+async function cutSaveVerdict(slug, verdict) {
+  const day = cutDayKey(el("cutDate").value);
+  try {
+    await invoke("cut_save_review", { day, slug, verdict });
+    logDecision(`[剪輯] ${verdict ? `人工確認「${verdict}」` : "撤回人工確認"}：${slug}（${day}）`);
+  } catch (err) {
+    el("cutActionNote").textContent = `⚠ 存不進去：${err}`;
+    logDecision(`[剪輯] 人工確認存檔失敗：${slug}（${day}）${err}`);
+    return;
+  }
+  await loadCutDay();
+}
+
+async function cutReveal(path) {
+  try {
+    await invoke("cut_reveal", { path: path || cutDay.root || "" });
+  } catch (err) {
+    const note = el("cutActionNote");
+    if (note) note.textContent = `⚠ ${err}`;
+    else cutMsg(`⚠ ${err}`, "error");
+  }
+}
+
+el("cutList").addEventListener("click", (e) => {
+  const row = e.target.closest(".cut-row");
+  if (!row) return;
+  cutSelected = row.dataset.slug;
+  for (const r of el("cutList").querySelectorAll(".cut-row")) r.classList.toggle("selected", r === row);
+  renderCutDetail();
+});
+el("cutFilters").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-cut-filter]");
+  if (!btn) return;
+  cutFilter = btn.dataset.cutFilter;
+  for (const b of el("cutFilters").querySelectorAll("[data-cut-filter]")) b.classList.toggle("active", b === btn);
+  renderCut();
+});
+el("cutShowSkipped").addEventListener("change", renderCut);
+el("cutDate").addEventListener("change", () => {
+  cutSelected = "";
+  loadCutDay();
+});
+el("cutReloadBtn").addEventListener("click", loadCutDay);
+el("cutOpenRootBtn").addEventListener("click", () => cutReveal(""));

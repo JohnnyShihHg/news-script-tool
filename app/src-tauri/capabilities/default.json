@@ -52,6 +52,9 @@
     "allow-load-evening-from-records",
     "allow-load-write-session",
     "allow-save-write-session",
-    "allow-set-window-size"
+    "allow-set-window-size",
+    "allow-cut-load-day",
+    "allow-cut-save-review",
+    "allow-cut-reveal"
   ]
 }

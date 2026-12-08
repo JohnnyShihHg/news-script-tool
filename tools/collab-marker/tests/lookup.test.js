@@ -58,6 +58,21 @@ test("(19)、(抓新) 這類重抓標記不算上網標記", () => {
   assert.equal(one("合成颱風動態").groups[0].status, "none");
 });
 
+test("App 加的 (TEL) 不算上網標記；(TEL)(勿上網) 照樣是勿上網", () => {
+  const doc = [
+    "(TEL)合成電連甲1400 SL 14:02:56 社",
+    "（ＴＥＬ）合成電連乙1400 電連 14:10:00",
+    "(TEL)(勿上網)合成電連丙1400 TEL 14:30:00",
+    "(TEL)(版權問題)合成電連丁1400 TEL 14:40:00",
+  ];
+  assert.equal(lookup(doc, ["合成電連甲1400"])[0].groups[0].status, "none");
+  assert.equal(lookup(doc, ["合成電連乙1400"])[0].groups[0].status, "none");
+  assert.equal(lookup(doc, ["合成電連丙1400"])[0].groups[0].status, "no-upload");
+  const d = lookup(doc, ["合成電連丁1400"])[0].groups[0];
+  assert.equal(d.status, "other");
+  assert.deepEqual(d.markers, ["版權問題"]);
+});
+
 test("其他標記單獨列出來，不會被誤報成無標記", () => {
   const r = one("合成國際快訊");
   assert.equal(r.groups[0].status, "other");

@@ -44,6 +44,12 @@
     return marker.indexOf("抓") >= 0 || /^[a-z]*\/?\d{1,2}$/.test(marker);
   }
 
+  // App 寫電連類稿時在 slug 前面加的 (TEL)（12/08 起）只是說它是電連，跟上網與否無關，
+  // 一樣當透明的；不然每則電連都會被報成「其他標記：tel」。(TEL)(勿上網) 照樣是勿上網。
+  function isTelMarker(marker) {
+    return marker === "tel";
+  }
+
   // 「不要上網」的各種寫法。對齊 App 的 no_upload_terms（core/src/clean.rs）：
   // 勿上網、勿上YT、勿YT、勿網、網勿 都含「勿」；但還有一整族不含「勿」的寫法
   // —— 不上網、不上YT、不po網、不要上網 —— 只認「勿」會整組漏掉。
@@ -74,7 +80,7 @@
   function otherMarkers(markers) {
     var out = [];
     for (var i = 0; i < markers.length; i++) {
-      if (markers[i] !== "" && !isRefreshMarker(markers[i])) out.push(markers[i]);
+      if (markers[i] !== "" && !isRefreshMarker(markers[i]) && !isTelMarker(markers[i])) out.push(markers[i]);
     }
     return out;
   }

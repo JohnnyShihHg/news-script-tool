@@ -132,6 +132,21 @@ test("a 勿上網 entry is still written back to the doc", () => {
   assert.equal(L.buildOutputText([item]).split("\n")[0], "(勿上網)合成焦點報導1800 SOT 07:49:58 政");
 });
 
+test("電連類的 (TEL) 放在 slug 行最前面，(X)、(勿上網) 照舊接在後面", () => {
+  assert.equal(L.slugLineMarker({ tel_marker: "(TEL)", slug_marker: "" }, false), "(TEL)");
+  assert.equal(L.slugLineMarker({ tel_marker: "(TEL)", slug_marker: NO_UPLOAD }, true), `(TEL)(X)${NO_UPLOAD}`);
+  assert.equal(L.slugLineMarker({ tel_marker: "", slug_marker: NO_UPLOAD }, true), `(X)${NO_UPLOAD}`);
+  assert.equal(L.slugLineMarker({}, false), "");
+  // 帳面樣式不改：SL 還是 SL，只多了開頭的 (TEL)
+  const item = {
+    ...entry({ slug_marker: L.slugLineMarker({ tel_marker: "(TEL)", slug_marker: "" }, false) }),
+    slug: "合成電連報導1400", title: "合成標題", style: "SL", time: "14:02:56", group: "社",
+  };
+  assert.equal(L.buildOutputText([item]).split("\n")[0], "(TEL)合成電連報導1400 SL 14:02:56 社");
+  // (勿上網) 的判斷看 slug_marker 本身，不受 (TEL) 影響
+  assert.equal(L.isNoUpload(entry({ slug_marker: NO_UPLOAD, tel_marker: "(TEL)" }), NO_UPLOAD), true);
+});
+
 test("other markers are unaffected", () => {
   const items = [entry({ slug_marker: "(可上網)" }), entry({ slug_marker: "(版權問題)" })];
   assert.equal(L.selectKeywordTargets(items, NO_UPLOAD).length, 2);
@@ -1950,4 +1965,66 @@ test("a manually loaded card keeps its tick when iNEWS sends a new version or ke
   const fresh = L.inewsItemsFromSummary(inewsSummary("1200", [{ slug: "手動那則1200", key: "M:9", version: "v1" }]));
   const merged = L.mergeInewsItems([manual], fresh, new Set());
   assert.equal(merged.find((i) => i.id === fresh[0].id).included, false);
+});
+
+// --- 剪輯頁（剪輯頁_規格.md §4）---
+
+const cutState = {
+  "合成甲0700": { status: "已剪輯", show: "0700", written: "07:10:00", check: "對上", tape_file: "a.mxf" },
+  "合成乙0700": { status: "已剪輯", show: "0700", written: "07:30:00", check: "對不上", tape_file: "b.mxf" },
+  "合成氣象0722": { status: "已剪輯", show: "0700", written: "07:21:33", check: "", tape_file: "" },
+  "合成丙0800": { status: "不出片", show: "0800", written: "08:05:00", reason: "標題條太像" },
+  "合成電話0800": { status: "不處理", show: "0800", written: "08:20:00", reason: "類型 TEL" },
+  "合成丁0800": { status: "等待中", show: "0800", written: "08:40:00" },
+  "合成無節次": { status: "已剪輯", show: "", written: "09:00:00", check: "對上", tape_file: "c.mxf" },
+};
+
+test("cut list: newest show on top, newest write on top within a show, dividers between shows", () => {
+  const rows = L.cutRows(cutState, {}, {});
+  const flat = rows.map((r) => (r.type === "divider" ? `==${r.hour}==` : r.slug));
+  assert.deepEqual(flat, [
+    "==08==", "合成丁0800", "合成丙0800",
+    "==07==", "合成乙0700", "合成氣象0722", "合成甲0700",
+    "====", "合成無節次",
+  ]);
+});
+
+test("cut list: 不處理 is hidden unless asked for; filters keep only their kind", () => {
+  assert.ok(!L.cutRows(cutState, {}, {}).some((r) => r.slug === "合成電話0800"));
+  assert.ok(L.cutRows(cutState, {}, { showSkipped: true }).some((r) => r.slug === "合成電話0800"));
+  const pending = L.cutRows(cutState, {}, { filter: "pending" }).filter((r) => r.type === "row").map((r) => r.slug);
+  assert.deepEqual(pending, ["合成乙0700", "合成氣象0722"]);
+  const noclip = L.cutRows(cutState, {}, { filter: "noclip" }).filter((r) => r.type === "row").map((r) => r.slug);
+  assert.deepEqual(noclip, ["合成丙0800"]);
+});
+
+test("cut label: no 2B tape or tail frame missing is 待確認; any hand review is 已確認", () => {
+  assert.equal(L.cutLabel(cutState["合成甲0700"]).kind, "done");
+  assert.equal(L.cutLabel(cutState["合成乙0700"]).kind, "pending");
+  assert.equal(L.cutLabel(cutState["合成氣象0722"]).kind, "pending");
+  assert.equal(L.cutLabel(cutState["合成乙0700"], { verdict: "對" }).kind, "reviewed");
+  assert.equal(L.cutLabel({ ...cutState["合成甲0700"], check: "人工" }).kind, "reviewed");
+  assert.equal(L.cutLabel({ status: "已剪輯", check: "", tape_file: "old.mxf" }).kind, "plain");
+});
+
+test("cut stats: rate counts only hand-reviewed clips of this day; none reviewed gives null", () => {
+  assert.equal(L.cutStats(cutState, {}).rate, null);
+  const reviews = {
+    "合成甲0700": { verdict: "對" },
+    "合成乙0700": { verdict: "重剪" },
+    "合成氣象0722": { verdict: "對" },
+    "昨天的稿": { verdict: "重剪" },
+  };
+  const s = L.cutStats(cutState, reviews);
+  assert.deepEqual(
+    { done: s.done, pending: s.pending, noclip: s.noclip, seen: s.seen, right: s.right, wrong: s.wrong, rate: s.rate },
+    { done: 4, pending: 0, noclip: 1, seen: 3, right: 2, wrong: 1, rate: 67 },
+  );
+});
+
+test("cut day key and show hour", () => {
+  assert.equal(L.cutDayKey("2026-12-08"), "20261208");
+  assert.equal(L.cutShowHour("0700"), "07");
+  assert.equal(L.cutShowHour(""), "");
+  assert.equal(L.cutShowHour("未知節次"), "");
 });

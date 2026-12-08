@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cut-load-day"
+description = "Enables the cut_load_day command without any pre-configured scope."
+commands.allow = ["cut_load_day"]
+
+[[permission]]
+identifier = "deny-cut-load-day"
+description = "Denies the cut_load_day command without any pre-configured scope."
+commands.deny = ["cut_load_day"]

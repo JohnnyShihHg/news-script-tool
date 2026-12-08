@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cut-save-review"
+description = "Enables the cut_save_review command without any pre-configured scope."
+commands.allow = ["cut_save_review"]
+
+[[permission]]
+identifier = "deny-cut-save-review"
+description = "Denies the cut_save_review command without any pre-configured scope."
+commands.deny = ["cut_save_review"]

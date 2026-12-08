@@ -118,6 +118,14 @@
     );
   }
 
+  /**
+   * slug 行前面的標記：`(TEL)`（電連類，後端判定）→ 預列區的 `(X)` → 編輯備註的 `(勿上網)` 等。
+   * 標記只在輸出時加，slug 本身不動（比對文件用 slug）。
+   */
+  function slugLineMarker(fields, prelisted) {
+    return `${fields?.tel_marker ?? ""}${prelisted ? "(X)" : ""}${fields?.slug_marker ?? ""}`;
+  }
+
   /** 樣式是 TEL（大小寫、全形半形不分）。TEL 稿不產生關鍵字，也不用等關鍵字就能寫入。 */
   function isTelStyle(item) {
     const fields = item?.dto ? item.dto[item.kind] ?? item.dto : item;
@@ -1511,7 +1519,102 @@
     };
   }
 
+  // --- 剪輯頁（剪輯頁_規格.md §4）-------------------------------------------------------
+  // 資料是自動剪輯程式的 state\YYYYMMDD.json（{slug: Record}）和 review\YYYYMMDD\*.json。
+  // 整理工具只讀 state，只寫 review／requests。
+
+  /** "2026-12-08" → "20261208"（state、review 資料夾的檔名）。 */
+  function cutDayKey(iso) {
+    return String(iso || "").replace(/-/g, "");
+  }
+
+  /** 節次的小時："0700" → "07"；讀不到回 ""。 */
+  function cutShowHour(show) {
+    const m = /^(\d{2})/.exec(String(show || ""));
+    return m ? m[1] : "";
+  }
+
+  /**
+   * 一則的狀態標籤 {text, kind}。
+   * 人工看過（按過對、人工重剪）一律算「已確認」，不管片尾檢查原本怎麼說。
+   * 待確認＝片尾幀對不上，或沒有 2B 帶子（LIVE、只靠標題條），跟剪輯程式放「待確認」資料夾的條件一致。
+   */
+  function cutLabel(rec, review) {
+    const status = rec && rec.status;
+    if (status === "已剪輯") {
+      const verdict = review && review.verdict;
+      if (rec.check === "人工" || verdict === "對" || verdict === "重剪") return { text: "已確認", kind: "reviewed" };
+      if (rec.check === "對不上" || !rec.tape_file) return { text: "待確認", kind: "pending" };
+      if (rec.check === "對上") return { text: "已剪", kind: "done" };
+      return { text: "已剪", kind: "plain" };
+    }
+    if (status === "等待中" || status === "可剪") return { text: "等待中", kind: "wait" };
+    if (status === "不出片") return { text: "不出片", kind: "noclip" };
+    return { text: "不處理", kind: "skip" };
+  }
+
+  /**
+   * 清單：依節次分組（新的節次在上），同節次依寫入時間新的在上，前面插 `==== 07 ====` 分隔。
+   * filter："all"／"pending"（待確認）／"noclip"（不出片）。不處理的只有 showSkipped 才列。
+   * 回傳 [{type:"divider", hour}] 與 [{type:"row", slug, written, hour, label, rec}] 交錯。
+   */
+  function cutRows(state, reviews, opts) {
+    const o = opts || {};
+    const filter = o.filter || "all";
+    const rows = [];
+    for (const [slug, rec] of Object.entries(state || {})) {
+      const label = cutLabel(rec, (reviews || {})[slug]);
+      if (label.kind === "skip" && !o.showSkipped) continue;
+      if (filter === "pending" && label.kind !== "pending") continue;
+      if (filter === "noclip" && label.kind !== "noclip") continue;
+      rows.push({ type: "row", slug, written: String(rec.written || ""), hour: cutShowHour(rec.show), label, rec });
+    }
+    // 沒有節次的排最後；同節次寫入時間新的在上；同時間照 slug 排，畫面不跳。
+    rows.sort((a, b) => {
+      if (!a.hour !== !b.hour) return a.hour ? -1 : 1;
+      if (a.hour !== b.hour) return a.hour < b.hour ? 1 : -1;
+      if (a.written !== b.written) return a.written < b.written ? 1 : -1;
+      return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+    });
+    const out = [];
+    let last = null;
+    for (const r of rows) {
+      if (r.hour !== last) {
+        out.push({ type: "divider", hour: r.hour });
+        last = r.hour;
+      }
+      out.push(r);
+    }
+    return out;
+  }
+
+  /**
+   * 上方統計：已剪、待確認、不出片，人工看過幾則、對幾則、重剪幾則、正確率（沒人看過為 null）。
+   * 只算 state 裡有的 slug，舊的 review 檔不影響。
+   */
+  function cutStats(state, reviews) {
+    const s = { done: 0, pending: 0, noclip: 0, seen: 0, right: 0, wrong: 0, rate: null };
+    for (const [slug, rec] of Object.entries(state || {})) {
+      const review = (reviews || {})[slug];
+      const kind = cutLabel(rec, review).kind;
+      if (rec.status === "已剪輯") s.done += 1;
+      if (kind === "pending") s.pending += 1;
+      if (kind === "noclip") s.noclip += 1;
+      const v = review && review.verdict;
+      if (v === "對") s.right += 1;
+      else if (v === "重剪" || rec.check === "人工") s.wrong += 1;
+    }
+    s.seen = s.right + s.wrong;
+    s.rate = s.seen ? Math.round((s.right / s.seen) * 100) : null;
+    return s;
+  }
+
   return {
+    cutDayKey,
+    cutShowHour,
+    cutLabel,
+    cutRows,
+    cutStats,
     statusBarView,
     writeParts,
     unknownReviewTargets,
@@ -1547,6 +1650,7 @@
     pendingShows,
     isRerunStyle,
     isTelStyle,
+    slugLineMarker,
     keepManualCards,
     tickManualLoad,
     findLoadedCard,

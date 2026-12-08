@@ -350,6 +350,28 @@ impl Default for UiConfig {
     }
 }
 
+/// 剪輯頁（自動剪輯程式的成品檢查、重新出片）。只有一個人在用，預設不顯示分頁。
+/// 自動剪輯程式（news-cut）是另一個專案；這裡只記它的資料夾在哪。純新欄位，不用升版。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CutConfig {
+    /// 顯示「剪輯」分頁。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 自動剪輯資料夾（裡面有 state\、review\、requests\、MMDD\ 成品）。
+    #[serde(default = "default_cut_root")]
+    pub root: String,
+}
+
+fn default_cut_root() -> String {
+    r"E:\自動剪輯".into()
+}
+
+impl Default for CutConfig {
+    fn default() -> Self {
+        Self { enabled: false, root: default_cut_root() }
+    }
+}
+
 /// 晚報 (evening-bulletin) list settings.
 ///
 /// Every field carries its own default so a config.toml written before this section
@@ -633,6 +655,8 @@ pub struct Config {
     pub evening: EveningConfig,
     #[serde(default)]
     pub inews: InewsConfig,
+    #[serde(default)]
+    pub cut: CutConfig,
 }
 
 /// Bring a config written by an older version up to date.
@@ -753,6 +777,20 @@ mod tests {
         assert_eq!(back.filter.allowed_styles, cfg.filter.allowed_styles);
         assert_eq!(back.gemini.model, cfg.gemini.model);
         assert_eq!(back.punctuation.map.get(","), Some(&"，".to_string()));
+    }
+
+    #[test]
+    fn cut_section_defaults_hidden_and_keeps_saved_root() {
+        // 舊設定檔沒有 [cut]：分頁預設不顯示，路徑有預設值。
+        let cfg = load_from_str("[ui]\ntheme = \"warm\"\n").unwrap();
+        assert!(!cfg.cut.enabled);
+        assert_eq!(cfg.cut.root, r"E:\自動剪輯");
+        let mut cfg = Config::default();
+        cfg.cut.enabled = true;
+        cfg.cut.root = r"D:\cut".into();
+        let back: Config = load_from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert!(back.cut.enabled);
+        assert_eq!(back.cut.root, r"D:\cut");
     }
 }
 

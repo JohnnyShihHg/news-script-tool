@@ -563,6 +563,31 @@ fn blank_t2_with_real_body_needs_manual_title_and_keeps_the_body() {
 }
 
 #[test]
+fn sl_with_qia_note_is_judged_tel_and_keeps_its_style() {
+    let make = |style: &str, note: &str| {
+        format!(
+            "編輯備註: {note}\n新聞名稱(標題): 合成電連1400\n樣式: {style}\n累積時間: 14:02:56\n組: 社\n\
+             _______________________________________________________________\n\
+             [<\n[BAR_大]\nT2合成標題\n>]\n合成內文。\n"
+        )
+    };
+    let cfg = Config::default();
+    let passed = |text: String| match process_text("tel.txt", &text, &cfg) {
+        Outcome::Passed(e) => e,
+        other => panic!("expected Passed, got {other:?}"),
+    };
+    let e = passed(make("SL", "掐1305"));
+    assert_eq!(e.style, "SL", "帳面樣式不改");
+    assert_eq!(e.tel_marker, "(TEL)");
+    assert_eq!(e.slug, "合成電連1400", "slug 本身不加標記（比對文件用）");
+    assert!(e.warnings.iter().any(|w| w.contains("判定為電連")), "got {:?}", e.warnings);
+    assert_eq!(passed(make("SLIVE", "掐14:36")).tel_marker, "(TEL)");
+    assert_eq!(passed(make("電連", "")).tel_marker, "(TEL)");
+    let plain = passed(make("SL", "趕中"));
+    assert_eq!(plain.tel_marker, "");
+}
+
+#[test]
 fn editor_note_with_preview_term_is_filtered_even_when_style_passes() {
     let text = "編輯備註: 明天預告\n新聞名稱(標題): 預告測試1800\n樣式: SOT\n累積時間: 18:00:00\n\
                 _______________________________________________________________\n\

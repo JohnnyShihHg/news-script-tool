@@ -212,6 +212,25 @@ pub fn is_flagged_style(style: &str, cfg: &FilterConfig) -> bool {
     cfg.flag_styles.iter().any(|s| style_eq(s, style))
 }
 
+/// 電連類稿件在 slug 行最前面加的標記（使用者 12/08 的新規劃）。
+pub const TEL_MARKER: &str = "(TEL)";
+
+/// 樣式寫 SL／SLIVE、編輯備註寫「掐」（掐1305、掐14:36、掐09…）的稿其實是電連：帳面樣式
+/// 不改，只是判定成電連。本地紀錄 11/25～12/08 裡這種稿整天都有（07、11、14～17 點），
+/// 不限 1400／1500。
+pub fn is_tel_by_note(style: &str, editor_note: &str) -> bool {
+    (style_eq(style, "SL") || style_eq(style, "SLIVE")) && editor_note.contains('掐')
+}
+
+/// 電連類（樣式在 `flag_styles`：TEL／電連／電聯，或 SL／SLIVE＋備註「掐」）回 `(TEL)`，其他回空字串。
+pub fn tel_marker(style: &str, editor_note: &str, cfg: &FilterConfig) -> &'static str {
+    if is_flagged_style(style, cfg) || is_tel_by_note(style, editor_note) {
+        TEL_MARKER
+    } else {
+        ""
+    }
+}
+
 /// 一個樣式可能代表兩種東西（`D` = DLIVE 或 DRY）時，依 slug／編輯備註決定實際樣式。
 /// 回傳 (實際樣式, 判斷依據的詞)；樣式不在 `ambiguous_styles` 裡就是 None。
 pub fn resolve_ambiguous_style(
@@ -613,5 +632,23 @@ mod annotation_tests {
         assert_eq!(title_prefix("獨", "SOT", "獨家》已經加過了", &ann()), "");
         // Cross-case too: an exclusive whose title already says 最新》 gains nothing.
         assert_eq!(title_prefix("獨", "SOT", "最新》人工加的", &ann()), "");
+    }
+
+    #[test]
+    fn sl_or_slive_with_qia_in_the_note_is_tel_and_every_tel_style_gets_the_marker() {
+        let f = FilterConfig::default();
+        // SL／SLIVE＋掐（大小寫、全形不分；掐後面寫什麼都算）
+        for (style, note) in [("SL", "掐1305"), ("sl", "掐14:36"), ("ＳＬ", "掐09 修標"), ("SLIVE", "掐1400"), ("slive", "掐電連")] {
+            assert_eq!(tel_marker(style, note, &f), "(TEL)", "{style} {note}");
+            assert!(is_tel_by_note(style, note), "{style} {note}");
+        }
+        // 原本的電連類樣式不管備註都加
+        for style in ["TEL", "tel", "電連", "電聯"] {
+            assert_eq!(tel_marker(style, "", &f), "(TEL)", "{style}");
+        }
+        // SL 沒掐、別的樣式有掐，都不算
+        for (style, note) in [("SL", ""), ("SL", "預告245"), ("SO", "掐SO"), ("當SOT", "掐電連"), ("SOT", "掐13"), ("", "掐13")] {
+            assert_eq!(tel_marker(style, note, &f), "", "{style} {note}");
+        }
     }
 }

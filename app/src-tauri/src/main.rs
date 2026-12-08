@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cut;
 mod inews;
 mod weather;
 
@@ -206,6 +207,8 @@ struct EntryFields {
     /// Label for the slug line; composed at output time so `slug` itself stays
     /// exactly as iNews wrote it and keeps matching against the shared doc.
     slug_marker: String,
+    /// 電連類的 `(TEL)`，輸出時放在 slug 行最前面（見 logic.js `slugLineMarker`）。
+    tel_marker: String,
     body: String,
     raw_title: String,
     raw_body: String,
@@ -222,6 +225,7 @@ impl From<&NewsEntry> for EntryFields {
             group: e.group.clone(),
             title: e.title.clone(),
             slug_marker: e.slug_marker.clone(),
+            tel_marker: e.tel_marker.clone(),
             body: e.body.clone(),
             raw_title: e.raw_title.clone(),
             raw_body: e.raw_body.clone(),
@@ -2397,6 +2401,7 @@ fn main() {
             }
             Ok(())
         })
+        .register_asynchronous_uri_scheme_protocol("cutvideo", cut::video_protocol)
         .on_window_event(|window, event| {
             if window.label() != "main" {
                 return;
@@ -2469,7 +2474,10 @@ fn main() {
             load_evening_from_records,
             load_write_session,
             save_write_session,
-            set_window_size
+            set_window_size,
+            cut::cut_load_day,
+            cut::cut_save_review,
+            cut::cut_reveal
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -11,6 +11,7 @@
       <span class="mode-switch">
         <button id="modeScriptBtn" class="active">文稿</button>
         <button id="modeEveningBtn">晚報</button>
+        <button id="modeCutBtn" class="hidden" title="自動剪輯的成品（設定 → 剪輯 打開）">剪輯</button>
       </span>
 
       <span id="scriptStatus" class="mode-pane">
@@ -30,6 +31,13 @@
         <label class="sb-field">主播 <select id="evAnchor"></select></label>
         <span class="spacer"></span>
         <button id="evCopyBtn" class="cta" disabled>複製清單</button>
+      </span>
+
+      <span id="cutStatus" class="mode-pane hidden">
+        <label class="sb-field">日期 <input type="date" id="cutDate" /></label>
+        <span id="cutStatsLine" class="sb-kv mono"></span>
+        <span class="spacer"></span>
+        <span class="sb-kv"><small>更新</small><span id="cutUpdated" class="mono">—</span></span>
       </span>
 
       <button id="settingsBtn" class="sb-icon" title="設定">⚙ 設定</button>
@@ -84,6 +92,19 @@
           </div>
         </details>
       </span>
+
+      <span id="cutToolbar" class="mode-pane hidden">
+        <button id="cutReloadBtn" title="重讀自動剪輯的狀態（開著這頁時每 20 秒自動重讀）">重新整理</button>
+        <span class="toolbar-sep"></span>
+        <section class="summary" id="cutFilters">
+          <button class="stat stat-all active" data-cut-filter="all">全部</button>
+          <button class="stat stat-unknown" data-cut-filter="pending">待確認</button>
+          <button class="stat stat-filtered" data-cut-filter="noclip">不出片</button>
+        </section>
+        <label class="checkbox-row"><input type="checkbox" id="cutShowSkipped" /> 顯示不處理的</label>
+        <span class="spacer"></span>
+        <button id="cutOpenRootBtn" title="打開自動剪輯資料夾">開資料夾</button>
+      </span>
     </div>
   </header>
 
@@ -136,6 +157,16 @@
     <footer id="evEmptyState" class="empty-state">
       尚未匯入晚報稿件。開啟協作工具、選好日期與主播，按「抓晚報稿」（本地沒紀錄會自動改讀 iNEWS；過去的日期 iNEWS 讀不到，要改用「更多 → 匯入資料夾」）。
     </footer>
+  </div>
+
+  <div id="cutView" class="view hidden">
+    <div id="cutMsg" class="compare-status hidden"></div>
+    <div class="cut-split">
+      <main id="cutList" class="cut-list"></main>
+      <aside id="cutDetail" class="cut-detail">
+        <div class="empty-state">左邊點一則來看成品。</div>
+      </aside>
+    </div>
   </div>
 
   <script src="logic.js"></script>

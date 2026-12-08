@@ -50,6 +50,9 @@ fn main() {
             "load_write_session",
             "save_write_session",
             "set_window_size",
+            "cut_load_day",
+            "cut_save_review",
+            "cut_reveal",
         ])),
     )
     .expect("failed to run tauri-build");

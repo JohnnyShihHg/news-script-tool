@@ -25,6 +25,9 @@ pub struct NewsEntry {
     /// Label for the slug line (e.g. `(勿上網)`), composed at output time. Kept out
     /// of `slug` itself because `slug` is what gets matched against the shared doc.
     pub slug_marker: String,
+    /// 電連類稿件的 slug 行標記 `(TEL)`，跟 `slug_marker` 分開放：`slug_marker` 要整串等於
+    /// `(勿上網)` 才算不上網，疊在一起會壞掉。輸出時放在最前面：`(TEL)(勿上網)slug`。
+    pub tel_marker: String,
     pub body: String,
     pub raw_title: String,
     pub raw_body: String,
