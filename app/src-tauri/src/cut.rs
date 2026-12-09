@@ -356,8 +356,42 @@ pub fn cut_request(
 /// ch04 一格（29.97）。跟剪輯程式 `recording.FRAME` 同一個數。
 const FRAME: f64 = 1001.0 / 30000.0;
 
-/// 預覽資料夾留幾個（片段＋縮圖資料夾）；片段 100 秒約 30 MB，更舊的刪掉。
-const KEEP_PREVIEWS: usize = 12;
+/// 預覽資料夾留幾個檔（每則：片段、波形、縮圖資料夾、兩個結果檔）；片段 100 秒約 30 MB，更舊的刪掉。
+/// 12/09 從 12 加到 80：做過的預覽要能重用（約最近 15 則），跳到別則再回來不用重做。
+const KEEP_PREVIEWS: usize = 80;
+
+/// 預覽／縮圖的檔名：同一天、同一段範圍（到毫秒）、同樣張數＝同一個名字，做過就重用（12/09）。
+/// 以前每次用新號碼，回到看過的那則也要重新從 ch04 做一次（跨檔時 30 幾秒）。
+fn media_name(kind: &str, day: &str, from: f64, to: f64, count: u32) -> String {
+    let ms = |t: f64| (t * 1000.0).round() as i64;
+    format!("{kind}{day}_{}_{}_{count}", ms(from), ms(to))
+}
+
+/// 做過的結果（`memo`，剪輯程式回的 JSON）和它的檔案（`file`）都還在就直接用；順便更新時間，
+/// 剛用過的不會被 `trim_previews` 當成舊的刪掉。
+fn reuse_media(memo: &Path, file: &Path) -> Option<serde_json::Value> {
+    if !file.exists() {
+        return None;
+    }
+    let v = read_json(memo).ok()?;
+    let now = std::time::SystemTime::now();
+    for p in [memo, file] {
+        let touched = std::fs::File::options().write(true).open(p).and_then(|f| f.set_modified(now));
+        if let Err(e) = touched {
+            // 資料夾開不了寫入（縮圖）就算了：只影響多久後被清掉
+            if !p.is_dir() {
+                eprintln!("[剪輯] 預覽檔更新時間失敗：{}：{e}", p.display());
+            }
+        }
+    }
+    Some(v)
+}
+
+fn remember_media(memo: &Path, v: &serde_json::Value) {
+    if let Err(e) = std::fs::write(memo, v.to_string()) {
+        eprintln!("[剪輯] 預覽結果存不下來（下次會重做）：{}：{e}", memo.display());
+    }
+}
 
 fn preview_root(cfg: &news_script_core::config::CutConfig) -> PathBuf {
     let set = cfg.preview_dir.trim();
@@ -416,33 +450,18 @@ fn last_json_line(stdout: &str) -> Option<serde_json::Value> {
         .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
 }
 
-fn run_news_cut(
-    cfg: &news_script_core::config::CutConfig,
-    args: &[String],
-) -> Result<serde_json::Value, String> {
-    let mut cmd = std::process::Command::new(cfg.python.trim());
-    cmd.args(["-X", "utf8", "-m", "news_cut"])
-        .args(args)
-        .current_dir(cfg.program_dir.trim());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = cmd.output().map_err(|e| {
+/// 跑剪輯程式一個指令，回它最後一行 JSON（不管 ok 是真是假）。
+fn run_news_cut_raw(cutter: &crate::cutter::Cutter, args: &[String]) -> Result<serde_json::Value, String> {
+    let out = cutter.command(args).output().map_err(|e| {
         format!(
             "叫不起剪輯程式（{} -m news_cut，在 {}）：{e}（設定 → 剪輯）",
-            cfg.python, cfg.program_dir
+            cutter.python.display(),
+            cutter.dir.display()
         )
     })?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     match last_json_line(&stdout) {
-        Some(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => Ok(v),
-        Some(v) => Err(v
-            .get("error")
-            .and_then(|e| e.as_str())
-            .unwrap_or("剪輯程式回報失敗")
-            .to_string()),
+        Some(v) => Ok(v),
         None => {
             let err = String::from_utf8_lossy(&out.stderr);
             let tail: String = err
@@ -459,6 +478,30 @@ fn run_news_cut(
     }
 }
 
+fn run_news_cut(cutter: &crate::cutter::Cutter, args: &[String]) -> Result<serde_json::Value, String> {
+    let v = run_news_cut_raw(cutter, args)?;
+    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+        Ok(v)
+    } else {
+        Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("剪輯程式回報失敗").to_string())
+    }
+}
+
+/// 這台能不能跑自動剪輯（剪輯程式 `check`）：`{ok, items: [{name, ok, need, detail}]}`。
+/// 剪輯頁按「啟動」前先問；`ok` 是假就不啟動，把缺的列給使用者看。
+#[tauri::command]
+pub async fn cut_check(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let cutter = crate::cutter::resolve(&app, &cut_config(&state))?;
+    tauri::async_runtime::spawn_blocking(move || run_news_cut_raw(&cutter, &["check".to_string()]))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn cut_config(state: &AppState) -> news_script_core::config::CutConfig {
     lock_or_recover(&state.config).cut.clone()
 }
@@ -472,14 +515,19 @@ pub async fn cut_preview(
     day: String,
     from: f64,
     to: f64,
-    name: String,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
     let cfg = cut_config(&state);
-    let day = iso_day(valid_day(&day)?);
+    let name = media_name("pv", valid_day(&day)?, from, to, 0);
     let dir = preview_root(&cfg);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("建立 {} 失敗：{e}", dir.display()))?;
     let out = dir.join(format!("{}.mp4", valid_name(&name)?));
+    let memo = dir.join(format!("{name}.json"));
+    if let Some(v) = reuse_media(&memo, &out) {
+        return Ok(v);
+    }
+    let cutter = crate::cutter::resolve(window.app_handle(), &cfg)?;
+    let day = iso_day(valid_day(&day)?);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建立 {} 失敗：{e}", dir.display()))?;
     let args = vec![
         "preview".into(),
         "--day".into(),
@@ -493,7 +541,9 @@ pub async fn cut_preview(
     ];
     tauri::async_runtime::spawn_blocking(move || {
         trim_previews(&dir, KEEP_PREVIEWS);
-        run_news_cut(&cfg, &args)
+        let v = run_news_cut(&cutter, &args)?;
+        remember_media(&memo, &v);
+        Ok(v)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -508,13 +558,19 @@ pub async fn cut_thumbs(
     from: f64,
     to: f64,
     count: u32,
-    name: String,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
     let cfg = cut_config(&state);
-    let day = iso_day(valid_day(&day)?);
+    let count = count.clamp(1, 60);
+    let name = media_name("th", valid_day(&day)?, from, to, count);
     let dir = preview_root(&cfg);
     let out = dir.join(valid_name(&name)?);
+    let memo = dir.join(format!("{name}.json"));
+    if let Some(v) = reuse_media(&memo, &out) {
+        return Ok(v);
+    }
+    let cutter = crate::cutter::resolve(window.app_handle(), &cfg)?;
+    let day = iso_day(valid_day(&day)?);
     let args = vec![
         "thumbs".into(),
         "--day".into(),
@@ -524,15 +580,16 @@ pub async fn cut_thumbs(
         "--to".into(),
         format!("{to:.6}"),
         "--count".into(),
-        count.clamp(1, 60).to_string(),
+        count.to_string(),
         "--out".into(),
         out.display().to_string(),
     ];
     tauri::async_runtime::spawn_blocking(move || {
-        let mut v = run_news_cut(&cfg, &args)?;
+        let mut v = run_news_cut(&cutter, &args)?;
         if let Some(o) = v.as_object_mut() {
             o.insert("dir".into(), out.display().to_string().into());
         }
+        remember_media(&memo, &v);
         Ok(v)
     })
     .await
@@ -584,6 +641,7 @@ pub fn cut_watch_status(
 #[tauri::command]
 pub fn cut_watch_start(
     window: tauri::Window,
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     require_main_window(&window)?;
@@ -598,20 +656,27 @@ pub fn cut_watch_start(
         std::fs::remove_file(&flag)
             .map_err(|e| format!("清不掉舊的停止旗標 {}：{e}", flag.display()))?;
     }
-    let script = Path::new(cfg.program_dir.trim()).join("run_watch.cmd");
+    let cutter = crate::cutter::resolve(&app, &cfg)?;
+    let script = cutter.dir.join("run_watch.cmd");
     if !script.is_file() {
         return Err(format!(
             "找不到 {}（設定 → 剪輯 → 剪輯程式資料夾）",
             script.display()
         ));
     }
+    // run_watch.cmd 的 %1＝python.exe；位址用環境變數帶（cutter.rs）。桌面舊版的 run_watch.cmd 不看 %1。
     let mut cmd = std::process::Command::new("cmd.exe");
-    cmd.arg("/c")
-        .arg(&script)
-        .current_dir(cfg.program_dir.trim());
+    cmd.current_dir(&cutter.dir)
+        .envs(cutter.env.iter().map(|(k, v)| (*k, v.as_str())));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // cmd /c 遇到兩個以上引號會拿掉最外面那對：整串再包一層，路徑有空白也不會壞
+        cmd.raw_arg(format!(
+            "/c \"\"{}\" \"{}\"\"",
+            script.display(),
+            cutter.python.display()
+        ));
         // 不開黑窗；自己一個 process group，App 關掉或按 Ctrl+C 都不會帶走它
         cmd.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     }
@@ -1095,6 +1160,13 @@ mod tests {
     #[test]
     fn preview_names_dates_and_program_output() {
         assert!(valid_name("pv_12-a").is_ok());
+        // 同一則同一段＝同一個名字（重用），範圍差 1 毫秒或張數不同就是別的；負的秒數（前一天）也合規則
+        let n = media_name("pv", "20261209", 43210.4004, 43300.0, 0);
+        assert_eq!(n, "pv20261209_43210400_43300000_0");
+        assert_eq!(n, media_name("pv", "20261209", 43210.40041, 43300.0, 0));
+        assert_ne!(n, media_name("pv", "20261209", 43210.401, 43300.0, 0));
+        assert_ne!(media_name("th", "20261209", 1.0, 2.0, 24), media_name("th", "20261209", 1.0, 2.0, 12));
+        assert!(valid_name(&media_name("th", "20261209", -12.5, 30.0, 24)).is_ok());
         for bad in ["", "..\\x", "a/b", "a.mp4", "中文"] {
             assert!(valid_name(bad).is_err(), "{bad}");
         }

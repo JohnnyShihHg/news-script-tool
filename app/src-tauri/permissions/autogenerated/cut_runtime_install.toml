@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cut-runtime-install"
+description = "Enables the cut_runtime_install command without any pre-configured scope."
+commands.allow = ["cut_runtime_install"]
+
+[[permission]]
+identifier = "deny-cut-runtime-install"
+description = "Denies the cut_runtime_install command without any pre-configured scope."
+commands.deny = ["cut_runtime_install"]

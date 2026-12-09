@@ -2179,6 +2179,35 @@ test("cut timeline ↑↓ jump between in, out and shot changes; timecode HH:MM:
   assert.equal(L.cutTimecode(NaN), "");
 });
 
+test("cut start: download the runtime only when needed and available; check lists what blocks", () => {
+  assert.equal(L.cutRuntimeStep({ needed: true, installed: false, available: true }), "download");
+  assert.equal(L.cutRuntimeStep({ needed: true, installed: false, available: false }), "unavailable");
+  assert.equal(L.cutRuntimeStep({ needed: true, installed: true, available: true }), "ready");
+  assert.equal(L.cutRuntimeStep({ needed: false, installed: false }), "ready", "設定指定自己的 Python（這台桌面版）");
+  assert.equal(L.cutRuntimeStep(null), "ready");
+
+  const res = {
+    ok: false,
+    items: [
+      { name: "ffmpeg", ok: true, need: true, detail: "7.1.1" },
+      { name: "ch04 錄影", ok: false, need: true, detail: "沒有設定 ch04 位置" },
+      { name: "2B 帶長掃描", ok: false, need: false, detail: "沒有設定" },
+    ],
+  };
+  assert.deepEqual(L.cutCheckSummary(res), {
+    ok: false,
+    blocking: ["ch04 錄影：沒有設定 ch04 位置"],
+    warnings: ["2B 帶長掃描：沒有設定"],
+  });
+  const fine = L.cutCheckSummary({ ok: true, items: [{ name: "2B 帶長掃描", ok: false, need: false, detail: "還沒有" }] });
+  assert.deepEqual([fine.ok, fine.blocking.length, fine.warnings.length], [true, 0, 1], "只缺不必要的照樣啟動");
+  assert.equal(L.cutCheckSummary({ ok: true }).ok, false, "沒回項目不能當作通過");
+  assert.deepEqual(L.cutCheckSummary(null).blocking, ["剪輯程式沒有回檢查結果"]);
+
+  assert.equal(L.cutRuntimeProgressText({ done: 35 * 1048576, total: 70 * 1048576 }), "下載剪輯元件中… 35 / 70 MB（50%）");
+  assert.equal(L.cutRuntimeProgressText({ done: 3 * 1048576, total: 0 }), "下載剪輯元件中… 3 MB");
+});
+
 test("collab health: white window on another PC (12/09) is told apart: no reply / reloading / blank / login / ok", () => {
   const base = { webview: "158.0.4370.61", openedSecs: 20, started: 1, finished: 0 };
   const noLoad = L.collabHealthView({ ...base, probe: null });
@@ -2186,7 +2215,7 @@ test("collab health: white window on another PC (12/09) is told apart: no reply 
   assert.equal(noLoad.ok, false);
   assert.equal(noLoad.text, "協作工具網頁沒有正常開啟：網頁一直沒有載完（開了 20 秒｜開始載入 1 次、載完 0 次｜WebView2 158.0.4370.61）");
   assert.match(L.collabHealthView({ ...base, started: 6, finished: 5, probe: null }).text, /一直重新載入/);
-  assert.match(L.collabHealthView({ ...base, finished: 1, probe: null }).text, /載完了，但頁面上的腳本沒有回應/);
+  assert.match(L.collabHealthView({ ...base, finished: 1, probe: null }).text, /頁面忙碌（網頁載完了，但頁面卡住沒有回應；常見原因是這台的協作工具本機快取）/);
   const blank = L.collabHealthView({ ...base, finished: 1, probe: { ready: "complete", text: 0, editor: false } });
   assert.equal(blank.kind, "blank");
   assert.match(blank.text, /空白的（狀態 complete）/);
@@ -2198,9 +2227,25 @@ test("collab health: white window on another PC (12/09) is told apart: no reply 
   assert.equal(L.collabHealthView({ probe: null, finished: 0 }).text, "協作工具網頁沒有正常開啟：網頁一直沒有載完（開始載入 0 次、載完 0 次｜WebView2 ?）");
 });
 
+test("collab stuck on a stale local cache (12/09): reset the cache once, only when loaded-but-frozen for 50 s+", () => {
+  const stuck = { openedSecs: 60, started: 1, finished: 1, probe: null };
+  assert.equal(L.collabShouldResetCache(stuck, false), true, "載完了、60 秒還不回應＝被舊快取卡住");
+  assert.equal(L.collabShouldResetCache(stuck, true), false, "這次 App 已經自動清過：不再重開，避免一直重開");
+  assert.equal(L.collabShouldResetCache({ ...stuck, openedSecs: 20 }, false), false, "第一次 20 秒的檢查先不清");
+  assert.equal(L.collabShouldResetCache({ ...stuck, finished: 0 }, false), false, "網頁沒載完是網路問題，不是快取");
+  assert.equal(L.collabShouldResetCache({ ...stuck, started: 6, finished: 5 }, false), false, "一直重載不是快取");
+  assert.equal(L.collabShouldResetCache({ ...stuck, probe: { text: 0, editor: false } }, false), false, "有回應就不是卡住");
+  assert.equal(L.collabShouldResetCache(null, false), false);
+});
+
 test("cut watch bar: running / stopping / starting / lost / stopped with reason / unreadable", () => {
   const on = L.cutWatchView({ running: true, status: { from: "07:00", until: "15:00", round: "09:12:30" } });
   assert.deepEqual(on, { kind: "on", text: "自動剪輯：運作中（07:00–15:00），上一輪 09:12:30", button: "停止", action: "stop" });
+  assert.equal(
+    L.cutWatchView({ running: true, status: { since: "15:23", from: "07:00", until: "01:00" } }).text,
+    "自動剪輯：運作中（15:23 起補，做到 01:00）",
+    "從啟動時間起補（12/09）",
+  );
   assert.equal(L.cutWatchView({ running: true, stopping: true, status: {} }).action, "", "停止中不能再按");
   assert.equal(L.cutWatchView({ running: false, status: {} }, true).text, "自動剪輯：啟動中…");
   assert.equal(L.cutWatchView({ running: false, status: {} }, true).action, "");

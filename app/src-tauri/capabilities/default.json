@@ -29,6 +29,7 @@
     "allow-compare-with-collab-doc",
     "allow-diagnose-collab-bridge",
     "allow-collab-health",
+    "allow-collab-reset-cache",
     "allow-export-collab-text",
     "allow-append-to-collab-doc-checked",
     "allow-compare-evening",
@@ -62,6 +63,9 @@
     "allow-cut-thumbs",
     "allow-cut-watch-status",
     "allow-cut-watch-start",
-    "allow-cut-watch-stop"
+    "allow-cut-watch-stop",
+    "allow-cut-check",
+    "allow-cut-runtime-status",
+    "allow-cut-runtime-install"
   ]
 }

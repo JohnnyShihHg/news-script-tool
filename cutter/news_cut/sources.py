@@ -1,0 +1,307 @@
+"""Inputs of the automatic SOT cutter, all read only.
+
+- write events: the script tool's log lines `[寫入] 成功：N 則（slug、slug）` (a story was aired and written)
+- tapes: the 2B scan's daily txt (file length of each tape, by slug)
+"""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+LOG_DIR = Path(os.environ.get("APPDATA", "")) / "ebc" / "news-script-tool" / "logs"
+# 2B 帶長掃描的每日 txt 資料夾。位址不寫在程式裡（程式碼公開）：文稿工具設定用環境變數帶進來，
+# 沒帶就用 config.json 的 tape_dir（auto.load_config）。
+TAPE_DIR = os.environ.get("NEWS_CUT_TAPES", "")
+PRELIST_RE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[預列\] 讀 [^：]*：\d+ 則（([^）]*)）")
+# the morning's pre-listed stories: the tool writes them with (X) in front, i.e. not for the web
+WRITE_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[寫入\] 成功：(手動寫入 )?\d+ 則（([^）]*)）")
+
+
+@dataclass
+class WriteEvent:
+    when: datetime
+    slug: str
+    manual: bool
+
+
+@dataclass
+class Tape:
+    file: str
+    seconds: float
+    modified: datetime
+    head_offset: float | None = None     # first clean frame's time in the tape (scan 2026-12-04 on)
+    head: bytes | None = None            # its 32x18 gray thumbnail
+    head2: bytes | None = None           # and the one a second later
+    tail_offset: float | None = None     # time in the tape the clip ends at (file − tail safety; scan 2026-12-06 on)
+    tail: bytes | None = None            # its 32x18 gray thumbnail
+    tail2: bytes | None = None           # and the one a second before
+
+
+def write_events(day: date, log_dir: Path = LOG_DIR) -> list[WriteEvent]:
+    """Every slug written on `day`, in log order (one entry per write, repeats kept)."""
+    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = WRITE_RE.match(line)
+        if not m:
+            continue
+        when = datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S")
+        for slug in m[3].split("、"):
+            slug = slug.strip()
+            if slug:
+                out.append(WriteEvent(when, slug, bool(m[2])))
+    return out
+
+
+def prelisted(day: date, log_dir: Path = LOG_DIR) -> set[str]:
+    """Slugs on the day's pre-list (written as (X)slug: marked not for the web)."""
+    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
+    if not path.exists():
+        return set()
+    out: set[str] = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = PRELIST_RE.match(line)
+        if m:
+            out.update(s.strip() for s in m[1].split("、") if s.strip())
+    return out
+
+
+TOOL_DIR = LOG_DIR.parent
+_NSML_FIELD = {k: re.compile(rf'<(?:string|date) id="{k}">([^<]*)</') for k in ("title", "v-editnote", "modify-date", "v-style")}
+_story_cache: dict[str, tuple[float, str, str, int, str]] = {}  # file -> (mtime, slug, note, modified, headline)
+_AP_RE = re.compile(r"<ap\b[^>]*?(?:/>|>(.*?)</ap>)", re.S)
+_TAG_RE = re.compile(r"<[^>]*>")
+_BIG_BAR = re.compile(r"(?i)^\[BAR_.*大\]$")
+_ANY_BAR = re.compile(r"(?i)^\[BAR(_[^\]]*)?\]$")
+_HALF_TO_FULL = {"!": "！", "(": "（", ")": "）", ",": "，", ":": "：", ";": "；", "?": "？"}
+
+
+def _unescape(s: str) -> str:
+    import html
+    return html.unescape(_TAG_RE.sub("", s))
+
+
+def _annotations() -> dict:
+    import tomllib
+    try:
+        return tomllib.loads((TOOL_DIR / "config" / "config.toml").read_text(encoding="utf-8")).get("annotations", {})
+    except (OSError, ValueError):
+        return {}
+
+
+def _fold(s: str) -> str:
+    return "".join(chr(ord(c) - 0xFEE0) if "\uff01" <= c <= "\uff5e" else c for c in s.strip()).lower()
+
+
+def title_prefix(note: str, style: str, title: str) -> str:
+    """獨家》 when the 編輯備註 marks an exclusive, else 最新》 for a breaking style; nothing when the
+    title already starts with one (core/src/clean.rs title_prefix, with the tool's config)."""
+    a = _annotations()
+    ex_terms = a.get("exclusive_terms") or ["獨"]
+    ex = a.get("exclusive_prefix") or "獨家》"
+    latest = a.get("latest_prefix") or "最新》"
+    styles = a.get("latest_styles") or ["live", "slive", "sl", "4G", "SNG", "推播", "連線", "旋風", "閃電", "海神",
+                                         "DL", "DLIVE", "直進"]
+    note = note.strip()
+    if any(t and t in note for t in ex_terms):
+        chosen = ex
+    elif any(_fold(s) == _fold(style) for s in styles):
+        chosen = latest
+    else:
+        return ""
+    head = title.lstrip()
+    return "" if head.startswith(chosen) or head.startswith(ex) or head.startswith(latest) else chosen
+
+
+def headline(nsml: str) -> str:
+    """The title the script tool writes for a story (core/src/parse.rs parse_body + punctuation.rs
+    normalize_title, with the tool's config): the T2 line under the first [BAR_…大] card, or under the
+    first [BAR…] card when there is no big one; straight quotes paired into 「」 and a few half-width
+    marks made full-width; dots kept."""
+    lines = [_unescape(m[1] or "").strip() for m in _AP_RE.finditer(nsml)]
+    idx = next((i for i, l in enumerate(lines) if _BIG_BAR.match(l)), None)
+    if idx is None:
+        idx = next((i for i, l in enumerate(lines) if _ANY_BAR.match(l)), None)
+    if idx is None:
+        return ""
+    title = ""
+    for l in lines[idx + 1:]:
+        if not l:
+            continue
+        if l.startswith("["):
+            break
+        if l[:2] in ("T2", "t2") and l[2:].strip():
+            title = l[2:].strip()
+            break
+    out, opening = [], True
+    for ch in title:
+        if ch == '"':
+            out.append("「" if opening else "」")
+            opening = not opening
+        else:
+            out.append(_HALF_TO_FULL.get(ch, ch))
+    return "".join(out)
+
+
+def _note_terms() -> list[tuple[list[str], str]]:
+    """The script tool's own 編輯備註 rules (its config.toml), blocked kinds only: 勿上網, 版權問題."""
+    import tomllib
+    a = {}
+    try:
+        a = tomllib.loads((TOOL_DIR / "config" / "config.toml").read_text(encoding="utf-8")).get("annotations", {})
+    except (OSError, ValueError):
+        pass
+    return [(a.get("no_upload_terms") or ["勿上網", "勿上YT", "勿YT", "不上YT", "不上網", "不po網", "版權勿上",
+                                         "不要上網", "勿網", "網勿"], a.get("no_upload_label") or "(勿上網)"),
+            (a.get("copyright_terms") or ["未授權", "不授權", "版權問題"], a.get("copyright_label") or "(版權問題)")]
+
+
+def stories(day: date) -> dict[str, tuple[str, str]]:
+    """slug -> (編輯備註, tool headline) from the newest local copy of each iNEWS story of the day
+    (the script tool's own copies under search/YYYYMMDD/stories)."""
+    folder = TOOL_DIR / "search" / f"{day:%Y%m%d}" / "stories"
+    if not folder.exists():
+        return {}
+    newest: dict[str, tuple[int, str, str]] = {}
+    for f in folder.glob("*.nsml"):
+        key = str(f)
+        try:
+            mt = f.stat().st_mtime
+            c = _story_cache.get(key)
+            if c is None or c[0] != mt:
+                t = f.read_text(encoding="utf-8", errors="replace")
+                g = {k: (_unescape(m[1]).strip() if (m := r.search(t)) else "") for k, r in _NSML_FIELD.items()}
+                c = (mt, g["title"], g["v-editnote"], int(g["modify-date"] or 0),
+                     title_prefix(g["v-editnote"], g["v-style"], headline(t)) + headline(t))
+                _story_cache[key] = c
+        except (OSError, ValueError):
+            continue
+        _, slug, note, mod, head = c
+        if slug and (slug not in newest or mod >= newest[slug][0]):
+            newest[slug] = (mod, note, head)
+    return {s: (n, h) for s, (_, n, h) in newest.items()}
+
+
+def blocked_by_note(day: date, found: dict[str, tuple[str, str]] | None = None) -> dict[str, str]:
+    """slug -> "(勿上網) 編輯備註「…」" for stories whose newest iNEWS copy has a do-not-publish 編輯備註.
+
+    Same rule as the script tool's slug marker (core/src/clean.rs slug_marker): a note containing any
+    no-upload term is (勿上網), else a copyright term is (版權問題).
+    """
+    found = stories(day) if found is None else found
+    rules = _note_terms()
+    out = {}
+    for slug, (note, _) in found.items():
+        for terms, label in rules:
+            if note and any(t and t in note for t in terms):
+                out[slug] = f"{label} 編輯備註「{note}」"
+                break
+    return out
+
+
+SECTION_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[自動\] 節次 (\d{4})")
+
+
+def sections(day: date, log_dir: Path = LOG_DIR) -> list[tuple[datetime, str]]:
+    """The tool's own show changes ("[自動] 節次 1200"), in log order: the show it writes into from then on.
+    It changes show early when the next show's first story comes (1100 → 1200 at 11:40)."""
+    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
+    if not path.exists():
+        return []
+    out: list[tuple[datetime, str]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = SECTION_RE.match(line)
+        if m and (not out or out[-1][1] != m[2]):
+            out.append((datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S"), m[2]))
+    return out
+
+
+def section_at(secs: list[tuple[datetime, str]], when: datetime) -> str:
+    show = ""
+    for t, s in secs:
+        if t > when:
+            break
+        show = s
+    return show
+
+
+AIRED_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(?:自動|手動)\] 節次 .*?最後納入 (\d\d:\d\d:\d\d) ([^｜]+?)｜")
+
+
+def aired(day: date, log_dir: Path = LOG_DIR) -> dict[str, list[tuple[datetime, datetime]]]:
+    """slug -> [(logged at, rundown time)] from the tool's "最後納入 06:54:01 slug": the rundown's time of the
+    last story it took in as aired (the rundown runs up to a minute ahead of ch04)."""
+    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
+    if not path.exists():
+        return {}
+    out: dict[str, list[tuple[datetime, datetime]]] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = AIRED_RE.match(line)
+        if m:
+            logged = datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S")
+            t = datetime.combine(day, datetime.strptime(m[2], "%H:%M:%S").time())
+            if t > logged + timedelta(hours=1):
+                t -= timedelta(days=1)                      # a time before midnight logged after it
+            out.setdefault(m[3].strip(), []).append((logged, t))
+    return out
+
+
+def aired_before(airs: dict[str, list[tuple[datetime, datetime]]], slug: str, when: datetime) -> datetime | None:
+    """The rundown time the tool last took this slug in as aired, by `when`."""
+    got = [t for logged, t in airs.get(slug, []) if logged <= when and t <= when]
+    return max(got) if got else None
+
+
+RENEWED_RE =re.compile(r"^\S+ \S+ \[比對\] 前一天有同 slug，當新稿寫：([^｜]+)｜")
+
+
+def renewed(day: date, log_dir: Path = LOG_DIR) -> set[str]:
+    """Slugs the tool found were written yesterday too but are a new story today (title changed)."""
+    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
+    if not path.exists():
+        return set()
+    out = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = RENEWED_RE.match(line)
+        if m:
+            out.add(m[1].strip())
+    return out
+
+
+def load_tapes(days: list[date], tape_dir: Path | str = TAPE_DIR) -> dict[str, list[Tape]]:
+    out: dict[str, list[Tape]] = {}
+    if not str(tape_dir).strip():
+        return out                       # 沒設定 2B 資料夾：每則都當作沒有帶子
+    for d in days:
+        path = Path(tape_dir) / f"{d:%Y%m%d}.txt"
+        if not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            p = line.split("\t")
+            if line.startswith("#") or len(p) < 10 or p[0] == "file":
+                continue
+            try:
+                tape = Tape(p[0], float(p[4]), datetime.strptime(p[7], "%Y-%m-%d %H:%M:%S"))
+                if len(p) >= 12 and p[10] and float(p[10]) >= 0 and len(p[11]) == 32 * 18 * 2:
+                    tape.head_offset, tape.head = float(p[10]), bytes.fromhex(p[11])
+                    if len(p) >= 13 and len(p[12]) == 32 * 18 * 2:
+                        tape.head2 = bytes.fromhex(p[12])
+                if len(p) >= 15 and p[13] and float(p[13]) >= 0 and len(p[14]) == 32 * 18 * 2:
+                    tape.tail_offset, tape.tail = float(p[13]), bytes.fromhex(p[14])
+                    if len(p) >= 16 and len(p[15]) == 32 * 18 * 2:
+                        tape.tail2 = bytes.fromhex(p[15])
+                out.setdefault(p[3], []).append(tape)
+            except ValueError:
+                continue
+    return out
+
+
+def tape_for(tapes: dict[str, list[Tape]], slug: str, aired: datetime) -> Tape | None:
+    """The newest tape of this slug made before it was aired (a re-made tape replaces the old one)."""
+    cands = [t for t in tapes.get(slug, []) if t.modified <= aired + timedelta(minutes=2)]
+    return max(cands, key=lambda t: t.modified) if cands else None

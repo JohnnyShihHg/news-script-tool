@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cut-check"
+description = "Enables the cut_check command without any pre-configured scope."
+commands.allow = ["cut_check"]
+
+[[permission]]
+identifier = "deny-cut-check"
+description = "Denies the cut_check command without any pre-configured scope."
+commands.deny = ["cut_check"]

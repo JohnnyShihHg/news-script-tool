@@ -1,0 +1,198 @@
+"""Per-segment picture index: one row per keyframe, with OCR of the headline bar.
+
+Results are cached as JSON beside each other, so re-running only touches new files.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from PIL import Image
+
+from .ocr import Ocr
+from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment
+
+INDEX_VERSION = 7
+KEYFRAME_SECONDS = 1.5015  # ch04 GOP: 45 frames at 29.97, but the encoder adds keyframes at some scene cuts
+# White credit line above the bar (記者 X/地點): keep bright pixels, black on white.
+CREDIT_CROP = "crop=1920:48:0:822,format=gray,lut=y='if(gt(val,200),0,255)',pad=iw+240:ih+160:120:80:white"
+SMALL = (480, 270)
+# Regions in the 480x270 analysis frame (1920x1080 divided by 4).
+TAG_BOX = (2, 206, 28, 214)         # saturated blue location tag above the bar, left of its text
+BAR_LEFT_BOX = (20, 222, 70, 238)   # left end of the bar's top edge: yellow, or a 獨家/最新 tag
+SEAM_X = 241                        # gap between the two boxes of a dual-box shot
+SEAM_ROWS = (40, 195)
+# Red channel makes blue-on-yellow black-on-white; without the white margin the engine drops most of the line.
+BAR_CROP = "crop=1920:90:0:868,format=gbrp,extractplanes=r,pad=iw+240:ih+160:120:80:white"
+# Bars that are not yellow (the morning show's red bar, the evening show's short red/blue box): white text.
+WHITE_BAR_CROP = "crop=1920:90:0:868,format=gray,lut=y='if(gt(val,190),0,255)',pad=iw+240:ih+160:120:80:white"
+# The big title at the top left (天標), white or yellow text on a coloured box.
+TOP_CROP = "crop=1100:130:80:30,format=gray,lut=y='if(gt(val,190),0,255)',pad=iw+240:ih+160:120:80:white"
+THUMB = (32, 18)
+
+
+@dataclass
+class Row:
+    t: float            # recording seconds
+    bar: str            # OCR text of the headline bar, spaces removed
+    blue_tag: bool      # location tag visible (package, not studio)
+    left_tag: bool      # 獨家/最新/東森新聞 tag at the bar's left end
+    has_bar: bool       # a yellow headline bar is on screen
+    dual: bool          # two-box shot (anchor + reporter)
+    credit: str = ""     # OCR of the credit line above the bar
+    bar2: str = ""       # white-text reading of the bar row, when the bar is not yellow
+    top: str = ""        # OCR of the top-left title (天標)
+    thumb: str = ""      # 32x18 gray picture, hex, for telling recurring studio shots
+
+    @property
+    def text(self) -> str:
+        """The bar text, whichever reading applies."""
+        return self.bar if self.has_bar or not self.bar2 else self.bar2
+
+
+def _ratio(pixels, test) -> float:
+    return sum(1 for p in pixels if test(p)) / max(len(pixels), 1)
+
+
+def _is_blue(p) -> bool:
+    return p[2] > 150 and p[0] < 70 and p[1] < 70
+
+
+def _is_yellow(p) -> bool:
+    return p[0] > 170 and p[1] > 150 and p[2] < 110
+
+
+def is_dual(img: Image.Image) -> bool:
+    """A seam: a bright column with darker columns either side, on most rows."""
+    gray = img.convert("L")
+    x = SEAM_X
+    hits = total = 0
+    for y in range(SEAM_ROWS[0], SEAM_ROWS[1], 3):
+        total += 1
+        best = max(gray.getpixel((c, y)) for c in range(x - 3, x + 4))
+        left = gray.getpixel((x - 8, y))
+        right = gray.getpixel((x + 8, y))
+        if best > 200 and best - left > 25 and best - right > 25:
+            hits += 1
+    return hits / total > 0.6
+
+
+def features(path: Path) -> dict:
+    img = Image.open(path).convert("RGB")
+    tag = list(img.crop(TAG_BOX).getdata())
+    left = list(img.crop(BAR_LEFT_BOX).getdata())
+    wide = list(img.crop((120, 220, 470, 240)).getdata())
+    has_bar = _ratio(wide, _is_yellow) > 0.3
+    return {
+        "blue_tag": _ratio(tag, _is_blue) > 0.5,
+        "left_tag": has_bar and _ratio(left, _is_yellow) < 0.35,
+        "has_bar": has_bar,
+        "dual": is_dual(img),
+    }
+
+
+def _bar_key(path: Path) -> str:
+    """Near-duplicate key, so an unchanged bar is only read once."""
+    g = Image.open(path).convert("L").resize((96, 8))
+    return hashlib.md5(bytes(v // 24 for v in g.getdata())).hexdigest()
+
+
+def keyframe_times(path: Path, ffmpeg: str = DEFAULT_FFMPEG) -> list[float]:
+    """Real keyframe times from the file start (the GOP is not always 45 frames)."""
+    probe = str(Path(ffmpeg).with_name("ffprobe.exe"))
+    out = subprocess.run([probe, "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
+                          "-show_entries", "frame=pts_time", "-of", "csv=p=0", str(path)],
+                         capture_output=True, text=True, check=True, creationflags=NO_WINDOW).stdout
+    pts = [float(x.strip(",")) for x in out.split() if x.strip(",")]
+    return [round(p - pts[0], 3) for p in pts] if pts else []
+
+
+def _retime(rows: list[Row], seg: Segment, times: list[float]) -> bool:
+    """Put real keyframe times on rows made one per keyframe; False when the counts disagree."""
+    if len(times) != len(rows):
+        return False
+    for r, k in zip(rows, times):
+        r.t = round(seg.start + k, 3)
+    return True
+
+
+def cache_path(cache: Path, seg: Segment) -> Path:
+    return cache / (seg.path.stem.replace(" ", "_").replace("#", "") + ".json")
+
+
+def index_segment(seg: Segment, cache: Path, ocr, ffmpeg: str = DEFAULT_FFMPEG, threads: int = 1) -> list[Row]:
+    """`ocr`: an Ocr, or a thread-safe read(path) -> str; with `threads` > 1 the crops are read that many at
+    a time (12/08: one 10-minute file was 115 s, 85 of it OCR one crop after another)."""
+    target = cache_path(cache, seg)
+    size = seg.path.stat().st_size
+    if target.exists():
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if data.get("version") == INDEX_VERSION and data.get("size") == size:
+            return [Row(**r) for r in data["rows"]]
+        if data.get("version") == 6 and data.get("size") == size:
+            # same pictures and text, only the times assumed a fixed GOP: fix the times without reading again
+            rows = [Row(**r) for r in data["rows"]]
+            _retime(rows, seg, keyframe_times(seg.path, ffmpeg))
+            target.write_text(json.dumps({"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]},
+                                         ensure_ascii=False), encoding="utf-8")
+            return rows
+    reader = ocr.read if hasattr(ocr, "read") else ocr
+    work = Path(tempfile.mkdtemp(prefix="newscut_"))
+    with ThreadPoolExecutor(max(threads, 1)) as ex:
+        times = ex.submit(keyframe_times, seg.path, ffmpeg)      # alongside the decode
+        try:
+            subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-skip_frame", "nokey", "-i", str(seg.path),
+                 "-filter_complex", f"[0:v:0]split=5[a][b][c][d][e];[a]{BAR_CROP}[bar];[b]scale={SMALL[0]}:{SMALL[1]}[small];"
+                                    f"[c]{CREDIT_CROP}[credit];[d]{WHITE_BAR_CROP}[bar2];[e]{TOP_CROP}[top]",
+                 "-map", "[bar]", "-fps_mode", "passthrough", "-q:v", "2", str(work / "b%05d.jpg"),
+                 "-map", "[small]", "-fps_mode", "passthrough", "-q:v", "3", str(work / "s%05d.jpg"),
+                 "-map", "[credit]", "-fps_mode", "passthrough", "-q:v", "2", str(work / "c%05d.jpg"),
+                 "-map", "[bar2]", "-fps_mode", "passthrough", "-q:v", "2", str(work / "w%05d.jpg"),
+                 "-map", "[top]", "-fps_mode", "passthrough", "-q:v", "2", str(work / "t%05d.jpg")],
+                check=True, creationflags=NO_WINDOW)
+            frames = []
+            for bar_file in sorted(work.glob("b*.jpg")):
+                n = int(bar_file.stem[1:])
+                small = work / f"s{n:05d}.jpg"
+                f = features(small)
+                thumb = bytes(Image.open(small).convert("L").resize(THUMB).getdata()).hex()
+                frames.append((n, f, thumb))
+            # every crop to read, an unchanged one only once
+            keys: dict[tuple[int, str], str] = {}
+            todo: dict[str, Path] = {}
+            for n, f, _ in frames:
+                for prefix in ("b", "c", "t") + (() if f["has_bar"] else ("w",)):
+                    path = work / f"{prefix}{n:05d}.jpg"
+                    k = prefix + _bar_key(path)
+                    keys[(n, prefix)] = k
+                    todo.setdefault(k, path)
+            texts = dict(zip(todo, ex.map(lambda path: "".join(reader(path).split()), todo.values())))
+            rows = [Row(t=round(seg.start + (n - 1) * KEYFRAME_SECONDS, 3), bar=texts[keys[(n, "b")]],
+                        credit=texts[keys[(n, "c")]],
+                        bar2="" if f["has_bar"] else texts[keys[(n, "w")]],
+                        top=texts[keys[(n, "t")]], thumb=thumb, **f)
+                    for n, f, thumb in frames]
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        _retime(rows, seg, times.result())
+    cache.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps({"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]},
+                                 ensure_ascii=False), encoding="utf-8")
+    return rows
+
+
+def load_index(segments: list[Segment], cache: Path, ffmpeg: str = DEFAULT_FFMPEG, progress=None) -> list[Row]:
+    rows: list[Row] = []
+    with Ocr() as ocr:
+        for i, seg in enumerate(segments):
+            rows.extend(index_segment(seg, cache, ocr, ffmpeg))
+            if progress:
+                progress({"event": "indexed", "done": i + 1, "total": len(segments), "file": seg.path.name})
+    return sorted(rows, key=lambda r: r.t)

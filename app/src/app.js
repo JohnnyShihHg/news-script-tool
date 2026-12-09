@@ -113,6 +113,10 @@ const {
   cutRequestState,
   cutWatchView,
   collabHealthView,
+  collabShouldResetCache,
+  cutRuntimeStep,
+  cutCheckSummary,
+  cutRuntimeProgressText,
 } = window.AppLogic;
 
 /** @type {Array<{dto: any, id: string, included: boolean, title: string, body: string, keywords: string, keywordStatus: string, keywordError: string}>} */
@@ -2243,6 +2247,26 @@ function scheduleCollabHealth(step) {
   collabHealthTimer = setTimeout(() => checkCollabHealth(step), wait * 1000);
 }
 
+/** 這次 App 已經自動清過協作快取（只自動清一次，清了還卡就留給人看）。 */
+let collabCacheAutoReset = false;
+
+/** 清協作工具本機快取並重開（自動或設定頁的按鈕）。`reason` 記進決策紀錄。 */
+async function resetCollabCache(reason) {
+  const status = el("compareStatus");
+  status.classList.remove("hidden");
+  try {
+    logDecision(`[協作] 清除協作工具本機快取並重開：${reason}`);
+    await invoke("collab_reset_cache", { reason });
+    status.className = "compare-status";
+    status.textContent = "協作工具頁面卡住，已清掉這台的本機快取、重新開啟（從伺服器重新下載，約半分鐘）…";
+    await openCollab(status);
+  } catch (err) {
+    logDecision(`[協作] 清除協作工具本機快取失敗：${err}`);
+    status.className = "compare-status error";
+    status.textContent = `⚠ 清除協作工具本機快取失敗：${err}`;
+  }
+}
+
 async function checkCollabHealth(step) {
   let h;
   try {
@@ -2259,10 +2283,16 @@ async function checkCollabHealth(step) {
     return;
   }
   logDecision(`[協作] ${v.text}`);
+  // 載完卻卡住＝被這台的舊快取卡住（12/09 另一台證實）：清快取重開一次（判斷在 logic.js）
+  if (collabShouldResetCache(h, collabCacheAutoReset)) {
+    collabCacheAutoReset = true;
+    await resetCollabCache(`健康檢查：${v.text}`);
+    return;
+  }
   const status = el("compareStatus");
   status.classList.remove("hidden");
   status.className = "compare-status error";
-  status.textContent = `⚠ ${v.text}。可以關掉協作工具視窗再按「開啟協作工具」重開；一直這樣請把決策紀錄給負責人看。`;
+  status.textContent = `⚠ ${v.text}。可以到 設定 → 協作工具與紀錄 按「清除協作快取並重開」；一直這樣請把決策紀錄給負責人看。`;
   scheduleCollabHealth(step + 1);
 }
 
@@ -2674,10 +2704,18 @@ ${sec("cut", "剪輯", `
             ${check("cut.enabled", config.cut.enabled, "顯示「剪輯」分頁（自動剪輯的成品檢查）")}
             ${text("自動剪輯資料夾", "cut.root", config.cut.root)}
             <div class="muted">自動剪輯程式的輸出資料夾（裡面有 state、review 和每天的成品）。這裡只讀它的紀錄、播成品；按「對」會在 review 資料夾留一個小檔給它算正確率。</div>
+            <h4 class="settings-sub">位址（空白＝用自動剪輯資料夾 config.json 裡的值）</h4>
+            ${text("ch04 錄影資料夾", "cut.recording_root", config.cut.recording_root)}
+            ${text("2B 帶長掃描資料夾", "cut.tape_dir", config.cut.tape_dir)}
+            ${text("rundown XML 網址（{d}＝YYYYMMDD）", "cut.rundown_url", config.cut.rundown_url)}
+            ${text("BAR 圖（png）", "cut.bar_png", config.cut.bar_png)}
+            <div class="muted">新電腦要先填這四個；這台的 config.json 已經有，可以留空。</div>
+            <h4 class="settings-sub">程式（空白＝用 App 內建的剪輯程式和下載的剪輯元件）</h4>
             ${text("剪輯程式資料夾", "cut.program_dir", config.cut.program_dir)}
             ${text("Python", "cut.python", config.cut.python)}
+            ${text("ffmpeg.exe", "cut.ffmpeg", config.cut.ffmpeg)}
             ${text("預覽暫存資料夾（空白＝系統暫存的 news-cut-preview）", "cut.preview_dir", config.cut.preview_dir)}
-            <div class="muted">時間軸的 ch04 預覽和縮圖是叫剪輯程式（python -m news_cut）做的；按「重新出片」只寫一個需求檔，由監看中的剪輯程式出片。</div>`)}
+            <div class="muted">剪輯程式跟著 App 安裝；Python、ffmpeg 這些剪輯元件第一次在剪輯頁按「下載剪輯元件」裝到 App 自己的資料夾（不動系統）。這三個欄位填了就改用你指定的。</div>`)}
 ${sec("misc", "提醒、外觀與維護", `
             <h4 class="settings-sub">審查與提示音</h4>
             ${check("inews.unknown_review", s.unknown_review, "未知樣式跳出審查視窗（寫入或略過）")}
@@ -2718,8 +2756,9 @@ ${sec("misc", "提醒、外觀與維護", `
               <div class="keywords-row">
                 <button id="diagnoseCollabBtn" type="button">診斷協作連線</button>
                 <button id="exportCollabBtn" type="button">匯出協作內容</button>
+                <button id="resetCollabCacheBtn" type="button">清除協作快取並重開</button>
               </div>
-              <div class="muted">比對或寫入出問題時用；匯出可在寫入前留一份 txt 備份。</div>
+              <div class="muted">比對或寫入出問題時用；匯出可在寫入前留一份 txt 備份。協作工具視窗一片白、診斷說頁面沒回應時，按「清除協作快取並重開」：清掉這台存的舊內容，從伺服器重新載入（約半分鐘）。</div>
               <div id="collabToolStatus" class="muted"></div>
             </div>
             <div class="field">
@@ -2927,6 +2966,10 @@ async function openSettings() {
   });
 
   el("diagnoseCollabBtn").addEventListener("click", diagnoseCollab);
+  el("resetCollabCacheBtn").addEventListener("click", () => {
+    if (!window.confirm("清除這台協作工具的本機快取並重開協作視窗？文件內容在伺服器上，不會不見；重開要重新下載，約半分鐘。")) return;
+    resetCollabCache("設定頁手動按");
+  });
   el("windowSizeBtns").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-size]");
     if (!btn) return;
@@ -3618,12 +3661,58 @@ function renderCutWatch() {
   btn.classList.toggle("primary", v.action === "start");
 }
 
+/**
+ * 啟動前（0.4.3）：缺剪輯元件就先下載，再讓剪輯程式檢查這台能不能跑。
+ * 不能跑就列出原因、記進決策紀錄，回 false（判斷在 logic.js cutRuntimeStep／cutCheckSummary）。
+ */
+async function cutPrepareStart() {
+  const btn = el("cutWatchBtn");
+  btn.disabled = true;
+  try {
+    const step = cutRuntimeStep(await invoke("cut_runtime_status"));
+    if (step === "unavailable") {
+      cutMsg("⚠ 這台還沒有剪輯元件，這一版也還沒有元件可下載。請在設定 → 剪輯指定 Python 和 ffmpeg。", "error");
+      return false;
+    }
+    if (step === "download") {
+      if (!window.confirm("這台第一次用自動剪輯，要先下載剪輯元件（Python、ffmpeg，約 70 MB，只要一次；裝在 App 自己的資料夾，不動系統）。現在下載？")) return false;
+      const stop = await listen("cut-runtime-progress", (e) => {
+        el("cutWatchText").textContent = cutRuntimeProgressText(e.payload);
+      });
+      try {
+        logDecision("[剪輯] 下載剪輯元件");
+        await invoke("cut_runtime_install");
+        logDecision("[剪輯] 剪輯元件下載完成");
+      } finally {
+        stop();
+      }
+    }
+    el("cutWatchText").textContent = "自動剪輯：檢查這台能不能跑…";
+    const sum = cutCheckSummary(await invoke("cut_check"));
+    if (!sum.ok) {
+      const text = `不能啟動自動剪輯：\n${sum.blocking.join("\n")}`;
+      cutMsg(`⚠ ${text.replace(/\n/g, "；")}`, "error");
+      logDecision(`[剪輯] ${text.replace(/\n/g, "；")}`);
+      window.alert(`${text}\n\n（設定 → 剪輯）`);
+      return false;
+    }
+    if (sum.warnings.length) logDecision(`[剪輯] 啟動檢查提醒：${sum.warnings.join("；")}`);
+    return true;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 el("cutWatchBtn").addEventListener("click", async () => {
   const action = el("cutWatchBtn").dataset.action;
   if (!action) return;
   if (action === "stop" && !window.confirm("停止自動剪輯？正在做的這一輪會做完才停，之後不會再自動出片。")) return;
   try {
     if (action === "start") {
+      if (!(await cutPrepareStart())) {
+        await loadCutWatch();
+        return;
+      }
       await invoke("cut_watch_start");
       cutWatchStartingUntil = Date.now() + 30000;
       logDecision("[剪輯] 從剪輯頁啟動自動剪輯");
@@ -3812,7 +3901,8 @@ function cutLoadMedia() {
   const to = cutTimeOf(edit, edit.view.b + 1);
   cutPv = { token, loading: true, asked: Date.now(), seconds: Math.round(to - from) };
   cutThumbs = { token, loading: true };
-  invoke("cut_thumbs", { day, from, to, count: 24, name: `th${token}` })
+  // 檔名由後端用日期＋起訖決定：看過的那則再回來直接用做好的（12/09）
+  invoke("cut_thumbs", { day, from, to, count: 24 })
     .then((r) => {
       if (cutThumbs?.token !== token) return;
       const items = (r.items || []).map((it) => ({
@@ -3828,7 +3918,7 @@ function cutLoadMedia() {
       logDecision(`[剪輯] 縮圖失敗：${cutSelected}　${err}`);
       renderCutTimeline();
     });
-  invoke("cut_preview", { day, from, to, name: `pv${token}` })
+  invoke("cut_preview", { day, from, to })
     .then((r) => {
       if (cutPv?.token !== token) return;
       const map = cutPreviewMap(cutEdit, r);

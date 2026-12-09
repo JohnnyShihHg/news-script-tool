@@ -360,12 +360,29 @@ pub struct CutConfig {
     /// 自動剪輯資料夾（裡面有 state\、review\、requests\、MMDD\ 成品）。
     #[serde(default = "default_cut_root")]
     pub root: String,
-    /// 剪輯程式（news-cut）所在資料夾：預覽片段、縮圖用 `python -m news_cut` 在這裡跑。
-    #[serde(default = "default_cut_program_dir")]
+    /// 剪輯程式（news-cut）所在資料夾。空白＝App 內建的那份（0.4.3 起跟著 App 安裝、更新）。
+    #[serde(default)]
     pub program_dir: String,
-    /// 執行剪輯程式的 Python（完整路徑，或 PATH 上的名字）。
-    #[serde(default = "default_cut_python")]
+    /// 執行剪輯程式的 Python。空白＝App 下載的剪輯元件裡那份（App 私有，不動系統）。
+    /// 舊版預設「python」也當空白：有些電腦 `python` 是 Microsoft Store 的空殼（12/09）。
+    #[serde(default)]
     pub python: String,
+    /// ffmpeg.exe。空白＝剪輯元件裡那份；內建剪輯程式也沒有時用自動剪輯資料夾 config.json 的值。
+    #[serde(default)]
+    pub ffmpeg: String,
+    /// ch04 錄影的資料夾（網路路徑）。下面四個空白＝用自動剪輯資料夾 config.json 的值。
+    /// 位址不寫在程式碼裡：程式碼公開（12/09）。
+    #[serde(default)]
+    pub recording_root: String,
+    /// 2B 帶長掃描每日 txt 的資料夾。
+    #[serde(default)]
+    pub tape_dir: String,
+    /// rundown XML 網址，`{d}` 換成 YYYYMMDD。
+    #[serde(default)]
+    pub rundown_url: String,
+    /// 疊在成品上的 BAR 圖（png）。
+    #[serde(default)]
+    pub bar_png: String,
     /// 預覽片段、縮圖放哪；空白 = `%TEMP%\news-cut-preview`。
     #[serde(default)]
     pub preview_dir: String,
@@ -375,21 +392,18 @@ fn default_cut_root() -> String {
     r"E:\自動剪輯".into()
 }
 
-fn default_cut_program_dir() -> String {
-    r"C:\Users\user\Desktop\inews\news-cut".into()
-}
-
-fn default_cut_python() -> String {
-    "python".into()
-}
-
 impl Default for CutConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             root: default_cut_root(),
-            program_dir: default_cut_program_dir(),
-            python: default_cut_python(),
+            program_dir: String::new(),
+            python: String::new(),
+            ffmpeg: String::new(),
+            recording_root: String::new(),
+            tape_dir: String::new(),
+            rundown_url: String::new(),
+            bar_png: String::new(),
             preview_dir: String::new(),
         }
     }
@@ -808,8 +822,14 @@ mod tests {
         let cfg = load_from_str("[ui]\ntheme = \"warm\"\n").unwrap();
         assert!(!cfg.cut.enabled);
         assert_eq!(cfg.cut.root, r"E:\自動剪輯");
-        assert_eq!(cfg.cut.python, "python");
+        // 程式、Python、ffmpeg、位址預設空白＝用內建剪輯程式、下載的剪輯元件、config.json 的值
+        assert!(cfg.cut.python.is_empty() && cfg.cut.program_dir.is_empty() && cfg.cut.ffmpeg.is_empty());
+        assert!(cfg.cut.recording_root.is_empty() && cfg.cut.tape_dir.is_empty());
         assert!(cfg.cut.preview_dir.is_empty());
+        // 舊版存下來的值照用（這台 12/09 填了完整路徑的 Python、桌面的剪輯程式）
+        let old = load_from_str("[cut]\nprogram_dir = 'C:\\x\\news-cut'\npython = 'C:\\py\\python.exe'\n").unwrap();
+        assert_eq!(old.cut.program_dir, r"C:\x\news-cut");
+        assert_eq!(old.cut.python, r"C:\py\python.exe");
         let mut cfg = Config::default();
         cfg.cut.enabled = true;
         cfg.cut.root = r"D:\cut".into();

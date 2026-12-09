@@ -27,6 +27,7 @@ fn main() {
             "compare_with_collab_doc",
             "diagnose_collab_bridge",
             "collab_health",
+            "collab_reset_cache",
             "export_collab_text",
             "append_to_collab_doc_checked",
             "compare_evening",
@@ -60,6 +61,9 @@ fn main() {
             "cut_watch_status",
             "cut_watch_start",
             "cut_watch_stop",
+            "cut_check",
+            "cut_runtime_status",
+            "cut_runtime_install",
         ])),
     )
     .expect("failed to run tauri-build");

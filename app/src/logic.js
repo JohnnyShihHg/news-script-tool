@@ -1864,7 +1864,10 @@
   function cutWatchView(w, starting) {
     if (!w || w.error) return { kind: "error", text: `自動剪輯：讀不到狀態${w && w.error ? `（${w.error}）` : ""}`, button: "啟動", action: "" };
     const st = w.status || {};
-    const span = st.from || st.until ? `（${st.from || "?"}–${st.until || "不限"}）` : "";
+    // 剪輯程式 12/09 起從「啟動前 10 分鐘」補（since），舊版只有 from
+    const span = st.since
+      ? `（${st.since} 起補，做到 ${st.until || "不限"}）`
+      : st.from || st.until ? `（${st.from || "?"}–${st.until || "不限"}）` : "";
     if (w.stopping) return { kind: "stopping", text: "自動剪輯：停止中，這一輪做完就停", button: "停止中…", action: "" };
     if (w.running) {
       const round = st.round ? `，上一輪 ${st.round}` : "";
@@ -1893,7 +1896,7 @@
         ? "網頁一直沒有載完"
         : (h.started ?? 0) > 3
           ? "網頁一直重新載入"
-          : "網頁載完了，但頁面上的腳本沒有回應";
+          : "頁面忙碌（網頁載完了，但頁面卡住沒有回應；常見原因是這台的協作工具本機快取）";
       return { ok: false, kind: "noreply", text: `協作工具網頁沒有正常開啟：${why}${env}` };
     }
     if (p.error) return { ok: false, kind: "error", text: `協作工具檢查時出錯：${p.error}${env}` };
@@ -1902,7 +1905,52 @@
     return { ok: false, kind: "noeditor", text: `協作工具網頁開了，但找不到編輯區（可能要先登入）${env}` };
   }
 
+  /**
+   * 按「啟動」前，剪輯元件要不要先下載（cut_runtime_status 的結果，0.4.3）。
+   * ready：可以直接走下一步；download：要先下載；unavailable：要下載但這一版沒有元件可下。
+   */
+  function cutRuntimeStep(rt) {
+    if (!rt || !rt.needed || rt.installed) return "ready";
+    return rt.available ? "download" : "unavailable";
+  }
+
+  /**
+   * 剪輯程式 `check` 的結果 → {ok, blocking, warnings}（每行「名稱：說明」）。
+   * blocking：必要的沒過，不能啟動；warnings：不必要的沒過（2B、rundown、今天的紀錄），照樣可以跑。
+   */
+  function cutCheckSummary(res) {
+    const items = Array.isArray(res?.items) ? res.items : [];
+    const line = (i) => `${i.name}：${i.detail}`;
+    const blocking = items.filter((i) => !i.ok && i.need !== false).map(line);
+    const warnings = items.filter((i) => !i.ok && i.need === false).map(line);
+    if (!items.length) blocking.push("剪輯程式沒有回檢查結果");
+    return { ok: !!res?.ok && !blocking.length, blocking, warnings };
+  }
+
+  /** 下載進度文字：`{done, total}` 位元組。 */
+  function cutRuntimeProgressText(p) {
+    const mb = (n) => (n / 1048576).toFixed(0);
+    if (!p?.total) return `下載剪輯元件中… ${mb(p?.done || 0)} MB`;
+    return `下載剪輯元件中… ${mb(p.done)} / ${mb(p.total)} MB（${Math.floor((p.done / p.total) * 100)}%）`;
+  }
+
+  /**
+   * 健康檢查判定協作頁卡住時，要不要自動清本機快取重開（v0.4.3）。
+   * 12/09 白畫面：網頁載完、頁面腳本卻不回應＝主執行緒被 Yjs 套用舊快取卡住（平方級，可以卡好幾分鐘）。
+   * 只在「載完了才卡」、開了 50 秒以上（第 1 次 20 秒的檢查不算，給慢的電腦一點時間）、
+   * 這次 App 還沒自動清過時才清，避免清了還卡就一直重開。
+   */
+  function collabShouldResetCache(h, alreadyReset) {
+    if (alreadyReset || !h || h.probe) return false;
+    if (!h.finished || (h.started ?? 0) > 3) return false;
+    return (h.openedSecs ?? 0) >= 50;
+  }
+
   return {
+    collabShouldResetCache,
+    cutRuntimeStep,
+    cutCheckSummary,
+    cutRuntimeProgressText,
     collabHealthView,
     cutWatchView,
     CUT_FRAME,

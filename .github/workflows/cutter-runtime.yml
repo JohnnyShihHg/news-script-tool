@@ -1,0 +1,32 @@
+name: Cutter runtime
+
+# 剪輯元件（精簡版 Python＋Pillow＋ffmpeg）：推 cutter-runtime-<版本> 這種 tag 時打包一次，
+# 掛在同名的 GitHub Release。App 剪輯頁按「下載剪輯元件」從這裡下載，並比對 cutter.rs 寫死的 SHA-256。
+# 元件不常換：換的時候改 tools/cutter-runtime/build.ps1 的版本、推新的 tag，再把新的 SHA-256 填進 App。
+on:
+  push:
+    tags:
+      - "cutter-runtime-*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build runtime zip
+        shell: powershell
+        run: |
+          $v = "${{ github.ref_name }}".Substring("cutter-runtime-".Length)
+          ./tools/cutter-runtime/build.ps1 -Version $v -Out dist
+      - name: Publish release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $v = "${{ github.ref_name }}".Substring("cutter-runtime-".Length)
+          $zip = "dist/cutter-runtime-$v.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          gh release create "${{ github.ref_name }}" $zip --title "剪輯元件 $v" --notes "自動剪輯用的剪輯元件（Python、Pillow、ffmpeg）。App 會自動下載，不用手動安裝。`n`nSHA-256：$hash" --latest=false

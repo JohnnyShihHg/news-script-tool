@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cut;
+mod cutter;
 mod inews;
 mod weather;
 
@@ -1429,7 +1430,16 @@ async fn open_collab_window(window: tauri::Window, app: tauri::AppHandle) -> Res
         );
     }
     let url = tauri::Url::parse(COLLAB_URL).map_err(|e| e.to_string())?;
-    tauri::WebviewWindowBuilder::new(&app, COLLAB_WINDOW_LABEL, tauri::WebviewUrl::External(url))
+    let reset_file = collab_cache_reset_file().filter(|f| f.exists());
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, COLLAB_WINDOW_LABEL, tauri::WebviewUrl::External(url));
+    if let Some(f) = &reset_file {
+        builder = builder.initialization_script(COLLAB_CLEAR_CACHE_SCRIPT);
+        let why = std::fs::read_to_string(f).unwrap_or_default();
+        if let Some(dir) = inews_log_dir() {
+            inews::append_log(&dir, &format!("[協作] 開頁前清掉協作工具本機快取（{}）", why.trim()));
+        }
+    }
+    builder
         .title("同事協作工具")
         .inner_size(1100.0, 800.0)
         // 守門員（tools/collab-guard）每次載入都注入：App 的協作視窗是獨立的 WebView，
@@ -1448,6 +1458,14 @@ async fn open_collab_window(window: tauri::Window, app: tauri::AppHandle) -> Res
         })
         .build()
         .map_err(|e| e.to_string())?;
+    // 腳本已經掛在這個視窗上（守門員重整也帶著，靠 sessionStorage 只清一次）；旗標用掉
+    if let Some(f) = reset_file {
+        if let Err(e) = std::fs::remove_file(&f) {
+            if let Some(dir) = inews_log_dir() {
+                inews::append_log(&dir, &format!("[錯誤] 清快取旗標刪不掉，下次開協作視窗會再清一次：{e}"));
+            }
+        }
+    }
     Ok(true)
 }
 
@@ -1491,6 +1509,75 @@ fn receive_scraped_text(
 /// 協作工具守門員（竄改猴腳本），原封不動注入 App 的協作視窗。開頭的 `==UserScript==`
 /// 表頭只是註解；腳本自己會看頁面上有沒有編輯器才啟動。
 const COLLAB_GUARD_SCRIPT: &str = include_str!("../../../tools/collab-guard/collab-guard.user.js");
+
+/// 開協作視窗前清掉小幫手在這台的本機快取（IndexedDB，v0.4.3）。
+///
+/// 12/09 白畫面的原因（另一台錄 trace、離線重播證實）：y-indexeddb 開頁時把本機舊快取（快照＋一百多筆
+/// 增量）放進同一個 Yjs 交易套用，收尾的格式清理對每個被刪節點走過整段墓碑（文件有約 64 萬個墓碑），
+/// 平方級、主執行緒卡好幾分鐘：畫面不畫、App 的 eval 和守門員都排不進去。同一台用 Edge 正常是因為
+/// Edge 的快取是新的。清掉後頁面直接從伺服器快照載入（實測套用 0.7 秒）。
+///
+/// 只在旗標檔在時注入（健康檢查判定卡住、或使用者按「清除協作工具快取並重開」）。document start 就跑，
+/// 比頁面的 module 早；`deleteDatabase` 排在 y-indexeddb 的 `open` 前面，`open` 會等刪除完成。
+/// 同一個視窗只清一次（守門員自動重整後不再清）。房間名稱照小幫手頁面的算法。
+const COLLAB_CLEAR_CACHE_SCRIPT: &str = r#"
+(function () {
+  try {
+    if (sessionStorage.getItem("nstCollabCacheCleared")) return;
+    sessionStorage.setItem("nstCollabCacheCleared", String(Date.now()));
+  } catch (e) {
+    console.warn("[App] 讀不到 sessionStorage，照樣清快取", e);
+  }
+  var prefix = "collab-word-helper4:";
+  var fallback = "helper4-blank-room-20260724";
+  var room = new URLSearchParams(location.search).get("room");
+  try { room = room || localStorage.getItem("collabWordRoom"); } catch (e) { console.warn("[App] 讀不到 localStorage", e); }
+  var norm = String(room || fallback).trim().replace(/\s+/g, "-").replace(/[^\w一-龥-]/g, "") || fallback;
+  function drop(name) {
+    var req = indexedDB.deleteDatabase(name);
+    req.onsuccess = function () { console.info("[App] 已清除協作工具本機快取", name); };
+    req.onerror = function () { console.warn("[App] 清除協作工具本機快取失敗", name, req.error); };
+    req.onblocked = function () { console.warn("[App] 清除快取被擋住（還有別的連線）", name); };
+  }
+  drop(prefix + norm);
+  // 房間名稱算錯也不漏：同一個前綴的都清（非同步，通常也比頁面的 module 早）
+  if (indexedDB.databases) {
+    indexedDB.databases().then(function (list) {
+      list.forEach(function (d) { if (d.name && d.name.indexOf(prefix) === 0 && d.name !== prefix + norm) drop(d.name); });
+    }, function (e) { console.warn("[App] 列不出 IndexedDB", e); });
+  }
+})();
+"#;
+
+/// 下次開協作視窗要先清快取的旗標檔（跟 inews-session.json 同資料夾）：App 重開也記得。
+fn collab_cache_reset_file() -> Option<std::path::PathBuf> {
+    inews_state_file().map(|p| p.with_file_name("collab-cache-reset"))
+}
+
+/// 清協作工具本機快取並重開（v0.4.3）：放旗標、關掉協作視窗（卡住的頁面跟著結束）。
+/// 前端接著呼叫 `open_collab_window`，開頁前就清。`reason` 記進決策紀錄。
+#[tauri::command]
+async fn collab_reset_cache(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    reason: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let file = collab_cache_reset_file().ok_or("找不到 App 的資料夾")?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建立 {} 失敗：{e}", dir.display()))?;
+    }
+    std::fs::write(&file, &reason).map_err(|e| format!("寫不進 {}：{e}", file.display()))?;
+    // 跟讀文件、寫入錯開；頁面真的卡住時它們 10 秒就逾時了
+    let _turn = tokio::time::timeout(std::time::Duration::from_secs(15), state.collab_turn.lock())
+        .await
+        .map_err(|_| "協作工具正忙，等一下再試".to_string())?;
+    if let Some(w) = app.get_webview_window(COLLAB_WINDOW_LABEL) {
+        w.destroy().map_err(|e| format!("關不掉協作工具視窗：{e}"))?;
+    }
+    Ok(())
+}
 
 /// 守門員在 App 協作視窗裡的設定（v0.3.32，守門員 1.4.0）：專用視窗縮小時也補讀 ——
 /// 「背景分頁不補」是為了 Chrome 節流的分頁，App 的協作視窗縮小了照樣要給 App 讀。
@@ -1729,7 +1816,7 @@ async fn diagnose_collab_bridge(window: tauri::Window, app: tauri::AppHandle) ->
     match found {
         Some(t) => Ok(format!("{t}｜{env}")),
         None => Err(format!(
-            "eval 完全沒有生效：注入協作工具視窗的腳本 10 秒內沒有執行（location.hash 沒有被改動）。{env}"
+            "協作頁面沒有回應：注入的腳本 10 秒內沒有執行，通常是頁面忙碌（被這台的協作工具本機快取卡住），可以按「清除協作快取並重開」。{env}"
         )),
     }
 }
@@ -2545,6 +2632,7 @@ fn main() {
             normalize_text,
             open_collab_window,
             collab_health,
+            collab_reset_cache,
             receive_scraped_text,
             compare_with_collab_doc,
             diagnose_collab_bridge,
@@ -2580,7 +2668,10 @@ fn main() {
             cut::cut_thumbs,
             cut::cut_watch_status,
             cut::cut_watch_start,
-            cut::cut_watch_stop
+            cut::cut_watch_stop,
+            cut::cut_check,
+            cutter::cut_runtime_status,
+            cutter::cut_runtime_install
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
