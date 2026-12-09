@@ -17,12 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Build runtime zip
-        shell: powershell
+        shell: pwsh
         run: |
           $v = "${{ github.ref_name }}".Substring("cutter-runtime-".Length)
           ./tools/cutter-runtime/build.ps1 -Version $v -Out dist
       - name: Publish release
-        shell: powershell
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
