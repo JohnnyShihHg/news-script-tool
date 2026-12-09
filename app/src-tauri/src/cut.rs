@@ -358,7 +358,7 @@ const FRAME: f64 = 1001.0 / 30000.0;
 
 /// 預覽資料夾留幾個檔（每則：片段、波形、縮圖資料夾、兩個結果檔）；片段 100 秒約 30 MB，更舊的刪掉。
 /// 12/09 從 12 加到 80：做過的預覽要能重用（約最近 15 則），跳到別則再回來不用重做。
-const KEEP_PREVIEWS: usize = 80;
+const KEEP_PREVIEWS: usize = 120;
 
 /// 預覽／縮圖的檔名：同一天、同一段範圍（到毫秒）、同樣張數＝同一個名字，做過就重用（12/09）。
 /// 以前每次用新號碼，回到看過的那則也要重新從 ch04 做一次（跨檔時 30 幾秒）。
@@ -538,6 +538,8 @@ pub async fn cut_preview(
         format!("{to:.6}"),
         "--out".into(),
         out.display().to_string(),
+        // 鏡頭切點、波形另外用 cut_marks 做：片段先回來先播（12/09，預覽檔剪接只要 0.5 秒，切點要 1–2 秒）
+        "--no-marks".into(),
     ];
     tauri::async_runtime::spawn_blocking(move || {
         trim_previews(&dir, KEEP_PREVIEWS);
@@ -547,6 +549,58 @@ pub async fn cut_preview(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// 預覽片段的鏡頭切點和聲音波形：`{cuts: [片段格號], wave: png 路徑}`（12/09 從 cut_preview 拆出來）。
+/// 只收預覽資料夾裡、cut_preview 做出來的 mp4；做過就重用。
+#[tauri::command]
+pub async fn cut_marks(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    clip: String,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let cfg = cut_config(&state);
+    let dir = preview_root(&cfg);
+    let clip = PathBuf::from(clip);
+    let name = clip
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|_| clip.parent() == Some(dir.as_path()) && clip.extension().is_some_and(|e| e == "mp4"))
+        .ok_or_else(|| format!("不是預覽片段：{}", clip.display()))?;
+    let name = valid_name(name)?.to_string();
+    let memo = dir.join(format!("{name}.marks.json"));
+    if let Some(v) = reuse_media(&memo, &clip) {
+        return Ok(v);
+    }
+    let cutter = crate::cutter::resolve(window.app_handle(), &cfg)?;
+    let args = vec!["marks".into(), "--clip".into(), clip.display().to_string()];
+    tauri::async_runtime::spawn_blocking(move || {
+        let v = run_news_cut(&cutter, &args)?;
+        remember_media(&memo, &v);
+        Ok(v)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 文稿工具開著、剪輯功能開著：每 30 秒寫一次 `root\app-alive.json`（12/09）。監看看它決定要不要
+/// 轉預覽檔（剪輯程式 proxy.py：使用者定「有開文稿工具和剪輯功能才轉」）。
+pub fn start_alive_beat(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        let cut = lock_or_recover(&app.state::<AppState>().config).cut.clone();
+        if cut.enabled && !cut.root.trim().is_empty() {
+            let path = Path::new(cut.root.trim()).join("app-alive.json");
+            let body = serde_json::json!({
+                "at": now_secs(),
+                "host": std::env::var("COMPUTERNAME").unwrap_or_default(),
+            });
+            if let Err(e) = std::fs::write(&path, body.to_string()) {
+                eprintln!("[剪輯] 寫不進 {}（預覽檔會暫停）：{e}", path.display());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    });
 }
 
 /// ch04 [from, to] 平均取 `count` 張縮圖。回 `{items: [{file, t, frame}], dir}`。

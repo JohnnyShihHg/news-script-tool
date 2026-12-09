@@ -125,7 +125,20 @@ def main() -> int:
         q.add_argument("--to", dest="b", required=True)
         q.add_argument("--out", required=True, help="preview：mp4 路徑；thumbs：資料夾")
         q.add_argument("--count", type=int, default=20)
+        q.add_argument("--no-marks", action="store_true", help="preview：先回片段，鏡頭切點和波形另外用 marks 做")
+    m = sub.add_parser("marks", help="剪輯頁：預覽片段的鏡頭切點和聲音波形（12/09 從 preview 拆出來，片段先播）")
+    m.add_argument("--clip", required=True)
     a = p.parse_args()
+    if a.cmd == "marks":
+        from .auto import DEFAULTS, load_config
+        from . import review
+        cfg = load_config(Path(DEFAULTS["output_root"]))
+        try:
+            emit({"ok": True, **review.preview_marks(Path(a.clip), cfg["ffmpeg"])})
+            return 0
+        except (OSError, subprocess.CalledProcessError) as e:
+            emit({"ok": False, "error": f"鏡頭切點／波形沒做出來：{e}"})
+            return 1
     if a.cmd in ("preview", "thumbs"):
         from datetime import date
         from .auto import DEFAULTS, day_segments, load_config
@@ -135,19 +148,29 @@ def main() -> int:
             return parse_clock(x) if ":" in x else float(x)
         try:
             segs = day_segments(date.fromisoformat(a.day), cfg["recording_root"])
+            # 監看已經轉好的預覽檔（proxy.py）涵蓋這段就從那裡做：解 540p 比解 1080i 原檔快很多
+            from .proxy import swap
+            lo, hi = sec(a.a), sec(a.b)
+            fast = swap(segs, Path(DEFAULTS["output_root"]), lo, hi)
+            src = fast or segs
             if a.cmd == "preview":
                 from .recording import FRAME, frame_time
-                lo, hi = sec(a.a), sec(a.b)
-                out = review.preview(segs, lo, hi, Path(a.out), cfg["ffmpeg"])
-                try:
-                    marks = review.preview_marks(out, cfg["ffmpeg"])
-                except (OSError, subprocess.CalledProcessError) as e:  # the clip is fine without them
-                    marks = {"cuts": [], "wave": "", "marks_error": str(e)}
+                # 預覽檔每格都是關鍵格：直接剪接（約 0.5 秒）；沒有就照舊從 ch04 做（5–10 秒）
+                out = (review.preview_copy(fast, lo, hi, Path(a.out), cfg["ffmpeg"]) if fast
+                       else review.preview(segs, lo, hi, Path(a.out), cfg["ffmpeg"]))
+                marks: dict = {}
+                if not a.no_marks:
+                    try:
+                        marks = review.preview_marks(out, cfg["ffmpeg"])
+                    except (OSError, subprocess.CalledProcessError) as e:  # the clip is fine without them
+                        marks = {"cuts": [], "wave": "", "marks_error": str(e)}
                 # the page counts frames from here (spec §4.4.1): frame i of the clip is start + i × FRAME
                 emit({"ok": True, "out": str(out), "start": round(frame_time(segs, lo), 6),
-                      "frames": max(round((hi - lo) / FRAME), 1), "frame": FRAME, **marks})
+                      "frames": max(round((hi - lo) / FRAME), 1), "frame": FRAME,
+                      "source": "proxy" if fast else "ch04", **marks})
             else:
-                emit({"ok": True, "items": review.thumbs(segs, sec(a.a), sec(a.b), a.count, Path(a.out), cfg["ffmpeg"])})
+                emit({"ok": True, "source": "proxy" if fast else "ch04",
+                      "items": review.thumbs(src, lo, hi, a.count, Path(a.out), cfg["ffmpeg"])})
             return 0
         except Exception as e:  # noqa: BLE001 — the page shows it
             emit({"ok": False, "error": str(e)})

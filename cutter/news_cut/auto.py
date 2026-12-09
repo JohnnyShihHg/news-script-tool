@@ -95,6 +95,8 @@ DEFAULTS = {
     "tape_wait_minutes": 180,             # give up waiting for the 2B scan after this
     "recording_settle_seconds": 20,       # a segment is complete this long after its 10 minutes end (closes at +1 s)
     "poll_seconds": 20,
+    "proxy": True,                        # 錄影錄完就轉預覽檔，剪輯頁點了就播（proxy.py，12/09）
+    "proxy_cq": 32,                       # 預覽檔的壓縮值（越大越小越糊；28 約每天 45 GB、32 約 33 GB）
     "index_threads": 3,
     "ocr_workers": 6,
     "old_keep_days": 7,                   # 舊版\ keeps replaced clips this many days (user, 12/08)
@@ -977,7 +979,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     for s in sources.renewed(day):         # same slug as yesterday but the tool found it a new story
         prev.pop(s, None)
     recs: dict[str, Record] = {}
-    events = sources.write_events(day)
+    events = sources.write_events(day) + sources.extra_writes(day, root)
     if since:
         events = [ev for ev in events if f"{ev.when:%H:%M}" >= since]
     if until:
@@ -1342,6 +1344,10 @@ def watch() -> None:
                             "reason": ""})
     log(f"同步模式啟動（補 {since} 之後寫入的稿）")
     index = None
+    from . import proxy
+    from .render import has_nvenc
+    previews = proxy.Worker(root, day0, since, load_config, day_segments, has_nvenc, log)
+    previews.start()
     try:
         while True:
             cfg = load_config(root)                # re-read every round: parameters can be tuned while running
@@ -1398,6 +1404,7 @@ def watch() -> None:
         status.info["reason"] = f"出錯停止：{e!r}"
         raise
     finally:
+        previews.stop.set()               # 做到一半的預覽檔留 .part，下次開頭清掉
         status.close(state="stopped", ended=f"{datetime.now():%Y-%m-%d %H:%M:%S}")
         if stop_flag.exists():
             try:

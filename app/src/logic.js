@@ -1935,6 +1935,23 @@
   }
 
   /**
+   * 比對後「已在文件、但不是這台寫的」稿（12/09）：兩台同開自動寫入時，另一台先寫進文件，這台只看到
+   * 已在文件、不會記 `[寫入] 成功`；剪輯程式只認這台紀錄裡的寫入，就漏剪了（藍調藏海膽1800 等三則）。
+   * 回這一輪要記一行 `[別台寫入]` 的 slug：輸出區（已播出那些）、已在文件、不是前一天的重播、不是預列、
+   * 這台沒寫過、今天還沒記過。`written`：這台寫過的 slug；`logged`：今天已經記過的 slug。
+   */
+  function otherWrittenSlugs(items, written, logged, slugOf) {
+    const out = [];
+    for (const i of items) {
+      const slug = slugOf(i);
+      if (!slug || !i.alreadyInDoc || i.crossDay || i.prelisted || !isOutputBucket(i.bucket)) continue;
+      if (written.has(slug) || logged.has(slug) || out.includes(slug)) continue;
+      out.push(slug);
+    }
+    return out;
+  }
+
+  /**
    * 健康檢查判定協作頁卡住時，要不要自動清本機快取重開（v0.4.3）。
    * 12/09 白畫面：網頁載完、頁面腳本卻不回應＝主執行緒被 Yjs 套用舊快取卡住（平方級，可以卡好幾分鐘）。
    * 只在「載完了才卡」、開了 50 秒以上（第 1 次 20 秒的檢查不算，給慢的電腦一點時間）、
@@ -1947,6 +1964,7 @@
   }
 
   return {
+    otherWrittenSlugs,
     collabShouldResetCache,
     cutRuntimeStep,
     cutCheckSummary,

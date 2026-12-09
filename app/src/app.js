@@ -114,6 +114,7 @@ const {
   cutWatchView,
   collabHealthView,
   collabShouldResetCache,
+  otherWrittenSlugs,
   cutRuntimeStep,
   cutCheckSummary,
   cutRuntimeProgressText,
@@ -2296,6 +2297,24 @@ async function checkCollabHealth(step) {
   scheduleCollabHealth(step + 1);
 }
 
+/** 今天已經記過 `[別台寫入]` 的 slug（換播出日清掉）。只在記憶體：重開 App 後再記一次也無害，剪輯程式同一個 slug 只取第一筆。 */
+const otherWrittenLogged = { day: "", slugs: new Set() };
+
+/**
+ * 別台寫進文件的稿也記進這台的決策紀錄（12/09）：剪輯程式只看這台紀錄的寫入，不記就漏剪。
+ * 判斷在 logic.js otherWrittenSlugs。格式給剪輯程式讀（news_cut sources.WRITE_RE），改了要一起改。
+ */
+function noteOtherWritten(targets) {
+  if (otherWrittenLogged.day !== compareDay) {
+    otherWrittenLogged.day = compareDay;
+    otherWrittenLogged.slugs.clear();
+  }
+  const slugs = otherWrittenSlugs(targets, writtenSlugs, otherWrittenLogged.slugs, slugOf);
+  if (!slugs.length) return;
+  slugs.forEach((s) => otherWrittenLogged.slugs.add(s));
+  logDecision(`[別台寫入] 已在文件、不是這台寫的：${slugs.length} 則（${slugs.join("、")}）`);
+}
+
 async function compareWithCollabDoc({ silent = false } = {}) {
   const status = el("compareStatus");
   status.classList.remove("hidden");
@@ -2347,6 +2366,7 @@ async function compareWithCollabDoc({ silent = false } = {}) {
     }
     // 被人刪掉的 slug（v0.3.55）：換了 key 或版本、重開 App 後也不自動寫，卡片標「被刪除」。
     holdDeleted(targets, writeSync.deletedSlugs, slugOf);
+    noteOtherWritten(targets);
     const { toCut, keepRefresh, removed, alreadyIn } = summarizeMatches(matched);
     hasCompared = true;
     const autoUnticked = removed + alreadyIn;
@@ -3927,13 +3947,22 @@ function cutLoadMedia() {
         url: convertFileSrc(r.out, "cutvideo"),
         map,
         ready: false,
-        // 鏡頭切點（片段格號 → 時間軸格號），↑↓ 跳、時間軸上畫小刻度
-        shots: (r.cuts || []).map((c) => c + map.offset),
-        wave: r.wave ? convertFileSrc(r.wave, "cutvideo") : "",
+        // 鏡頭切點（片段格號 → 時間軸格號），↑↓ 跳、時間軸上畫小刻度；片段先播，切點和波形隨後補上（cut_marks）
+        shots: [],
+        wave: "",
+        source: r.source || "",
       };
-      if (r.marks_error) logDecision(`[剪輯] 鏡頭切點／波形沒做出來：${cutSelected}　${r.marks_error}`);
       if (cutPlayer === "preview") cutUsePreview();
       renderCutTimeline();
+      const slug = cutSelected;
+      invoke("cut_marks", { clip: r.out })
+        .then((m) => {
+          if (cutPv?.token !== token) return;
+          cutPv.shots = (m.cuts || []).map((c) => c + map.offset);
+          cutPv.wave = m.wave ? convertFileSrc(m.wave, "cutvideo") : "";
+          renderCutTimeline();
+        })
+        .catch((err) => logDecision(`[剪輯] 鏡頭切點／波形沒做出來：${slug}　${err}`));
     })
     .catch((err) => {
       if (cutPv?.token !== token) return;

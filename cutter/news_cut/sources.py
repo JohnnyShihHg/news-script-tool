@@ -17,7 +17,10 @@ LOG_DIR = Path(os.environ.get("APPDATA", "")) / "ebc" / "news-script-tool" / "lo
 TAPE_DIR = os.environ.get("NEWS_CUT_TAPES", "")
 PRELIST_RE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[預列\] 讀 [^：]*：\d+ 則（([^）]*)）")
 # the morning's pre-listed stories: the tool writes them with (X) in front, i.e. not for the web
-WRITE_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[寫入\] 成功：(手動寫入 )?\d+ 則（([^）]*)）")
+# 12/09: also the tool's "[別台寫入]" line -- another PC wrote the story first, this PC only found it in the doc.
+# Without it a story written from the other PC was never cut here.
+WRITE_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(?:寫入\] 成功|別台寫入\] 已在文件、不是這台寫的)："
+                      r"(手動寫入 )?\d+ 則（([^）]*)）")
 
 
 @dataclass
@@ -55,6 +58,22 @@ def write_events(day: date, log_dir: Path = LOG_DIR) -> list[WriteEvent]:
             slug = slug.strip()
             if slug:
                 out.append(WriteEvent(when, slug, bool(m[2])))
+    return out
+
+
+def extra_writes(day: date, root: Path) -> list[WriteEvent]:
+    """Stories to cut that this PC's log never shows written: `root/補剪/YYYYMMDD.txt`, one
+    `HH:MM:SS slug` per line (`#` comments). 12/09: two PCs auto-writing, the other one wrote three 1800
+    stories first, before the tool logged other PCs' writes. Kept apart from the tool's log on purpose."""
+    path = Path(root) / "補剪" / f"{day:%Y%m%d}.txt"
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        parts = line.split("#", 1)[0].split(None, 1)
+        if len(parts) == 2 and re.fullmatch(r"\d\d:\d\d:\d\d", parts[0]):
+            when = datetime.combine(day, datetime.strptime(parts[0], "%H:%M:%S").time())
+            out.append(WriteEvent(when, parts[1].strip(), False))
     return out
 
 

@@ -2581,6 +2581,7 @@ fn main() {
                     apply_window_size!(w, initial_window_size(load_window_size(), screen));
                 }
             }
+            cut::start_alive_beat(app.handle().clone());
             Ok(())
         })
         .register_asynchronous_uri_scheme_protocol("cutvideo", cut::video_protocol)
@@ -2670,6 +2671,7 @@ fn main() {
             cut::cut_watch_start,
             cut::cut_watch_stop,
             cut::cut_check,
+            cut::cut_marks,
             cutter::cut_runtime_status,
             cutter::cut_runtime_install
         ])

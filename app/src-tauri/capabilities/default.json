@@ -65,6 +65,7 @@
     "allow-cut-watch-start",
     "allow-cut-watch-stop",
     "allow-cut-check",
+    "allow-cut-marks",
     "allow-cut-runtime-status",
     "allow-cut-runtime-install"
   ]

@@ -19,7 +19,8 @@ from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .recording import FRAME, NO_WINDOW, format_clock, frame_time, open_range_args
+from .recording import (FRAME, NO_WINDOW, concat_list, format_clock, frame_time, open_range_args,
+                        segments_between)
 from .render import has_nvenc, render, safe_name
 
 HUMAN = "人工"                 # Record.check of a clip cut by hand: never recomputed
@@ -232,6 +233,36 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
                         "-vf", "setpts=PTS-STARTPTS,bwdif=mode=send_frame:parity=tff,scale=960:540", *video, "-g", "1",
                         "-fps_mode", "passthrough", "-af", "asetpts=PTS-STARTPTS",
                         "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(out)],
+                       check=True, creationflags=NO_WINDOW)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return out
+
+
+def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
+    """Same clip as `preview`, cut out of the watch's preview files (proxy.py) without encoding (12/09).
+
+    Those files are 960x540, deinterlaced and every frame a keyframe, so the joiner's `inpoint` lands on the
+    exact frame (`round((a - start) / FRAME)`, as `open_range_args`) and nothing has to be decoded: well
+    under a second instead of 5-9 s. Same frame count; frame 0 is `frame_time(segs, a)`."""
+    if not 0.5 <= b - a <= 600:
+        raise ValueError(f"預覽範圍 {b - a:.1f} 秒不在 0.5～600 秒")
+    chosen = segments_between(proxy_segs, a, b)
+    if not chosen:
+        raise FileNotFoundError(f"沒有預覽檔涵蓋 {format_clock(a)}-{format_clock(b)}")
+    first = round(max(a - chosen[0].start, 0.0) / FRAME)
+    count = max(round((b - a) / FRAME), 1)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="newscut_"))
+    try:
+        listing = work / "copy.ffconcat"
+        # a quarter frame past the frame: the joiner also passes the packet the in-point falls after
+        # (half a frame before, as open_range_args, came out one frame early, 12/09 measured)
+        listing.write_text(concat_list(chosen, first * FRAME + FRAME / 4 if first else 0.0), encoding="utf-8")
+        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+                        "-i", str(listing), "-map", "0:v:0", "-map", "0:a:0", "-frames:v", str(count),
+                        "-t", f"{count * FRAME:.6f}", "-c", "copy", "-avoid_negative_ts", "make_zero",
+                        "-movflags", "+faststart", str(out)],
                        check=True, creationflags=NO_WINDOW)
     finally:
         shutil.rmtree(work, ignore_errors=True)

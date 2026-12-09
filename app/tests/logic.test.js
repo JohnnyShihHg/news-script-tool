@@ -2227,6 +2227,23 @@ test("collab health: white window on another PC (12/09) is told apart: no reply 
   assert.equal(L.collabHealthView({ probe: null, finished: 0 }).text, "協作工具網頁沒有正常開啟：網頁一直沒有載完（開始載入 0 次、載完 0 次｜WebView2 ?）");
 });
 
+test("stories another PC wrote are noted once so the cutter still cuts them (12/09: three 1800 stories missed)", () => {
+  const slugOf = (i) => i.slug;
+  const card = (slug, more = {}) => ({ slug, bucket: "passed", alreadyInDoc: true, ...more });
+  const items = [
+    card("藍調A"), // 別台寫的
+    card("本台B"), // 這台寫的
+    card("待寫C", { alreadyInDoc: false }),
+    card("重播D", { crossDay: true }),
+    card("預列E", { prelisted: true }),
+    card("濾除F", { bucket: "filtered" }),
+    card("記過G"),
+    card("藍調A"), // 同一則兩個版本只記一次
+  ];
+  assert.deepEqual(L.otherWrittenSlugs(items, new Set(["本台B"]), new Set(["記過G"]), slugOf), ["藍調A"]);
+  assert.deepEqual(L.otherWrittenSlugs([], new Set(), new Set(), slugOf), []);
+});
+
 test("collab stuck on a stale local cache (12/09): reset the cache once, only when loaded-but-frozen for 50 s+", () => {
   const stuck = { openedSecs: 60, started: 1, finished: 1, probe: null };
   assert.equal(L.collabShouldResetCache(stuck, false), true, "載完了、60 秒還不回應＝被舊快取卡住");

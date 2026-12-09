@@ -34,8 +34,10 @@ def render(segments: list[Segment], start: float, end: float, bar_png: str, out:
     # setpts before fps (12/08): the read starts half a frame early, so frames sat exactly halfway between
     # output slots and a seam (next file 0.018 frame later) tipped one into the next slot: a repeated frame.
     graph = (f"[0:v:0]bwdif=mode=send_frame:parity=tff,setpts=PTS-STARTPTS,fps={OUTPUT_FPS}[v];"
-             "[1:v]scale=1920:1080,format=rgba[b];"
-             "[v][b]overlay=eof_action=repeat:format=auto,format=yuv420p[o]")
+             # BAR in YUV with alpha, blended in yuv420 (12/09): with an RGBA bar format=auto turned every frame
+             # into RGB and back, 3/4 of the render time (90 s clip: 59 s -> 17 s; bottom strip differs 0.8/255)
+             "[1:v]scale=1920:1080,format=yuva420p[b];"
+             "[v][b]overlay=eof_action=repeat:format=yuv420[o]")
     subprocess.run(
         [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *open_range_args(segments, start, end, work),
          "-i", bar_png, "-filter_complex", graph, "-map", "[o]", "-map", f"0:a:{audio_track}",
