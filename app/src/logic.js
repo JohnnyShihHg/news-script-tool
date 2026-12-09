@@ -1938,14 +1938,19 @@
    * 比對後「已在文件、但不是這台寫的」稿（12/09）：兩台同開自動寫入時，另一台先寫進文件，這台只看到
    * 已在文件、不會記 `[寫入] 成功`；剪輯程式只認這台紀錄裡的寫入，就漏剪了（12/09 三則）。
    * 回這一輪要記一行 `[別台寫入]` 的 slug：輸出區（已播出那些）、已在文件、不是前一天的重播、不是預列、
-   * 這台沒寫過、今天還沒記過。`written`：這台寫過的 slug；`logged`：今天已經記過的 slug。
+   * 這台沒寫過、今天還沒記過。`written`：這台寫過的 slug；`logged`：今天已經記過的 slug；
+   * `prints`：這台今天寫過的內容指紋（writtenPrints，存檔、重開 App 會接回）。
+   * written 只在記憶體：12/09 21:51 重裝 App 重開後，這台 21:37／21:49 才寫的三則被記成別台寫的，
+   * 所以也看內容指紋。
    */
-  function otherWrittenSlugs(items, written, logged, slugOf) {
+  function otherWrittenSlugs(items, written, logged, slugOf, prints = new Set()) {
     const out = [];
     for (const i of items) {
       const slug = slugOf(i);
       if (!slug || !i.alreadyInDoc || i.crossDay || i.prelisted || !isOutputBucket(i.bucket)) continue;
       if (written.has(slug) || logged.has(slug) || out.includes(slug)) continue;
+      const print = contentPrint(i);
+      if (print && prints.has(print)) continue;
       out.push(slug);
     }
     return out;

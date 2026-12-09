@@ -49,15 +49,21 @@ def write_events(day: date, log_dir: Path = LOG_DIR) -> list[WriteEvent]:
     if not path.exists():
         return []
     out = []
+    seen: set[str] = set()
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         m = WRITE_RE.match(line)
         if not m:
             continue
+        other = "[別台寫入]" in line
         when = datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S")
         for slug in m[3].split("、"):
             slug = slug.strip()
-            if slug:
+            # "[別台寫入]" only stands in for a write this log lacks. A slug already written (here or seen
+            # before) is not new: 12/09 21:51, right after the tool was reinstalled and restarted, it listed
+            # three stories it had written itself at 21:37/21:49 and the cutter waited on them a second time.
+            if slug and not (other and slug in seen):
                 out.append(WriteEvent(when, slug, bool(m[2])))
+            seen.add(slug)
     return out
 
 

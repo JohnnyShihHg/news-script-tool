@@ -971,6 +971,10 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     `since` ("HH:MM"): writes before it are left out altogether (the sync run starts at a set time)."""
     root = Path(cfg["output_root"])
     old = load_state(root, day)
+    # every record already in the state file: a run that starts later (since) must not drop the earlier ones
+    # (12/09: restarting the watch at 20:19 with since 20:09 left only the stories written after 20:09;
+    # the cut page lost the rest and hand re-cuts were cut again automatically)
+    on_file = dict(old)
     if redo:                                   # judge again, but never undo a clip cut by hand
         old = {k: v for k, v in old.items() if v.get("check") == HUMAN}
     # yesterday's writes, from the tool's own log (the cutter's state of yesterday may not exist)
@@ -1149,9 +1153,18 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         for r in recs.values():
             log(f"[測試] {r.slug} {r.status} {r.start_clock}-{r.end_clock} {r.reason} {'；'.join(r.notes)}")
         return recs
-    save_state(root, day, recs)
-    write_report(root, day, recs)
+    kept = keep_unjudged(on_file, recs)
+    save_state(root, day, kept)
+    write_report(root, day, kept)
     return recs
+
+
+def keep_unjudged(on_file: dict[str, dict], recs: dict[str, Record]) -> dict[str, Record]:
+    """What to save: this round's records, plus the ones on file it did not judge (written before `since`).
+    Only for saving: the watch's "still waiting" list stays this round's."""
+    out = {k: Record(**v) for k, v in on_file.items() if k not in recs}
+    out.update(recs)
+    return out
 
 
 # ---------------------------------------------------------------- report

@@ -2310,7 +2310,7 @@ function noteOtherWritten(targets) {
     otherWrittenLogged.day = compareDay;
     otherWrittenLogged.slugs.clear();
   }
-  const slugs = otherWrittenSlugs(targets, writtenSlugs, otherWrittenLogged.slugs, slugOf);
+  const slugs = otherWrittenSlugs(targets, writtenSlugs, otherWrittenLogged.slugs, slugOf, writtenPrints);
   if (!slugs.length) return;
   slugs.forEach((s) => otherWrittenLogged.slugs.add(s));
   logDecision(`[別台寫入] 已在文件、不是這台寫的：${slugs.length} 則（${slugs.join("、")}）`);

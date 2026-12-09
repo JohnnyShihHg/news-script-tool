@@ -2244,6 +2244,20 @@ test("stories another PC wrote are noted once so the cutter still cuts them (12/
   assert.deepEqual(L.otherWrittenSlugs([], new Set(), new Set(), slugOf), []);
 });
 
+test("after the App restarts, its own writes are known by content print, not noted as another PC's (12/09 21:51)", () => {
+  const slugOf = (i) => i.dto.Passed.slug;
+  const story = (slug, body) => ({
+    kind: "Passed", dto: { Passed: { slug } }, title: `${slug}標題`, body,
+    inews: { show: "2000", key: `k-${slug}` }, bucket: "passed", alreadyInDoc: true,
+  });
+  const mine = story("合成自寫2100", "合成內文：這台寫的。");
+  const theirs = story("合成他寫2100", "合成內文：另一台寫的。");
+  const prints = new Set([L.contentPrint(mine)]);
+  // 重開後 writtenSlugs 是空的；只靠存檔接回的內容指紋認出自己寫的
+  assert.deepEqual(L.otherWrittenSlugs([mine, theirs], new Set(), new Set(), slugOf, prints), ["合成他寫2100"]);
+  assert.deepEqual(L.otherWrittenSlugs([mine], new Set(), new Set(), slugOf), ["合成自寫2100"], "沒給指紋就照舊");
+});
+
 test("collab stuck on a stale local cache (12/09): reset the cache once, only when loaded-but-frozen for 50 s+", () => {
   const stuck = { openedSecs: 60, started: 1, finished: 1, probe: null };
   assert.equal(L.collabShouldResetCache(stuck, false), true, "載完了、60 秒還不回應＝被舊快取卡住");
