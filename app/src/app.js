@@ -3675,7 +3675,7 @@ async function cutPrepareStart() {
       return false;
     }
     if (step === "download") {
-      if (!window.confirm("這台第一次用自動剪輯，要先下載剪輯元件（Python、ffmpeg，約 70 MB，只要一次；裝在 App 自己的資料夾，不動系統）。現在下載？")) return false;
+      if (!window.confirm("這台第一次用自動剪輯，要先下載剪輯元件（Python、ffmpeg，約 80 MB，只要一次；裝在 App 自己的資料夾，不動系統）。現在下載？")) return false;
       const stop = await listen("cut-runtime-progress", (e) => {
         el("cutWatchText").textContent = cutRuntimeProgressText(e.payload);
       });

@@ -1,6 +1,6 @@
 //! 剪輯程式（news_cut）怎麼跑（0.4.3，12/09 使用者決定）：
 //! - 剪輯程式本身（`cutter\news_cut`，約 0.6 MB）跟著 App 安裝、一起更新。
-//! - 剪輯元件（精簡版 Python＋Pillow＋ffmpeg，約 70 MB）不放進安裝檔：大部分電腦不剪片。
+//! - 剪輯元件（精簡版 Python＋Pillow＋ffmpeg，約 80 MB）不放進安裝檔：大部分電腦不剪片。
 //!   要用的那台在剪輯頁按一次「下載剪輯元件」，從本專案 GitHub Release 下載到 App 自己的資料夾
 //!   （`%LOCALAPPDATA%\tw.ebc.news-script-tool\cutter-runtime\<版本>`），檢查 SHA-256 後解壓。
 //!   不裝系統版 Python、不動 PATH。
@@ -18,7 +18,7 @@ pub const RUNTIME_VERSION: &str = "1";
 const RUNTIME_URL: &str =
     "https://github.com/JohnnyShihHg/news-script-tool/releases/download/cutter-runtime-1/cutter-runtime-1.zip";
 /// 下載的壓縮檔一定要是這個 SHA-256（小寫 hex）。空字串＝這一版還沒有元件可下載。
-const RUNTIME_SHA256: &str = "";
+const RUNTIME_SHA256: &str = "b7155335c34d394f78aeaf4a8c63ed67731153651b6807e795a613351399729a";
 
 /// 剪輯程式這次要怎麼叫。
 pub struct Cutter {
@@ -27,7 +27,7 @@ pub struct Cutter {
     pub env: Vec<(&'static str, String)>,
 }
 
-pub const RUNTIME_MISSING: &str = "這台還沒有剪輯元件：請到剪輯頁按「下載剪輯元件」（約 70 MB，只要一次）";
+pub const RUNTIME_MISSING: &str = "這台還沒有剪輯元件：請到剪輯頁按「下載剪輯元件」（約 80 MB，只要一次）";
 
 fn runtime_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
