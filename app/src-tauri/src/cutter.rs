@@ -250,10 +250,12 @@ fn verify_and_extract(zip: &Path, rt: &Path) -> Result<(), String> {
 }
 
 /// 用 Windows 內建的 Get-FileHash 算 SHA-256（不為了這個加套件）。
+/// 路徑用環境變數帶：-Command 後面多給的參數不會變成 $args，會被接在指令後面當程式碼解析
+/// （0.4.5 別台下載剪輯元件時「運算式或陳述式中有未預期的 '…zip.part' 語彙基元」）。
 fn sha256_of(path: &Path) -> Result<String, String> {
     let out = hidden("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-FileHash -Algorithm SHA256 -LiteralPath $args[0]).Hash"])
-        .arg(path)
+        .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-FileHash -Algorithm SHA256 -LiteralPath $env:NST_HASH_PATH).Hash"])
+        .env("NST_HASH_PATH", path)
         .output()
         .map_err(|e| format!("檢查剪輯元件失敗：{e}"))?;
     let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -293,6 +295,18 @@ mod tests {
         // 自己指定的（這台的完整路徑、py）照用，不需要元件
         assert_eq!(pick_python(r"C:\Py\python.exe", None).unwrap(), Path::new(r"C:\Py\python.exe"));
         assert_eq!(pick_python("py", None).unwrap(), Path::new("py"));
+    }
+
+    #[test]
+    fn sha256_of_reads_the_file_even_with_spaces_and_dots_in_the_path() {
+        // 0.4.5：路徑被當成 PowerShell 程式碼解析，別台下載剪輯元件一律失敗
+        let dir = std::env::temp_dir().join(format!("nst cutter hash {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cutter-runtime-1.zip.part");
+        std::fs::write(&file, b"abc").unwrap();
+        let hash = sha256_of(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(hash.unwrap(), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
     }
 
     #[test]
