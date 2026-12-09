@@ -28,6 +28,7 @@
     "allow-open-collab-window",
     "allow-compare-with-collab-doc",
     "allow-diagnose-collab-bridge",
+    "allow-collab-health",
     "allow-export-collab-text",
     "allow-append-to-collab-doc-checked",
     "allow-compare-evening",
@@ -58,6 +59,9 @@
     "allow-cut-reveal",
     "allow-cut-request",
     "allow-cut-preview",
-    "allow-cut-thumbs"
+    "allow-cut-thumbs",
+    "allow-cut-watch-status",
+    "allow-cut-watch-start",
+    "allow-cut-watch-stop"
   ]
 }

@@ -1654,13 +1654,43 @@
     if (!rec || !Number.isFinite(rec.start) || !Number.isFinite(rec.end) || rec.end <= rec.start) return null;
     const frames = Math.max(Math.round((rec.end - rec.start) / CUT_FRAME), 1);
     const outF = frames - 1;
-    return { origin: rec.start, baseIn: 0, baseOut: outF, inF: 0, outF, extra, view: cutView(0, outF, extra), head: 0, sel: "" };
+    const view = cutView(0, outF, extra);
+    return { origin: rec.start, baseIn: 0, baseOut: outF, inF: 0, outF, extra, view, zoom: view, head: 0, sel: "" };
   }
 
-  /** 「擴大範圍」：顯示範圍前後各多 30 秒，起訖不動。 */
+  /** 「擴大範圍」：顯示範圍前後各多 30 秒，起訖不動，縮放回到看全部。 */
   function cutWiden(edit) {
     const extra = edit.extra + 1;
-    return { ...edit, extra, view: cutView(edit.baseIn, edit.baseOut, extra) };
+    const view = cutView(edit.baseIn, edit.baseOut, extra);
+    return { ...edit, extra, view, zoom: view };
+  }
+
+  /** 時間軸最少顯示幾格（放到最大約 3 秒）。 */
+  const CUT_ZOOM_MIN = 90;
+
+  /**
+   * 縮放（Ctrl＋滾輪）：時間軸只畫 zoom 這一段（在 view 裡面）。factor < 1 放大、> 1 縮小，
+   * anchor 那一格（滑鼠所在）留在畫面上同一個位置。
+   */
+  function cutZoom(edit, factor, anchor) {
+    const { view, zoom } = edit;
+    const full = view.b - view.a + 1;
+    const n = zoom.b - zoom.a + 1;
+    const m = Math.min(Math.max(Math.round(n * factor), CUT_ZOOM_MIN), full);
+    const at = Math.min(Math.max(anchor, zoom.a), zoom.b);
+    const a = Math.round(at - ((at - zoom.a) / n) * m);
+    return { ...edit, zoom: cutClampWindow(view, a, m) };
+  }
+
+  /** 平移（滾輪）：時間軸往左右移 d 格，不超出 view。 */
+  function cutPan(edit, d) {
+    const n = edit.zoom.b - edit.zoom.a + 1;
+    return { ...edit, zoom: cutClampWindow(edit.view, edit.zoom.a + Math.round(d), n) };
+  }
+
+  function cutClampWindow(view, a, n) {
+    const start = Math.min(Math.max(a, view.a), view.b - n + 1);
+    return { a: start, b: start + n - 1 };
   }
 
   /**
@@ -1681,7 +1711,34 @@
 
   /** 播放頭移到第 f 格（限制在顯示範圍內）。 */
   function cutSetHead(edit, f) {
-    return { ...edit, head: Math.min(Math.max(Math.round(f), edit.view.a), edit.view.b) };
+    const head = Math.min(Math.max(Math.round(f), edit.view.a), edit.view.b);
+    // 播放頭跑出放大的那一段：畫面跟過去，播放頭停在離邊緣 10% 的地方。
+    const zoom = edit.zoom || edit.view;
+    const n = zoom.b - zoom.a + 1;
+    const margin = Math.floor(n * 0.1);
+    let next = zoom;
+    if (head < zoom.a) next = cutClampWindow(edit.view, head - margin, n);
+    else if (head > zoom.b) next = cutClampWindow(edit.view, head - n + 1 + margin, n);
+    return { ...edit, head, zoom: next };
+  }
+
+  /**
+   * ↑ ↓：播放頭跳到上一個／下一個切點（起點、終點、鏡頭切換）。points 是時間軸格號；沒有就不動。
+   */
+  function cutJump(edit, points, dir) {
+    const sorted = [...new Set([edit.inF, edit.outF, ...(points || [])])].sort((x, y) => x - y);
+    const target = dir > 0 ? sorted.find((p) => p > edit.head) : [...sorted].reverse().find((p) => p < edit.head);
+    return target === undefined ? edit : cutSetHead(edit, target);
+  }
+
+  /** 剪輯軟體的時碼 "HH:MM:SS:FF"（FF＝這一秒裡第幾格，0～29）。負數（前一天）前面加「-」。 */
+  function cutTimecode(sec) {
+    if (!Number.isFinite(sec)) return "";
+    const day = ((sec % 86400) + 86400) % 86400;
+    const whole = Math.floor(day + 1e-6);
+    const ff = Math.min(Math.floor((day - whole + 1e-6) / CUT_FRAME), 29);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${sec < 0 ? "-" : ""}${p(Math.floor(whole / 3600))}:${p(Math.floor(whole / 60) % 60)}:${p(whole % 60)}:${p(ff)}`;
   }
 
   /**
@@ -1689,8 +1746,10 @@
    * action＝"play"（空白）、"" 或 null（不是剪輯鍵，交給瀏覽器）。
    * ← →：有選中端點就移那一端，沒有就移播放頭；Shift 一次 30 格（約 1 秒）。
    */
-  function cutKey(edit, key, shift) {
+  function cutKey(edit, key, shift, points) {
     const step = shift ? 30 : 1;
+    if (key === "ArrowUp") return { edit: cutJump(edit, points, -1), action: "" };
+    if (key === "ArrowDown") return { edit: cutJump(edit, points, 1), action: "" };
     if (key === "ArrowLeft" || key === "ArrowRight") {
       const d = key === "ArrowLeft" ? -step : step;
       if (edit.sel === "in") return { edit: cutSetHead(cutSetEdge(edit, "in", edit.inF + d), edit.inF + d), action: "" };
@@ -1717,16 +1776,20 @@
   }
 
   /** 尺規刻度：依範圍長度每 5／10／30／60／120 秒一個，落在整秒上。回 [{pos, label}]。 */
-  function cutTicks(edit) {
-    const { a, b } = edit.view;
+  function cutTicks(edit, widthPx = 450) {
+    const { a, b } = edit.zoom || edit.view;
     const t0 = edit.origin + a * CUT_FRAME;
     const t1 = edit.origin + (b + 1) * CUT_FRAME;
     const span = t1 - t0;
-    // 每格標籤寬約 60 px，右欄約 450 px：最多 8 個刻度才不會擠在一起（12/08 實看）。
-    const step = span <= 40 ? 5 : span <= 80 ? 10 : span <= 240 ? 30 : span <= 480 ? 60 : 120;
+    // 標籤約 70 px 寬，間隔至少這麼寬才不擠（12/08 實看）；大刻度之間再分 5 或 2 個小刻度。
+    const most = Math.max(Math.floor(widthPx / 90), 2);
+    const steps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+    const step = steps.find((s) => span / s <= most) || 600;
+    const minor = step % 5 === 0 ? step / 5 : step / 2;
     const ticks = [];
-    for (let t = Math.ceil(t0 / step) * step; t < t1; t += step) {
-      ticks.push({ pos: (t - t0) / span, label: cutClockText(t, false) });
+    for (let t = Math.ceil(t0 / minor) * minor; t < t1; t += minor) {
+      const major = Math.abs(t / step - Math.round(t / step)) < 1e-6;
+      ticks.push({ pos: (t - t0) / span, label: major ? cutClockText(t, false) : "", major });
     }
     return ticks;
   }
@@ -1793,7 +1856,55 @@
     return { kind: fc && fc.result !== "對上" ? "error" : "ok", text: `已換新片${when ? `（${when}）` : ""}${check}` };
   }
 
+  /**
+   * 自動剪輯監看的狀態列（cut_watch_status 的結果）→ {kind, text, button, action}。
+   * kind：on／stopping／off／lost／error；action：按鈕要做 "start"／"stop"／""（不能按）。
+   * starting＝剛按啟動、狀態檔還沒出現（最多等 30 秒）。
+   */
+  function cutWatchView(w, starting) {
+    if (!w || w.error) return { kind: "error", text: `自動剪輯：讀不到狀態${w && w.error ? `（${w.error}）` : ""}`, button: "啟動", action: "" };
+    const st = w.status || {};
+    const span = st.from || st.until ? `（${st.from || "?"}–${st.until || "不限"}）` : "";
+    if (w.stopping) return { kind: "stopping", text: "自動剪輯：停止中，這一輪做完就停", button: "停止中…", action: "" };
+    if (w.running) {
+      const round = st.round ? `，上一輪 ${st.round}` : "";
+      return { kind: "on", text: `自動剪輯：運作中${span}${round}`, button: "停止", action: "stop" };
+    }
+    if (starting) return { kind: "stopping", text: "自動剪輯：啟動中…", button: "啟動中…", action: "" };
+    if (w.lost) return { kind: "lost", text: "自動剪輯：沒在跑（上次沒有正常結束，可能當掉或被關掉）", button: "啟動", action: "start" };
+    const ended = st.ended ? `，${String(st.ended).slice(5, 16)}` : "";
+    const why = st.reason ? `：${st.reason}` : "";
+    return { kind: "off", text: `自動剪輯：已停止${why}${ended}`, button: "啟動", action: "start" };
+  }
+
+  /**
+   * 協作視窗健康檢查（collab_health 的結果）→ {ok, kind, text}（v0.4.2）。
+   * kind：ok／noreply（頁面腳本沒回應）／blank（載完但空白）／noeditor（有內容沒編輯器，多半要登入）／error。
+   * 12/09 別台電腦協作視窗一片白、Edge 卻打得開小幫手；這裡把看得到的都寫進一行，方便從紀錄判斷。
+   */
+  function collabHealthView(h) {
+    if (!h) return { ok: false, kind: "error", text: "協作工具檢查失敗" };
+    const secs = h.openedSecs != null ? `開了 ${h.openedSecs} 秒` : "";
+    const loads = `開始載入 ${h.started ?? 0} 次、載完 ${h.finished ?? 0} 次`;
+    const env = `（${[secs, loads, `WebView2 ${h.webview || "?"}`].filter(Boolean).join("｜")}）`;
+    const p = h.probe;
+    if (!p) {
+      const why = !h.finished
+        ? "網頁一直沒有載完"
+        : (h.started ?? 0) > 3
+          ? "網頁一直重新載入"
+          : "網頁載完了，但頁面上的腳本沒有回應";
+      return { ok: false, kind: "noreply", text: `協作工具網頁沒有正常開啟：${why}${env}` };
+    }
+    if (p.error) return { ok: false, kind: "error", text: `協作工具檢查時出錯：${p.error}${env}` };
+    if (p.editor) return { ok: true, kind: "ok", text: `協作工具網頁正常${env}` };
+    if (!p.text) return { ok: false, kind: "blank", text: `協作工具網頁是空白的（狀態 ${p.ready || "?"}）${env}` };
+    return { ok: false, kind: "noeditor", text: `協作工具網頁開了，但找不到編輯區（可能要先登入）${env}` };
+  }
+
   return {
+    collabHealthView,
+    cutWatchView,
     CUT_FRAME,
     CUT_MIN_FRAMES,
     CUT_MAX_FRAMES,
@@ -1801,6 +1912,10 @@
     cutView,
     cutEditFor,
     cutWiden,
+    cutZoom,
+    cutPan,
+    cutJump,
+    cutTimecode,
     cutSetEdge,
     cutSetHead,
     cutKey,

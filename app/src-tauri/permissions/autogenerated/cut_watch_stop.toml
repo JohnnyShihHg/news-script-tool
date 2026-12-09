@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cut-watch-stop"
+description = "Enables the cut_watch_stop command without any pre-configured scope."
+commands.allow = ["cut_watch_stop"]
+
+[[permission]]
+identifier = "deny-cut-watch-stop"
+description = "Denies the cut_watch_stop command without any pre-configured scope."
+commands.deny = ["cut_watch_stop"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cut-watch-status"
+description = "Enables the cut_watch_status command without any pre-configured scope."
+commands.allow = ["cut_watch_status"]
+
+[[permission]]
+identifier = "deny-cut-watch-status"
+description = "Denies the cut_watch_status command without any pre-configured scope."
+commands.deny = ["cut_watch_status"]

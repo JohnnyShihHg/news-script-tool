@@ -1067,73 +1067,231 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 .cut-kv span { overflow-wrap: anywhere; }
 .cut-notes { margin: 10px 0 0; padding-left: 1.2em; color: var(--muted); font-size: var(--fs-s); }
 
-/* 時間軸（§4.4）：尺規、BAR、縮圖條三列；藍框＝剪輯範圍，紅線＝播放頭 */
-.cut-player-switch { display: flex; align-items: center; gap: 6px; margin: 8px 0 4px; }
-.cut-player-switch button.active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
-.cut-tl {
-  position: relative;
-  height: 108px;
-  margin-top: 4px;
-  background: var(--subtle);
-  border: 1px solid var(--border);
-  border-radius: 4px;
+/* 剪輯器（§4.4，0.4.2 改版）：像達芬奇／剪映，深色監看＋走帶列＋時間軸。主題不影響這一塊。 */
+.cut-editor {
+  --ed-bg: #16171a;
+  --ed-panel: #1e2024;
+  --ed-line: #2c2f35;
+  --ed-text: #d7dade;
+  --ed-dim: #868b94;
+  --ed-clip: #1f8f86;
+  --ed-clip-hi: #33c2b5;
+  --ed-trim: #f5c542;
+  background: var(--ed-bg);
+  color: var(--ed-text);
+  border-radius: 8px;
   overflow: hidden;
-  user-select: none;
-  touch-action: none;
+  margin-bottom: 10px;
+}
+.cut-monitor { position: relative; background: #000; }
+.cut-editor .cut-video { border-radius: 0; cursor: pointer; }
+.cut-monitor-src {
+  position: absolute;
+  left: 10px;
+  top: 8px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #e8e8e8;
+  font-size: 11px;
+  pointer-events: none;
+}
+.cut-transport {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  background: var(--ed-panel);
+  border-bottom: 1px solid var(--ed-line);
+  font-size: 12px;
+  min-height: 34px;
+  flex-wrap: wrap;
+}
+.cut-seg { display: inline-flex; background: var(--ed-bg); border-radius: 6px; padding: 2px; }
+.cut-seg button {
+  border: 0;
+  background: transparent;
+  color: var(--ed-dim);
+  padding: 3px 10px;
+  border-radius: 4px;
+  font-size: 12px;
   cursor: pointer;
 }
-.cut-tl:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.cut-tl-ruler { position: absolute; left: 0; right: 0; top: 0; height: 20px; border-bottom: 1px solid var(--border); }
-.cut-tl-tick {
-  position: absolute;
-  top: 0;
-  height: 20px;
-  padding-left: 3px;
-  border-left: 1px solid var(--muted);
-  font-size: 11px;
-  line-height: 20px;
-  color: var(--muted);
-  white-space: nowrap;
+.cut-seg button.active { background: #3a3d44; color: #fff; }
+.cut-play {
+  width: 30px;
+  height: 26px;
+  border: 0;
+  border-radius: 5px;
+  background: #3a3d44;
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.cut-play:hover { background: #4a4e57; }
+.cut-tc {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 17px;
+  letter-spacing: 0.5px;
+  color: #fff;
   font-variant-numeric: tabular-nums;
 }
-.cut-tl-bar { position: absolute; left: 0; right: 0; top: 21px; height: 16px; }
-.cut-tl-barfill {
-  position: absolute;
-  top: 2px;
-  bottom: 2px;
-  background: var(--warn);
-  color: #fff;
-  font-size: 10px;
-  line-height: 12px;
-  padding-left: 4px;
-  border-radius: 2px;
+.cut-io { display: inline-flex; gap: 12px; font-family: Consolas, "Cascadia Mono", monospace; color: var(--ed-text); }
+.cut-io small { color: var(--ed-dim); margin-right: 4px; font-family: inherit; font-size: 10px; }
+.cut-io.cut-edited span:not(.cut-io-flag) { color: var(--ed-trim); }
+.cut-io-flag { color: var(--ed-trim); font-family: inherit; }
+.cut-frame-note { margin-left: auto; color: var(--ed-dim); }
+
+.cut-tl {
+  position: relative;
+  height: 132px;
+  background: var(--ed-bg);
+  user-select: none;
+  touch-action: none;
+  cursor: text;
   overflow: hidden;
+  outline: none;
 }
-.cut-tl-strip { position: absolute; left: 0; right: 0; top: 38px; bottom: 0; background: #000; }
+.cut-tl.over-edge, .cut-tl.dragging.over-edge { cursor: ew-resize; }
+.cut-tl-ruler {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 24px;
+  background: var(--ed-panel);
+  border-bottom: 1px solid var(--ed-line);
+  cursor: pointer;
+}
+.cut-tl-tick {
+  position: absolute;
+  bottom: 0;
+  height: 5px;
+  border-left: 1px solid #4a4e57;
+  pointer-events: none;
+}
+.cut-tl-tick.major {
+  height: 24px;
+  border-left-color: #6b7079;
+  padding-left: 4px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--ed-dim);
+  white-space: nowrap;
+  font-family: Consolas, "Cascadia Mono", monospace;
+}
+.cut-tl-track { position: absolute; left: 0; right: 0; top: 32px; bottom: 8px; }
+.cut-tl-strip { position: absolute; left: 0; right: 0; top: 18px; height: 54px; background: #0c0d0f; overflow: hidden; }
 .cut-tl-strip img { position: absolute; top: 0; height: 100%; object-fit: cover; pointer-events: none; }
-.cut-tl-wait { position: absolute; left: 8px; top: 24px; color: #bbb; font-size: var(--fs-s); }
-.cut-tl-dim { position: absolute; top: 38px; bottom: 0; background: rgba(0, 0, 0, 0.6); pointer-events: none; }
+.cut-tl-wave { position: absolute; left: 0; right: 0; top: 74px; bottom: 0; background: #101a19; overflow: hidden; }
+.cut-tl-wave img { position: absolute; top: 0; height: 100%; object-fit: fill; pointer-events: none; opacity: 0.9; }
+.cut-tl-wait { position: absolute; left: 10px; top: 18px; color: var(--ed-dim); font-size: 12px; }
+.cut-tl-dim { position: absolute; top: 18px; bottom: 0; background: rgba(10, 11, 13, 0.72); pointer-events: none; }
 .cut-tl-dim.left { left: 0; }
 .cut-tl-dim.right { right: 0; }
-.cut-tl-range {
+/* 片段：上面一條標籤（BAR＋slug＋長度），外框圓角；兩端把手 */
+.cut-tl-clip {
   position: absolute;
-  top: 38px;
+  top: 0;
   bottom: 0;
-  border: 2px solid #3b82f6;
-  border-radius: 2px;
+  border: 2px solid var(--ed-clip);
+  border-radius: 6px;
   pointer-events: none;
   box-sizing: border-box;
 }
-.cut-tl-h { position: absolute; top: -2px; bottom: -2px; width: 6px; background: #3b82f6; }
-.cut-tl-h.in { left: -2px; }
-.cut-tl-h.out { right: -2px; }
-.cut-tl-range.sel-in .cut-tl-h.in,
-.cut-tl-range.sel-out .cut-tl-h.out { background: #fbbf24; width: 8px; }
-.cut-tl-head { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #ef4444; pointer-events: none; }
-.cut-tl-info { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; font-size: var(--fs-s); }
+.cut-tl-label {
+  height: 16px;
+  background: var(--ed-clip);
+  color: #e9fffc;
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cut-tl-bar {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.25);
+  font-size: 9px;
+  letter-spacing: 0.5px;
+}
+.cut-tl-h {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 10px;
+  background: var(--ed-clip);
+}
+.cut-tl-h::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  width: 2px;
+  height: 18px;
+  margin-top: -9px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.8);
+}
+.cut-tl-h.in { left: -2px; border-radius: 6px 0 0 6px; }
+.cut-tl-h.out { right: -2px; border-radius: 0 6px 6px 0; }
+.cut-tl:hover .cut-tl-clip, .cut-tl:focus .cut-tl-clip { border-color: var(--ed-clip-hi); }
+.cut-tl:hover .cut-tl-h, .cut-tl:focus .cut-tl-h, .cut-tl:hover .cut-tl-label, .cut-tl:focus .cut-tl-label { background: var(--ed-clip-hi); }
+.cut-tl-clip.sel-in .cut-tl-h.in, .cut-tl-clip.sel-out .cut-tl-h.out { background: var(--ed-trim); }
+.cut-tl-clip.sel-in { border-left-color: var(--ed-trim); }
+.cut-tl-clip.sel-out { border-right-color: var(--ed-trim); }
+/* 鏡頭切點：膠捲上方的小三角 */
+.cut-tl-shots { position: absolute; left: 0; right: 0; top: 18px; height: 54px; pointer-events: none; }
+.cut-tl-shots span {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  height: 100%;
+  background: rgba(255, 255, 255, 0.35);
+}
+.cut-tl-shots span::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 0;
+  border: 4px solid transparent;
+  border-top-color: #fff;
+}
+/* 播放頭：白線，尺規上一個圓角把手 */
+.cut-tl-head { position: absolute; top: 0; bottom: 0; width: 0; pointer-events: none; }
+.cut-tl-head::before { content: ""; position: absolute; left: -1px; top: 14px; bottom: 0; width: 2px; background: #fff; }
+.cut-tl-head span {
+  position: absolute;
+  left: -6px;
+  top: 2px;
+  width: 12px;
+  height: 14px;
+  background: #fff;
+  border-radius: 3px 3px 6px 6px;
+}
+.cut-hint {
+  padding: 5px 10px 7px;
+  background: var(--ed-panel);
+  border-top: 1px solid var(--ed-line);
+  color: var(--ed-dim);
+  font-size: 11px;
+}
 .cut-edited, .cut-edited b { color: var(--warn); }
 .cut-request-note { margin: 0 0 10px; padding: 6px 10px; border-radius: 4px; font-size: var(--fs-s); }
 .cut-req-waiting { background: var(--info-bg); color: var(--accent); }
 .cut-req-stale { background: var(--warn-bg); color: var(--warn); }
 .cut-req-ok { background: var(--ok-bg); color: var(--ok); }
 .cut-req-error { background: var(--danger-bg); color: var(--danger); }
+
+/* 自動剪輯監看開關（剪輯頁工具列） */
+.cut-watch { display: inline-flex; align-items: center; gap: 8px; margin-right: 10px; font-size: 12px; }
+.cut-watch-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+.cut-watch-on .cut-watch-dot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+.cut-watch-stopping .cut-watch-dot { background: var(--warn); }
+.cut-watch-lost .cut-watch-dot, .cut-watch-error .cut-watch-dot { background: var(--danger); }
+.cut-watch-lost, .cut-watch-error { color: var(--danger); }
+#cutWatchText { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

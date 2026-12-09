@@ -102,12 +102,17 @@ const {
   cutPos,
   cutTicks,
   cutTimeOf,
+  cutZoom,
+  cutPan,
+  cutTimecode,
   cutEdited,
   cutRequestOf,
   cutPreviewMap,
   cutSeekTime,
   cutFrameOfMedia,
   cutRequestState,
+  cutWatchView,
+  collabHealthView,
 } = window.AppLogic;
 
 /** @type {Array<{dto: any, id: string, included: boolean, title: string, body: string, keywords: string, keywordStatus: string, keywordError: string}>} */
@@ -2218,11 +2223,47 @@ async function startupActions(ui) {
 
 async function openCollab(status = el("compareStatus")) {
   try {
-    await invoke("open_collab_window");
+    const created = await invoke("open_collab_window");
+    // 新開的視窗：20 秒後看網頁有沒有真的載進來（v0.4.2，判斷在 logic.js collabHealthView）
+    if (created) scheduleCollabHealth(0);
   } catch (err) {
     status.textContent = `⚠ 開啟協作工具視窗失敗：${err}`;
     status.className = "compare-status error";
   }
+}
+
+/** 開協作視窗後第幾秒檢查：20 秒一次，還不正常再 60 秒、180 秒各看一次（慢的網路也等得到）。 */
+const COLLAB_HEALTH_DELAYS = [20, 60, 180];
+let collabHealthTimer = 0;
+
+function scheduleCollabHealth(step) {
+  clearTimeout(collabHealthTimer);
+  if (step >= COLLAB_HEALTH_DELAYS.length) return;
+  const wait = COLLAB_HEALTH_DELAYS[step] - (step ? COLLAB_HEALTH_DELAYS[step - 1] : 0);
+  collabHealthTimer = setTimeout(() => checkCollabHealth(step), wait * 1000);
+}
+
+async function checkCollabHealth(step) {
+  let h;
+  try {
+    h = await invoke("collab_health");
+  } catch (err) {
+    logDecision(`[協作] 協作工具檢查沒做成：${err}`);
+    scheduleCollabHealth(step + 1);
+    return;
+  }
+  const v = collabHealthView(h);
+  if (v.ok) {
+    // 前面報過不正常、後來好了：也記一行，看紀錄才知道是慢不是壞
+    if (step > 0) logDecision(`[協作] ${v.text}`);
+    return;
+  }
+  logDecision(`[協作] ${v.text}`);
+  const status = el("compareStatus");
+  status.classList.remove("hidden");
+  status.className = "compare-status error";
+  status.textContent = `⚠ ${v.text}。可以關掉協作工具視窗再按「開啟協作工具」重開；一直這樣請把決策紀錄給負責人看。`;
+  scheduleCollabHealth(step + 1);
 }
 
 async function compareWithCollabDoc({ silent = false } = {}) {
@@ -3512,7 +3553,7 @@ function cutOnShow(visible) {
 function cutScheduleReload() {
   if (cutTimer) clearTimeout(cutTimer);
   if (viewMode !== "cut") return;
-  const wait = cutDay.pending.length ? CUT_RELOAD_PENDING_MS : CUT_RELOAD_MS;
+  const wait = cutDay.pending.length || cutWatchBusy() ? CUT_RELOAD_PENDING_MS : CUT_RELOAD_MS;
   cutTimer = setTimeout(() => {
     if (document.hidden) cutScheduleReload();
     else loadCutDay();
@@ -3544,8 +3585,59 @@ async function loadCutDay() {
     cutLoading = false;
   }
   renderCut();
+  await loadCutWatch();
   cutScheduleReload();
 }
+
+// --- 自動剪輯監看的開關（判斷在 logic.js cutWatchView）------------------------------------
+let cutWatch = null;
+/** 按了啟動、狀態檔還沒出現：這時間之前都顯示「啟動中」。 */
+let cutWatchStartingUntil = 0;
+
+async function loadCutWatch() {
+  try {
+    cutWatch = await invoke("cut_watch_status");
+  } catch (err) {
+    cutWatch = { error: String(err) };
+  }
+  renderCutWatch();
+}
+
+function cutWatchBusy() {
+  return !!(cutWatch?.stopping || (Date.now() < cutWatchStartingUntil && !cutWatch?.running));
+}
+
+function renderCutWatch() {
+  const v = cutWatchView(cutWatch, Date.now() < cutWatchStartingUntil);
+  el("cutWatch").className = `cut-watch cut-watch-${v.kind}`;
+  el("cutWatchText").textContent = v.text;
+  const btn = el("cutWatchBtn");
+  btn.textContent = v.button;
+  btn.disabled = !v.action;
+  btn.dataset.action = v.action;
+  btn.classList.toggle("primary", v.action === "start");
+}
+
+el("cutWatchBtn").addEventListener("click", async () => {
+  const action = el("cutWatchBtn").dataset.action;
+  if (!action) return;
+  if (action === "stop" && !window.confirm("停止自動剪輯？正在做的這一輪會做完才停，之後不會再自動出片。")) return;
+  try {
+    if (action === "start") {
+      await invoke("cut_watch_start");
+      cutWatchStartingUntil = Date.now() + 30000;
+      logDecision("[剪輯] 從剪輯頁啟動自動剪輯");
+    } else {
+      await invoke("cut_watch_stop");
+      logDecision("[剪輯] 從剪輯頁停止自動剪輯（這一輪做完才停）");
+    }
+  } catch (err) {
+    cutMsg(`⚠ ${action === "start" ? "啟動" : "停止"}自動剪輯失敗：${err}`, "error");
+    logDecision(`[剪輯] ${action === "start" ? "啟動" : "停止"}自動剪輯失敗：${err}`);
+  }
+  await loadCutWatch();
+  cutScheduleReload();
+});
 
 /** 重剪結果回來（done\ 多了新的結果檔）記一行決策紀錄。第一次讀（開頁）不記，那些是舊的。 */
 let cutResultsSeen = null;
@@ -3625,30 +3717,47 @@ function renderCutDetail() {
     cutShownFrame = null;
     if (cutEdit) cutLoadMedia();
   }
-  const timeline = cutEdit
-    ? `<div class="cut-player-switch">
-        <button id="cutShowProductBtn" class="small">成品</button>
-        <button id="cutShowPreviewBtn" class="small">ch04 預覽</button>
-        <span id="cutFrameNote" class="muted"></span>
-      </div>
-      <div id="cutTl" class="cut-tl" tabindex="0" title="點或拖：移播放頭；拖藍框兩端：改起點／終點。← → 一格、Shift 一秒、I／O 設起訖、空白播放">
-        <div class="cut-tl-ruler" id="cutTlRuler"></div>
-        <div class="cut-tl-bar"><div class="cut-tl-barfill" id="cutTlBar">BAR</div></div>
-        <div class="cut-tl-strip" id="cutTlStrip"></div>
-        <div class="cut-tl-dim left" id="cutTlDimL"></div>
-        <div class="cut-tl-dim right" id="cutTlDimR"></div>
-        <div class="cut-tl-range" id="cutTlRange"><span class="cut-tl-h in"></span><span class="cut-tl-h out"></span></div>
-        <div class="cut-tl-head" id="cutTlHead"></div>
-      </div>
-      <div class="cut-tl-info" id="cutTlInfo"></div>`
+  // 剪輯軟體的樣子（0.4.1 回饋：要像達芬奇／剪映乾淨）：深色區塊＝監看畫面＋走帶列＋時間軸。
+  const editor = cutEdit
+    ? `<div class="cut-editor">
+        <div class="cut-monitor">
+          <video id="cutVideo" class="cut-video" preload="metadata"></video>
+          <span class="cut-monitor-src" id="cutMonitorSrc"></span>
+        </div>
+        <div class="cut-transport">
+          <div class="cut-seg">
+            <button id="cutShowProductBtn">成品</button>
+            <button id="cutShowPreviewBtn">ch04</button>
+          </div>
+          <button id="cutPlayBtn" class="cut-play" title="播放／暫停（空白鍵）">▶</button>
+          <span class="cut-tc" id="cutTc">--:--:--:--</span>
+          <span class="cut-io" id="cutIo"></span>
+          <span class="cut-frame-note" id="cutFrameNote"></span>
+        </div>
+        <div id="cutTl" class="cut-tl" tabindex="0">
+          <div class="cut-tl-ruler" id="cutTlRuler"></div>
+          <div class="cut-tl-track" id="cutTlTrack">
+            <div class="cut-tl-strip" id="cutTlStrip"></div>
+            <div class="cut-tl-wave" id="cutTlWave"></div>
+            <div class="cut-tl-dim left" id="cutTlDimL"></div>
+            <div class="cut-tl-dim right" id="cutTlDimR"></div>
+            <div class="cut-tl-clip" id="cutTlClip">
+              <div class="cut-tl-label"><span class="cut-tl-bar">BAR</span><span id="cutTlLabel"></span></div>
+              <span class="cut-tl-h in"></span><span class="cut-tl-h out"></span>
+            </div>
+            <div class="cut-tl-shots" id="cutTlShots"></div>
+          </div>
+          <div class="cut-tl-head" id="cutTlHead"><span></span></div>
+        </div>
+        <div class="cut-hint">↑↓ 跳切點　← → 一格　Shift＋← → 一秒　I／O 設起點／終點　空白 播放　滾輪 左右移　Ctrl＋滾輪 縮放</div>
+      </div>`
     : "";
   box.innerHTML = `
     <div class="cut-head">
       <h3>${escapeHtml(cutSelected)}</h3>
       <span class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
     </div>
-    ${cutEdit ? `<video id="cutVideo" class="cut-video" controls preload="metadata"></video>` : video}
-    ${timeline}
+    ${cutEdit ? editor : video}
     <div class="cut-actions">
       <button id="cutRightBtn" class="${right ? "" : "primary"}" ${rec.status === "已剪輯" ? "" : "disabled"}
         title="${right ? "撤回「對」" : "這則剪得對（記進正確率）"}">${right ? "撤回「對」" : "對"}</button>
@@ -3722,7 +3831,17 @@ function cutLoadMedia() {
   invoke("cut_preview", { day, from, to, name: `pv${token}` })
     .then((r) => {
       if (cutPv?.token !== token) return;
-      cutPv = { token, url: convertFileSrc(r.out, "cutvideo"), map: cutPreviewMap(cutEdit, r), ready: false };
+      const map = cutPreviewMap(cutEdit, r);
+      cutPv = {
+        token,
+        url: convertFileSrc(r.out, "cutvideo"),
+        map,
+        ready: false,
+        // 鏡頭切點（片段格號 → 時間軸格號），↑↓ 跳、時間軸上畫小刻度
+        shots: (r.cuts || []).map((c) => c + map.offset),
+        wave: r.wave ? convertFileSrc(r.wave, "cutvideo") : "",
+      };
+      if (r.marks_error) logDecision(`[剪輯] 鏡頭切點／波形沒做出來：${cutSelected}　${r.marks_error}`);
       if (cutPlayer === "preview") cutUsePreview();
       renderCutTimeline();
     })
@@ -3744,7 +3863,16 @@ function cutWireTimeline(rec) {
     cutEdit = cutSetHead(cutEdit, cutEdit.baseIn + Math.floor(video.currentTime / CUT_FRAME));
     renderCutTimeline();
   });
-  video.addEventListener("play", () => cutFollowPlayback(video));
+  video.addEventListener("play", () => {
+    el("cutPlayBtn").textContent = "❚❚";
+    cutFollowPlayback(video);
+  });
+  video.addEventListener("pause", () => {
+    el("cutPlayBtn").textContent = "▶";
+  });
+  const toggle = () => (video.paused ? cutPlay(video) : video.pause());
+  video.addEventListener("click", toggle);
+  el("cutPlayBtn").addEventListener("click", toggle);
   el("cutShowProductBtn").addEventListener("click", () => cutUseProduct(rec));
   el("cutShowPreviewBtn").addEventListener("click", () => cutUsePreview());
   el("cutRecutBtn").addEventListener("click", () => cutSubmitRecut());
@@ -3759,35 +3887,75 @@ function cutWireTimeline(rec) {
     renderCutTimeline();
   });
   const tl = el("cutTl");
-  tl.addEventListener("pointerdown", (e) => {
-    if (!cutEdit) return;
-    const rect = tl.getBoundingClientRect();
+  // 在軌道上、靠近片段兩端 8 px 內＝抓端點（游標變左右箭頭）；尺規或其他地方＝移播放頭。
+  const grabAt = (e, rect) => {
     const x = e.clientX - rect.left;
-    const xIn = cutPos(cutEdit.inF, cutEdit.view) * rect.width;
-    const xOut = cutPos(cutEdit.outF + 1, cutEdit.view) * rect.width;
-    // 兩端各有 7 px 可抓；靠近兩端時抓比較近的那一端。
-    const dIn = Math.abs(x - xIn);
-    const dOut = Math.abs(x - xOut);
-    const kind = Math.min(dIn, dOut) <= 7 ? (dIn <= dOut ? "in" : "out") : "head";
+    const onTrack = e.clientY - rect.top > el("cutTlRuler").offsetHeight;
+    const dIn = Math.abs(x - cutPos(cutEdit.inF, cutEdit.zoom) * rect.width);
+    const dOut = Math.abs(x - cutPos(cutEdit.outF + 1, cutEdit.zoom) * rect.width);
+    if (!onTrack || Math.min(dIn, dOut) > 8) return "head";
+    return dIn <= dOut ? "in" : "out";
+  };
+  tl.addEventListener("pointerdown", (e) => {
+    if (!cutEdit || e.button !== 0) return;
+    const rect = tl.getBoundingClientRect();
+    const kind = grabAt(e, rect);
     cutDrag = { kind, rect };
-    cutEdit = { ...cutEdit, sel: kind === "head" ? cutEdit.sel : kind };
+    cutEdit = { ...cutEdit, sel: kind === "head" ? "" : kind };
     tl.setPointerCapture(e.pointerId);
     tl.focus();
-    cutDragTo(x);
+    tl.classList.add("dragging");
+    cutDragTo(e.clientX - rect.left);
   });
   tl.addEventListener("pointermove", (e) => {
-    if (cutDrag) cutDragTo(e.clientX - cutDrag.rect.left);
+    if (cutDrag) {
+      cutDragTo(e.clientX - cutDrag.rect.left);
+      return;
+    }
+    if (cutEdit) tl.classList.toggle("over-edge", grabAt(e, tl.getBoundingClientRect()) !== "head");
   });
   const end = () => {
     cutDrag = null;
+    tl.classList.remove("dragging");
+    renderCutTimeline();
   };
   tl.addEventListener("pointerup", end);
   tl.addEventListener("pointercancel", end);
+  // 滾輪左右移、Ctrl＋滾輪以滑鼠所在那一格為中心縮放（跟剪輯軟體一樣）。
+  tl.addEventListener(
+    "wheel",
+    (e) => {
+      if (!cutEdit) return;
+      e.preventDefault();
+      const rect = tl.getBoundingClientRect();
+      const n = cutEdit.zoom.b - cutEdit.zoom.a + 1;
+      if (e.ctrlKey) {
+        const anchor = cutFrameAt(e.clientX - rect.left, rect.width, cutEdit.zoom);
+        cutEdit = cutZoom(cutEdit, e.deltaY > 0 ? 1.25 : 0.8, anchor);
+      } else {
+        const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        cutEdit = cutPan(cutEdit, Math.sign(d) * Math.max(Math.round(n * 0.08), 1));
+      }
+      renderCutTimeline();
+    },
+    { passive: false },
+  );
   renderCutTimeline();
 }
 
+function cutPlay(video) {
+  video.play().catch((err) => {
+    el("cutActionNote").textContent = `⚠ 播不了：${err}`;
+  });
+}
+
+/** ↑↓ 可以跳的點：鏡頭切點（預覽做好才有）；起點、終點 cutJump 自己會加。 */
+function cutJumpPoints() {
+  return cutPv?.shots || [];
+}
+
 function cutDragTo(x) {
-  const f = cutFrameAt(x, cutDrag.rect.width, cutEdit.view);
+  const f = cutFrameAt(x, cutDrag.rect.width, cutEdit.zoom);
   if (cutDrag.kind === "in") {
     cutEdit = cutSetEdge(cutEdit, "in", f);
     cutEdit = cutSetHead(cutEdit, cutEdit.inF);
@@ -3872,49 +4040,80 @@ function cutSeekHead(retry = 1) {
 function renderCutTimeline() {
   const edit = cutEdit;
   if (!edit || !el("cutTl")) return;
-  const { view } = edit;
-  const pct = (f) => `${(cutPos(f, view) * 100).toFixed(4)}%`;
+  const win = edit.zoom;
+  const pos = (f) => cutPos(f, win) * 100;
+  const pct = (f) => `${pos(f).toFixed(4)}%`;
+  const winSig = `${win.a}|${win.b}`;
+  const width = el("cutTl").clientWidth || 450;
+
+  // 尺規：大刻度有時間，中間小刻度
   const ruler = el("cutTlRuler");
-  const ticks = cutTicks(edit);
-  const rulerSig = `${view.a}|${view.b}`;
-  if (ruler.dataset.sig !== rulerSig) {
-    ruler.dataset.sig = rulerSig;
-    ruler.innerHTML = ticks
-      .map((t) => `<span class="cut-tl-tick" style="left:${(t.pos * 100).toFixed(3)}%">${escapeHtml(t.label)}</span>`)
+  if (ruler.dataset.sig !== `${winSig}|${width}`) {
+    ruler.dataset.sig = `${winSig}|${width}`;
+    ruler.innerHTML = cutTicks(edit, width)
+      .map(
+        (t) =>
+          `<span class="cut-tl-tick${t.major ? " major" : ""}" style="left:${(t.pos * 100).toFixed(3)}%">${escapeHtml(t.label)}</span>`,
+      )
       .join("");
   }
+
+  // 縮圖膠捲：每張從自己那一格排到下一張，放大時跟著拉寬
   const strip = el("cutTlStrip");
-  const thumbSig = cutThumbs?.items ? cutThumbs.token : cutThumbs?.error ? -2 : -3;
+  const thumbSig = `${cutThumbs?.items ? cutThumbs.token : cutThumbs?.error ? "err" : "wait"}|${winSig}`;
   if (cutThumbsDrawn !== thumbSig) {
     cutThumbsDrawn = thumbSig;
-    if (cutThumbs?.items) {
-      const w = 100 / Math.max(cutThumbs.items.length, 1);
-      strip.innerHTML = cutThumbs.items
-        .map((it) => `<img alt="" src="${escapeHtml(it.url)}" style="left:${pct(it.f)};width:${w.toFixed(3)}%">`)
+    if (cutThumbs?.items?.length) {
+      const items = cutThumbs.items;
+      strip.innerHTML = items
+        .map((it, i) => {
+          const next = i + 1 < items.length ? items[i + 1].f : edit.view.b + 1;
+          return `<img alt="" src="${escapeHtml(it.url)}" style="left:${pct(it.f)};width:${(pos(next) - pos(it.f)).toFixed(4)}%">`;
+        })
         .join("");
     } else {
       strip.innerHTML = `<span class="cut-tl-wait">${cutThumbs?.error ? `縮圖失敗：${escapeHtml(cutThumbs.error)}` : "縮圖準備中…"}</span>`;
     }
   }
+
+  // 聲音波形、鏡頭切點：預覽做好才有
+  const wave = el("cutTlWave");
+  const waveSig = `${cutPv?.wave || ""}|${winSig}`;
+  if (wave.dataset.sig !== waveSig) {
+    wave.dataset.sig = waveSig;
+    wave.innerHTML = cutPv?.wave
+      ? `<img alt="" src="${escapeHtml(cutPv.wave)}" style="left:${pct(cutPv.map.offset)};width:${(pos(cutPv.map.offset + cutPv.map.frames) - pos(cutPv.map.offset)).toFixed(4)}%">`
+      : "";
+    el("cutTlShots").innerHTML = (cutPv?.shots || [])
+      .filter((f) => f >= win.a && f <= win.b)
+      .map((f) => `<span style="left:${pct(f)}"></span>`)
+      .join("");
+  }
+
+  // 片段方塊（起點到終點）、外面變暗、播放頭
   const left = pct(edit.inF);
-  const width = `${((cutPos(edit.outF + 1, view) - cutPos(edit.inF, view)) * 100).toFixed(4)}%`;
-  Object.assign(el("cutTlRange").style, { left, width });
-  Object.assign(el("cutTlBar").style, { left, width });
-  el("cutTlRange").classList.toggle("sel-in", edit.sel === "in");
-  el("cutTlRange").classList.toggle("sel-out", edit.sel === "out");
+  const clipW = `${(pos(edit.outF + 1) - pos(edit.inF)).toFixed(4)}%`;
+  const clip = el("cutTlClip");
+  Object.assign(clip.style, { left, width: clipW });
+  clip.classList.toggle("sel-in", edit.sel === "in");
+  clip.classList.toggle("sel-out", edit.sel === "out");
   el("cutTlDimL").style.width = left;
   el("cutTlDimR").style.left = pct(edit.outF + 1);
   el("cutTlHead").style.left = pct(edit.head);
+  el("cutTlHead").classList.toggle("hidden", edit.head < win.a || edit.head > win.b);
 
   const edited = cutEdited(edit);
   const frames = edit.outF - edit.inF + 1;
   const inT = cutTimeOf(edit, edit.inF);
-  el("cutTlInfo").innerHTML = `
-    <span class="${edited ? "cut-edited" : ""}">起 <b class="mono">${cutClockText(inT)}</b>
-    訖 <b class="mono">${cutClockText(inT + frames * CUT_FRAME)}</b>
-    長 <b class="mono">${(frames * CUT_FRAME).toFixed(2)}</b> 秒（${frames} 格）</span>
-    <span class="muted">播放頭 <span class="mono">${cutClockText(cutTimeOf(edit, edit.head))}</span></span>
-    ${edited ? `<span class="cut-edited">已改，按「重新出片」才生效</span>` : ""}`;
+  el("cutTlLabel").textContent = `${cutSelected}　${(frames * CUT_FRAME).toFixed(2)}s`;
+  el("cutTc").textContent = cutTimecode(cutTimeOf(edit, edit.head));
+  el("cutIo").classList.toggle("cut-edited", edited);
+  el("cutIo").innerHTML = `
+    <span><small>IN</small>${cutTimecode(inT)}</span>
+    <span><small>OUT</small>${cutTimecode(cutTimeOf(edit, edit.outF))}</span>
+    <span><small>DUR</small>${(frames * CUT_FRAME).toFixed(2)}s · ${frames}f</span>
+    ${edited ? `<span class="cut-io-flag">已改，按「重新出片」才生效</span>` : ""}`;
+  el("cutMonitorSrc").textContent = cutPlayer === "preview" ? "ch04 預覽" : "成品";
 
   const req = cutRequestState(cutSelected, cutDay.pending, cutDay.results, Date.now());
   const busy = req.kind === "waiting" || req.kind === "stale";
@@ -3980,17 +4179,14 @@ document.addEventListener("keydown", (e) => {
   if (document.querySelector(".modal-backdrop") || el("settingsBackdrop")) return;
   const a = document.activeElement;
   if (a && (a.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName))) return;
-  const r = cutKey(cutEdit, e.key, e.shiftKey);
+  const r = cutKey(cutEdit, e.key, e.shiftKey, cutJumpPoints());
   if (r.action === null) return;
   e.preventDefault();
   if (r.action === "play") {
     const video = el("cutVideo");
     if (video) {
-      if (video.paused) {
-        video.play().catch((err) => {
-          el("cutActionNote").textContent = `⚠ 播不了：${err}`;
-        });
-      } else video.pause();
+      if (video.paused) cutPlay(video);
+      else video.pause();
     }
     return;
   }

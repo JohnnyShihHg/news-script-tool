@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-collab-health"
+description = "Enables the collab_health command without any pre-configured scope."
+commands.allow = ["collab_health"]
+
+[[permission]]
+identifier = "deny-collab-health"
+description = "Denies the collab_health command without any pre-configured scope."
+commands.deny = ["collab_health"]

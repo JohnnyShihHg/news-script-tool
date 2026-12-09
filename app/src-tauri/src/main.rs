@@ -61,6 +61,8 @@ struct AppState {
     /// 今天看過的節次範圍（播出日, 節次 → 範圍）：比對時判斷沒帶時間的抓新行是不是同一次
     /// 播出（v0.3.31）。每輪讀 rundown 後更新，換播出日清掉。
     show_ranges: Mutex<(String, std::collections::HashMap<String, news_script_core::doc_match::ShowRange>)>,
+    /// 協作視窗網頁載入到哪（v0.4.2，白畫面提醒用）。
+    collab_page: Mutex<CollabPage>,
 }
 
 /// 協作文件大量變動（v0.3.29）：每次讀文件記下今天段落有幾行，跟上一次比，扣掉工具自己
@@ -1411,12 +1413,20 @@ struct CompareDto {
 }
 
 #[tauri::command]
-async fn open_collab_window(window: tauri::Window, app: tauri::AppHandle) -> Result<(), String> {
+async fn open_collab_window(window: tauri::Window, app: tauri::AppHandle) -> Result<bool, String> {
     require_main_window(&window)?;
     if let Some(w) = app.get_webview_window(COLLAB_WINDOW_LABEL) {
         w.show().map_err(|e| e.to_string())?;
         w.set_focus().map_err(|e| e.to_string())?;
-        return Ok(());
+        return Ok(false);
+    }
+    *lock_or_recover(&app.state::<AppState>().collab_page) =
+        CollabPage { opened_at: Some(std::time::Instant::now()), ..Default::default() };
+    if let Some(dir) = inews_log_dir() {
+        inews::append_log(
+            &dir,
+            &format!("[協作] 開啟協作工具視窗（WebView2 {}，App {}）", webview_version_text(), app.package_info().version),
+        );
     }
     let url = tauri::Url::parse(COLLAB_URL).map_err(|e| e.to_string())?;
     tauri::WebviewWindowBuilder::new(&app, COLLAB_WINDOW_LABEL, tauri::WebviewUrl::External(url))
@@ -1427,9 +1437,18 @@ async fn open_collab_window(window: tauri::Window, app: tauri::AppHandle) -> Res
         .initialization_script(COLLAB_GUARD_CONFIG_SCRIPT)
         .initialization_script(COLLAB_GUARD_SCRIPT)
         .initialization_script(COLLAB_ACTIVITY_SCRIPT)
+        .on_page_load(|w, payload| {
+            let st = w.state::<AppState>();
+            let mut pg = lock_or_recover(&st.collab_page);
+            match payload.event() {
+                tauri::webview::PageLoadEvent::Started => pg.started += 1,
+                tauri::webview::PageLoadEvent::Finished => pg.finished += 1,
+            }
+            pg.host = payload.url().host_str().unwrap_or_default().to_string();
+        })
         .build()
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(true)
 }
 
 /// Called by the script we `eval` into the collab webview once it has collected
@@ -1704,29 +1723,105 @@ async fn diagnose_collab_bridge(window: tauri::Window, app: tauri::AppHandle) ->
       }
     })();
     "#;
-    collab.eval(probe).map_err(|e| e.to_string())?;
+    // 等 10 秒（跟實際寫入一樣）；以前只等 2 秒，頁面還在載入就會誤判。
+    let found = probe_collab_by_hash(&collab, probe, 100).await?;
+    let env = collab_env_line(&app);
+    match found {
+        Some(t) => Ok(format!("{t}｜{env}")),
+        None => Err(format!(
+            "eval 完全沒有生效：注入協作工具視窗的腳本 10 秒內沒有執行（location.hash 沒有被改動）。{env}"
+        )),
+    }
+}
 
-    // The eval is fire-and-forget; give the webview a moment to actually run it.
+/// 在協作視窗跑一段會呼叫 `report(s)` 的腳本，靠 `location.hash` 把結果讀回來（不經過 IPC，
+/// 所以 `__TAURI__` 壞掉也讀得到）。`tries` × 100 ms 內沒回來＝腳本沒跑（None）。讀完把 hash 清掉。
+async fn probe_collab_by_hash(
+    collab: &tauri::WebviewWindow,
+    body: &str,
+    tries: u32,
+) -> Result<Option<String>, String> {
+    let script = format!(
+        "(function() {{ function report(s) {{ location.hash = 'PROBE-' + encodeURIComponent(s); }}\n{body}\n}})();"
+    );
+    collab.eval(&script).map_err(|e| e.to_string())?;
     let mut found: Option<String> = None;
-    for _ in 0..20 {
+    for _ in 0..tries {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if let Ok(u) = collab.url() {
-            if let Some(frag) = u.fragment() {
-                if frag.starts_with("PROBE-") {
-                    found = Some(frag.to_string());
-                    break;
-                }
+        if let Some(frag) = collab.url().ok().and_then(|u| u.fragment().map(str::to_string)) {
+            if let Some(rest) = frag.strip_prefix("PROBE-") {
+                found = Some(percent_decode(rest));
+                break;
             }
         }
     }
-
     // Clear the probe hash again so the page is left as we found it.
     let _ = collab.eval("history.replaceState(null, '', location.pathname + location.search);");
+    Ok(found)
+}
 
-    match found {
-        Some(t) => Ok(percent_decode(t.trim_start_matches("PROBE-"))),
-        None => Err("eval 完全沒有生效：注入協作工具視窗的腳本沒有執行（location.hash 沒有被改動）。".to_string()),
-    }
+/// 協作視窗的網頁載入到哪（v0.4.2）：別台電腦協作視窗一片白、Edge 卻打得開小幫手，
+/// 光看「逾時」分不出是沒載完、一直重載還是載完但空白。開視窗時歸零，`on_page_load` 累加。
+#[derive(Default)]
+struct CollabPage {
+    opened_at: Option<std::time::Instant>,
+    started: u32,
+    finished: u32,
+    host: String,
+}
+
+fn webview_version_text() -> String {
+    tauri::webview_version().unwrap_or_else(|e| format!("讀不到（{e}）"))
+}
+
+fn collab_env_line(app: &tauri::AppHandle) -> String {
+    let st = app.state::<AppState>();
+    let pg = lock_or_recover(&st.collab_page);
+    let secs = pg.opened_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    format!(
+        "WebView2 {}｜視窗開了 {secs} 秒｜開始載入 {} 次、載完 {} 次{}",
+        webview_version_text(),
+        pg.started,
+        pg.finished,
+        if pg.host.is_empty() { String::new() } else { format!("｜{}", pg.host) }
+    )
+}
+
+/// 協作視窗健康檢查（v0.4.2）：開視窗 20 秒後前端問一次，白畫面就提醒並記進決策紀錄。
+/// `probe` 是 null＝頁面上的腳本 5 秒內沒有回應。判斷和文字在 logic.js `collabHealthView`。
+#[tauri::command]
+async fn collab_health(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let collab = app
+        .get_webview_window(COLLAB_WINDOW_LABEL)
+        .ok_or_else(|| "還沒開啟協作工具視窗".to_string())?;
+    // 跟讀文件、寫入錯開；它們最多佔 10 秒。
+    let _turn = tokio::time::timeout(std::time::Duration::from_secs(15), state.collab_turn.lock())
+        .await
+        .map_err(|_| "協作工具正忙，這次先不檢查".to_string())?;
+    let body = r#"
+      try {
+        var text = ((document.body && document.body.innerText) || '').trim().length;
+        report(JSON.stringify({ ready: document.readyState, text: text,
+          editor: !!document.querySelector('.ql-editor'), guard: !!window.__collabGuard }));
+      } catch (e) { report(JSON.stringify({ error: String(e) })); }
+    "#;
+    let probe = probe_collab_by_hash(&collab, body, 50)
+        .await?
+        .map(|t| serde_json::from_str::<serde_json::Value>(&t).unwrap_or(serde_json::json!({ "error": t })));
+    let pg = lock_or_recover(&state.collab_page);
+    Ok(serde_json::json!({
+        "webview": webview_version_text(),
+        "openedSecs": pg.opened_at.map(|t| t.elapsed().as_secs()),
+        "started": pg.started,
+        "finished": pg.finished,
+        "host": pg.host,
+        "probe": probe,
+    }))
 }
 
 /// Minimal percent-decoder for the probe's `encodeURIComponent` payload, so the
@@ -2432,6 +2527,7 @@ fn main() {
             time_fix: Default::default(),
             bulk: Default::default(),
             show_ranges: Default::default(),
+            collab_page: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
             import_folder,
@@ -2448,6 +2544,7 @@ fn main() {
             generate_keywords_batch,
             normalize_text,
             open_collab_window,
+            collab_health,
             receive_scraped_text,
             compare_with_collab_doc,
             diagnose_collab_bridge,
@@ -2480,7 +2577,10 @@ fn main() {
             cut::cut_reveal,
             cut::cut_request,
             cut::cut_preview,
-            cut::cut_thumbs
+            cut::cut_thumbs,
+            cut::cut_watch_status,
+            cut::cut_watch_start,
+            cut::cut_watch_stop
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

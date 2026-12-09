@@ -539,6 +539,101 @@ pub async fn cut_thumbs(
     .map_err(|e| e.to_string())?
 }
 
+// --- 自動剪輯監看的啟動／停止 -----------------------------------------------------------
+// 監看（python -m news_cut watch，由剪輯程式資料夾的 run_watch.cmd 帶起來）每 15 秒寫 root\watch.json；
+// 這裡只讀它判斷在不在跑。停止＝放 root\watch.stop，監看做完這一輪就自己結束（不會停在出片做一半）。
+
+/// 狀態檔超過這麼久沒更新＝監看已經不在了（當掉、被結束、關機）。跟剪輯程式 WATCH_FRESH_SECONDS 一樣。
+const WATCH_FRESH_SECONDS: f64 = 60.0;
+
+fn watch_view(root: &Path, now_secs: f64) -> serde_json::Value {
+    let status = read_json(&root.join("watch.json")).unwrap_or(serde_json::Value::Null);
+    let beat = status.get("beat").and_then(|b| b.as_f64()).unwrap_or(0.0);
+    let said_running = status.get("state").and_then(|s| s.as_str()) == Some("running");
+    let running = said_running && now_secs - beat < WATCH_FRESH_SECONDS;
+    let stopping = running && root.join("watch.stop").exists();
+    serde_json::json!({
+        "running": running,
+        "stopping": stopping,
+        // 說在跑但很久沒更新：多半是當掉或被直接結束，畫面提示一下
+        "lost": said_running && !running,
+        "status": status,
+    })
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+#[tauri::command]
+pub fn cut_watch_status(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    let root = cut_root(&state);
+    if !root.is_dir() {
+        return Err(format!("找不到自動剪輯資料夾：{}", root.display()));
+    }
+    Ok(watch_view(&root, now_secs()))
+}
+
+#[tauri::command]
+pub fn cut_watch_start(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let root = cut_root(&state);
+    let cfg = cut_config(&state);
+    if watch_view(&root, now_secs())["running"] == true {
+        return Err("自動剪輯已經在跑".into());
+    }
+    // 上次按的停止沒被處理（監看已經不在了）：先清掉，畫面才不會一啟動就顯示「停止中」。剪輯程式開頭也會清。
+    let flag = root.join("watch.stop");
+    if flag.exists() {
+        std::fs::remove_file(&flag)
+            .map_err(|e| format!("清不掉舊的停止旗標 {}：{e}", flag.display()))?;
+    }
+    let script = Path::new(cfg.program_dir.trim()).join("run_watch.cmd");
+    if !script.is_file() {
+        return Err(format!(
+            "找不到 {}（設定 → 剪輯 → 剪輯程式資料夾）",
+            script.display()
+        ));
+    }
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.arg("/c")
+        .arg(&script)
+        .current_dir(cfg.program_dir.trim());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // 不開黑窗；自己一個 process group，App 關掉或按 Ctrl+C 都不會帶走它
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("啟動自動剪輯失敗：{e}"))
+}
+
+#[tauri::command]
+pub fn cut_watch_stop(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let root = cut_root(&state);
+    let flag = root.join("watch.stop");
+    let by = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    std::fs::write(&flag, format!("{by} {at}"))
+        .map_err(|e| format!("寫不進停止旗標 {}：{e}", flag.display()))
+}
+
 // --- 播放：cutvideo 協定 ----------------------------------------------------------------
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -610,8 +705,16 @@ fn serve_video(root: &Path, previews: &Path, uri_path: &str, range: Option<&str>
     let (mime, allowed): (&str, &[&Path]) = match ext.as_str() {
         "mp4" => ("video/mp4", &[root, previews]),
         "jpg" => ("image/jpeg", &[previews]),
+        "png" => ("image/png", &[previews]),
         _ => return plain(403, "只能播 mp4、看縮圖"),
     };
+    // 圖片一律整張回 200：<img> 沒要分段卻收到 206，WebView2 只顯示得出前幾張（0.4.1 實際看到）。
+    let range = if mime.starts_with("image/") {
+        None
+    } else {
+        range
+    };
+    let whole = mime.starts_with("image/");
     let Some(path) = allowed.iter().find_map(|r| inside_root(r, &path).ok()) else {
         return plain(404, &format!("不在自動剪輯或預覽資料夾裡：{raw}"));
     };
@@ -635,6 +738,7 @@ fn serve_video(root: &Path, previews: &Path, uri_path: &str, range: Option<&str>
             }
         },
         None if len == 0 => (0, 0, false),
+        None if whole => (0, len - 1, false),
         None => (0, (CHUNK - 1).min(len - 1), true),
     };
     let mut buf = vec![
@@ -884,6 +988,20 @@ mod tests {
             None,
         );
         assert_eq!(r.headers()["Content-Type"], "image/jpeg");
+        // 圖片整張回 200，不回 206（WebView2 的 <img> 收到 206 會顯示不出來）
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.body(), b"jj");
+        let r = serve_video(
+            &root,
+            &previews,
+            &format!("/{}", enc(&previews.join("0001.jpg"))),
+            Some("bytes=0-0"),
+        );
+        assert_eq!(
+            (r.status().as_u16(), r.body().len()),
+            (200, 2),
+            "圖片連 Range 都整張給"
+        );
         assert_eq!(
             serve_video(
                 &root,
@@ -1008,5 +1126,51 @@ mod tests {
         left.sort();
         assert_eq!(left, ["p3.mp4", "p4.mp4"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn watch_is_running_only_with_a_fresh_beat_and_stopping_when_the_flag_is_down() {
+        let root = temp_root("watch");
+        let v = watch_view(&root, 1000.0);
+        assert_eq!(
+            (v["running"].as_bool(), v["lost"].as_bool()),
+            (Some(false), Some(false)),
+            "沒有狀態檔＝沒在跑"
+        );
+        let put = |state: &str, beat: f64| {
+            std::fs::write(
+                root.join("watch.json"),
+                format!(r#"{{"state":"{state}","beat":{beat},"pid":7}}"#),
+            )
+            .unwrap();
+        };
+        put("running", 990.0);
+        let v = watch_view(&root, 1000.0);
+        assert_eq!(v["running"], true);
+        assert_eq!(v["stopping"], false);
+        assert_eq!(v["status"]["pid"], 7);
+        std::fs::write(root.join("watch.stop"), "PC1").unwrap();
+        assert_eq!(
+            watch_view(&root, 1000.0)["stopping"],
+            true,
+            "按了停止、這一輪還沒做完"
+        );
+        put("running", 900.0);
+        let v = watch_view(&root, 1000.0);
+        assert_eq!(
+            (
+                v["running"].as_bool(),
+                v["lost"].as_bool(),
+                v["stopping"].as_bool()
+            ),
+            (Some(false), Some(true), Some(false)),
+            "100 秒沒更新＝不在了"
+        );
+        put("stopped", 999.0);
+        let v = watch_view(&root, 1000.0);
+        assert_eq!(
+            (v["running"].as_bool(), v["lost"].as_bool()),
+            (Some(false), Some(false))
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

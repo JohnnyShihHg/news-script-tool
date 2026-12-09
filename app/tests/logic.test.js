@@ -2097,14 +2097,20 @@ test("cut timeline: pixel ↔ frame, ruler ticks on whole seconds, request is st
   assert.equal(L.cutPos(-10, view), 0);
   assert.equal(L.cutPos(40, view), 0.5);
   const e = L.cutEditFor(tlRec);
-  const ticks = L.cutTicks(e);
-  assert.ok(ticks.length >= 4 && ticks.length <= 8, "不擠：最多 8 個刻度");
-  assert.equal(ticks[0].label, "07:17:30");
+  const ticks = L.cutTicks(e, 450);
+  const majors = ticks.filter((t) => t.major);
+  assert.ok(majors.length >= 2 && majors.length <= 5, "不擠：450 px 最多 5 個有字的刻度");
+  assert.equal(majors[0].label, "07:17:30");
+  assert.ok(ticks.length > majors.length, "大刻度之間有小刻度");
+  assert.ok(ticks.filter((t) => !t.major).every((t) => t.label === ""));
   for (const ext of [0, 1, 3, 10]) {
     let w = L.cutEditFor(tlRec);
     for (let k = 0; k < ext; k++) w = L.cutWiden(w);
-    assert.ok(L.cutTicks(w).length <= 8, `擴大 ${ext} 次也不擠`);
+    assert.ok(L.cutTicks(w, 900).filter((t) => t.major).length <= 10, `擴大 ${ext} 次也不擠`);
   }
+  // 放大到 3 秒：每秒一個大刻度
+  const z = L.cutZoom(e, 0.001, 0);
+  assert.equal(L.cutTicks(z, 900).filter((t) => t.major).length, 3);
   for (const t of ticks) assert.ok(t.pos >= 0 && t.pos < 1);
   const moved = L.cutSetEdge(L.cutSetEdge(e, "in", 60), "out", 2650);
   assert.ok(L.cutEdited(moved));
@@ -2131,6 +2137,81 @@ test("cut timeline: preview frames map to timeline frames both ways, seeking to 
   assert.equal(L.cutClockText(26251.649), "07:17:31.649");
   assert.equal(L.cutClockText(-60), "前一天 23:59:00.000");
   assert.equal(L.cutClockText(26251.649, false), "07:17:31");
+});
+
+test("cut timeline zoom: Ctrl+wheel keeps the frame under the mouse in place; pan stays inside the view", () => {
+  const e = L.cutEditFor(tlRec);
+  assert.deepEqual(e.zoom, e.view, "一開始看全部");
+  const n = e.view.b - e.view.a + 1;
+  const anchor = 1000;
+  const z = L.cutZoom(e, 0.5, anchor);
+  assert.equal(z.zoom.b - z.zoom.a + 1, Math.round(n * 0.5));
+  const before = L.cutPos(anchor, e.zoom);
+  assert.ok(Math.abs(L.cutPos(anchor, z.zoom) - before) < 0.001, "滑鼠下那一格不跑掉");
+  assert.equal(L.cutZoom(e, 0.0001, anchor).zoom.b - L.cutZoom(e, 0.0001, anchor).zoom.a + 1, 90, "最多放到 3 秒");
+  assert.deepEqual(L.cutZoom(z, 50, anchor).zoom, e.view, "縮小不超過整個範圍");
+  assert.equal(L.cutPan(z, -1e9).zoom.a, e.view.a);
+  assert.equal(L.cutPan(z, 1e9).zoom.b, e.view.b);
+  assert.deepEqual(L.cutWiden(z).zoom, L.cutWiden(z).view, "擴大範圍後回到看全部");
+  // 播放頭跑出放大的那段：畫面跟過去
+  const far = L.cutSetHead(z, z.zoom.b + 300);
+  assert.ok(far.head >= far.zoom.a && far.head <= far.zoom.b);
+  assert.equal(far.zoom.b - far.zoom.a, z.zoom.b - z.zoom.a, "跟過去不改縮放");
+  const back = L.cutSetHead(z, z.zoom.a - 5);
+  assert.ok(back.head >= back.zoom.a);
+});
+
+test("cut timeline ↑↓ jump between in, out and shot changes; timecode HH:MM:SS:FF", () => {
+  let e = L.cutSetHead(L.cutEditFor(tlRec), 500);
+  const shots = [120, 800, 1600];
+  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 800);
+  assert.equal(L.cutKey(e, "ArrowUp", false, shots).edit.head, 120);
+  e = L.cutSetHead(e, 1600);
+  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 2590, "下一個是終點");
+  e = L.cutSetHead(e, 2590);
+  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 2590, "最後一個點之後不動");
+  e = L.cutSetHead(e, 60);
+  assert.equal(L.cutKey(e, "ArrowUp", false, []).edit.head, 0, "沒有鏡頭切點也能跳起點");
+  assert.equal(L.cutTimecode(26251.649), "07:17:31:19");
+  assert.equal(L.cutTimecode(26251), "07:17:31:00");
+  assert.equal(L.cutTimecode(26251 + 29 * L.CUT_FRAME), "07:17:31:29");
+  assert.equal(L.cutTimecode(-1), "-23:59:59:00");
+  assert.equal(L.cutTimecode(NaN), "");
+});
+
+test("collab health: white window on another PC (12/09) is told apart: no reply / reloading / blank / login / ok", () => {
+  const base = { webview: "158.0.4370.61", openedSecs: 20, started: 1, finished: 0 };
+  const noLoad = L.collabHealthView({ ...base, probe: null });
+  assert.equal(noLoad.kind, "noreply");
+  assert.equal(noLoad.ok, false);
+  assert.equal(noLoad.text, "協作工具網頁沒有正常開啟：網頁一直沒有載完（開了 20 秒｜開始載入 1 次、載完 0 次｜WebView2 158.0.4370.61）");
+  assert.match(L.collabHealthView({ ...base, started: 6, finished: 5, probe: null }).text, /一直重新載入/);
+  assert.match(L.collabHealthView({ ...base, finished: 1, probe: null }).text, /載完了，但頁面上的腳本沒有回應/);
+  const blank = L.collabHealthView({ ...base, finished: 1, probe: { ready: "complete", text: 0, editor: false } });
+  assert.equal(blank.kind, "blank");
+  assert.match(blank.text, /空白的（狀態 complete）/);
+  assert.equal(L.collabHealthView({ ...base, finished: 1, probe: { text: 40, editor: false } }).kind, "noeditor");
+  const ok = L.collabHealthView({ ...base, finished: 1, probe: { text: 900, editor: true } });
+  assert.deepEqual([ok.ok, ok.kind], [true, "ok"]);
+  assert.equal(L.collabHealthView({ ...base, probe: { error: "x" } }).kind, "error");
+  assert.equal(L.collabHealthView(null).ok, false);
+  assert.equal(L.collabHealthView({ probe: null, finished: 0 }).text, "協作工具網頁沒有正常開啟：網頁一直沒有載完（開始載入 0 次、載完 0 次｜WebView2 ?）");
+});
+
+test("cut watch bar: running / stopping / starting / lost / stopped with reason / unreadable", () => {
+  const on = L.cutWatchView({ running: true, status: { from: "07:00", until: "15:00", round: "09:12:30" } });
+  assert.deepEqual(on, { kind: "on", text: "自動剪輯：運作中（07:00–15:00），上一輪 09:12:30", button: "停止", action: "stop" });
+  assert.equal(L.cutWatchView({ running: true, stopping: true, status: {} }).action, "", "停止中不能再按");
+  assert.equal(L.cutWatchView({ running: false, status: {} }, true).text, "自動剪輯：啟動中…");
+  assert.equal(L.cutWatchView({ running: false, status: {} }, true).action, "");
+  assert.equal(L.cutWatchView({ running: false, lost: true, status: { state: "running" } }).kind, "lost");
+  assert.equal(L.cutWatchView({ running: false, lost: true, status: {} }).action, "start");
+  const off = L.cutWatchView({ running: false, status: { reason: "從剪輯頁停止", ended: "2026-12-09 15:13:52" } });
+  assert.equal(off.text, "自動剪輯：已停止：從剪輯頁停止，12-09 15:13");
+  assert.equal(off.action, "start");
+  assert.equal(L.cutWatchView({ running: false, status: null }).text, "自動剪輯：已停止");
+  assert.equal(L.cutWatchView({ error: "找不到資料夾" }).kind, "error");
+  assert.equal(L.cutWatchView(null).action, "");
 });
 
 test("cut request state: waiting, waiting for tape, stale after 2 min, results ok / mismatch / error", () => {
