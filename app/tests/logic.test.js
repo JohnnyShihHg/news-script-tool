@@ -2291,3 +2291,10 @@ test("cut request state: waiting, waiting for tape, stale after 2 min, results o
   assert.match(L.cutRequestState("甲", [], bad, now).text, /重剪失敗：長度/);
   assert.equal(L.cutRequestState("甲", p, bad, now).kind, "waiting", "有新的需求在跑就先顯示出片中");
 });
+
+test("backdropClickCloses：按下和放開都在背景上才關設定頁", () => {
+  assert.equal(L.backdropClickCloses(true, true), true, "在背景上點一下：關");
+  assert.equal(L.backdropClickCloses(false, true), false, "在設定頁裡按下、拖到背景放開（選字、拖滑桿）：不關");
+  assert.equal(L.backdropClickCloses(true, false), false, "在背景按下、拖進設定頁放開：不關");
+  assert.equal(L.backdropClickCloses(false, false), false);
+});

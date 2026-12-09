@@ -497,9 +497,20 @@ pub async fn cut_check(
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
     let cutter = crate::cutter::resolve(&app, &cut_config(&state))?;
+    let dir = cutter.dir.display().to_string();
     tauri::async_runtime::spawn_blocking(move || run_news_cut_raw(&cutter, &["check".to_string()]))
         .await
         .map_err(|e| e.to_string())?
+        .map_err(|e| old_cutter_hint(&e, &dir))
+}
+
+/// 設定指到舊版剪輯程式（沒有 check 指令，0.4.3 以前的桌面版）：argparse 的英文錯誤看不懂，換成要怎麼做（0.4.4 實際遇到）。
+fn old_cutter_hint(err: &str, dir: &str) -> String {
+    if err.contains("invalid choice: 'check'") {
+        format!("剪輯程式資料夾是舊版（{dir}）：請到設定 → 剪輯，把「剪輯程式資料夾」清空，改用 App 內附的剪輯程式")
+    } else {
+        err.to_string()
+    }
 }
 
 fn cut_config(state: &AppState) -> news_script_core::config::CutConfig {
@@ -921,6 +932,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn old_cutter_without_check_says_to_clear_the_setting() {
+        let argparse = "剪輯程式沒有回結果：usage: news_cut [-h] {run,days,watch} ... / news_cut: error: \
+                        argument cmd: invalid choice: 'check' (choose from 'run', 'days', 'watch')";
+        let hint = old_cutter_hint(argparse, r"D:\old-cut");
+        assert!(hint.contains("舊版") && hint.contains(r"D:\old-cut") && hint.contains("清空"), "{hint}");
+        assert_eq!(old_cutter_hint("ffmpeg 找不到", "x"), "ffmpeg 找不到");
     }
 
     #[test]

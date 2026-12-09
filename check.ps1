@@ -163,6 +163,25 @@ if ($hits.Count) {
   Pass "沒有空的 catch"
 }
 
+# ---------------------------------------------------------------- 4c. 內嵌樣式
+# App 的 CSP 是 style-src 'self'：HTML 字串裡的 style="…" 在 App 裡整個被擋掉（瀏覽器測試頁卻正常），
+# 0.4.4 剪輯時間軸的尺規、縮圖、波形因此全擠在最左邊。位置用 data-left 再由 JS 設 element.style。
+Step "App 畫面不准用內嵌 style 屬性"
+$styleHits = @()
+foreach ($f in @(Get-ChildItem -Path "app\src" -Include *.js, *.html -Recurse -File)) {
+  $text = [System.IO.File]::ReadAllText($f.FullName)
+  foreach ($m in [regex]::Matches($text, 'style="[^"…]*[:$]')) {
+    $lineNo = ($text.Substring(0, $m.Index) -split "`n").Count
+    $styleHits += "$($f.FullName.Substring($root.Length + 1)):$lineNo  $($m.Value)"
+  }
+}
+if ($styleHits.Count) {
+  Fail ("內嵌 style 屬性（App 的 CSP 會擋掉，畫面只有在瀏覽器測試頁才對）：`n  " + ($styleHits -join "`n  ") +
+    "`n  正確做法：寫 data-left／data-width，再呼叫 placeByData(容器)；或直接設 element.style。")
+} else {
+  Pass "沒有內嵌 style 屬性"
+}
+
 # ---------------------------------------------------------------- 5/6. 瀏覽器
 $browser = $env:CHECK_BROWSER
 if (-not $browser) {

@@ -115,6 +115,7 @@ const {
   collabHealthView,
   collabShouldResetCache,
   otherWrittenSlugs,
+  backdropClickCloses,
   cutRuntimeStep,
   cutCheckSummary,
   cutRuntimeProgressText,
@@ -1959,7 +1960,7 @@ function openRundownSearch() {
     document.body.appendChild(box);
     const close = () => { box.style.display = "none"; };
     el("searchClose").addEventListener("click", close);
-    box.addEventListener("click", (e) => { if (e.target === box) close(); });
+    closeOnBackdrop(box, close);
     box.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
     el("searchInput").addEventListener("input", () => {
       clearTimeout(searchTimer);
@@ -2892,6 +2893,17 @@ function wireSettingsAccordion() {
   if (first) setOpen(first);
 }
 
+/** 點背景關掉：按下和放開都在背景上才關（在裡面按下、拖到外面放開不關）。 */
+function closeOnBackdrop(backdrop, close) {
+  let downOnBackdrop = false;
+  backdrop.addEventListener("mousedown", (e) => { downOnBackdrop = e.target === backdrop; });
+  backdrop.addEventListener("click", (e) => {
+    const closes = backdropClickCloses(downOnBackdrop, e.target === backdrop);
+    downOnBackdrop = false;
+    if (closes) close();
+  });
+}
+
 async function openSettings() {
   const [config, apiStatus, inewsCred, autostart] = await Promise.all([
     invoke("get_config"),
@@ -2921,7 +2933,7 @@ async function openSettings() {
   el("previewSoundBtn")?.addEventListener("click", () =>
     playReviewSound(el("soundKindSelect").value, Number(el("soundVolumeInput").value)));
   el("soundVolumeInput")?.addEventListener("input", (e) => { el("volumeLabel").textContent = e.target.value; });
-  el("settingsBackdrop").addEventListener("click", (e) => { if (e.target.id === "settingsBackdrop") close(); });
+  closeOnBackdrop(el("settingsBackdrop"), close);
 
   el("saveApiKeyBtn").addEventListener("click", async () => {
     const key = el("apiKeyInput").value;
@@ -4156,6 +4168,17 @@ function cutSeekHead(retry = 1) {
   });
 }
 
+/**
+ * 把 innerHTML 裡 data-left／data-width 的位置套上去。App 的 CSP 是 style-src 'self'，HTML 字串裡的
+ * style="…" 會被整個擋掉（尺規、縮圖、波形全擠在最左邊，12/09 使用者截圖）；用 JS 設 element.style 不受影響。
+ */
+function placeByData(container) {
+  for (const node of container.querySelectorAll("[data-left]")) {
+    node.style.left = node.dataset.left;
+    if (node.dataset.width) node.style.width = node.dataset.width;
+  }
+}
+
 function renderCutTimeline() {
   const edit = cutEdit;
   if (!edit || !el("cutTl")) return;
@@ -4172,9 +4195,10 @@ function renderCutTimeline() {
     ruler.innerHTML = cutTicks(edit, width)
       .map(
         (t) =>
-          `<span class="cut-tl-tick${t.major ? " major" : ""}" style="left:${(t.pos * 100).toFixed(3)}%">${escapeHtml(t.label)}</span>`,
+          `<span class="cut-tl-tick${t.major ? " major" : ""}" data-left="${(t.pos * 100).toFixed(3)}%">${escapeHtml(t.label)}</span>`,
       )
       .join("");
+    placeByData(ruler);
   }
 
   // 縮圖膠捲：每張從自己那一格排到下一張，放大時跟著拉寬
@@ -4187,9 +4211,10 @@ function renderCutTimeline() {
       strip.innerHTML = items
         .map((it, i) => {
           const next = i + 1 < items.length ? items[i + 1].f : edit.view.b + 1;
-          return `<img alt="" src="${escapeHtml(it.url)}" style="left:${pct(it.f)};width:${(pos(next) - pos(it.f)).toFixed(4)}%">`;
+          return `<img alt="" src="${escapeHtml(it.url)}" data-left="${pct(it.f)}" data-width="${(pos(next) - pos(it.f)).toFixed(4)}%">`;
         })
         .join("");
+      placeByData(strip);
     } else {
       strip.innerHTML = `<span class="cut-tl-wait">${cutThumbs?.error ? `縮圖失敗：${escapeHtml(cutThumbs.error)}` : "縮圖準備中…"}</span>`;
     }
@@ -4201,12 +4226,14 @@ function renderCutTimeline() {
   if (wave.dataset.sig !== waveSig) {
     wave.dataset.sig = waveSig;
     wave.innerHTML = cutPv?.wave
-      ? `<img alt="" src="${escapeHtml(cutPv.wave)}" style="left:${pct(cutPv.map.offset)};width:${(pos(cutPv.map.offset + cutPv.map.frames) - pos(cutPv.map.offset)).toFixed(4)}%">`
+      ? `<img alt="" src="${escapeHtml(cutPv.wave)}" data-left="${pct(cutPv.map.offset)}" data-width="${(pos(cutPv.map.offset + cutPv.map.frames) - pos(cutPv.map.offset)).toFixed(4)}%">`
       : "";
+    placeByData(wave);
     el("cutTlShots").innerHTML = (cutPv?.shots || [])
       .filter((f) => f >= win.a && f <= win.b)
-      .map((f) => `<span style="left:${pct(f)}"></span>`)
+      .map((f) => `<span data-left="${pct(f)}"></span>`)
       .join("");
+    placeByData(el("cutTlShots"));
   }
 
   // 片段方塊（起點到終點）、外面變暗、播放頭

@@ -32,7 +32,7 @@ pub const RUNTIME_MISSING: &str = "這台還沒有剪輯元件：請到剪輯頁
 fn runtime_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_local_data_dir()
-        .map(|d| d.join("cutter-runtime").join(RUNTIME_VERSION))
+        .map(|d| plain_path(d.join("cutter-runtime").join(RUNTIME_VERSION)))
         .map_err(|e| format!("找不到 App 的資料夾：{e}"))
 }
 
@@ -101,16 +101,30 @@ fn pth_content(stem: &str, cutter_dir: &Path) -> String {
     format!("{stem}.zip\r\n.\r\nLib\\site-packages\r\n{}\r\n", cutter_dir.display())
 }
 
+/// 拿掉 `\\?\` 前綴（`\\?\C:\a` → `C:\a`）。Tauri 的 resource_dir 會帶這個前綴，cmd.exe 把它當 UNC 路徑：
+/// 「不支援 UNC 路徑…系統找不到指定的路徑」，run_watch.cmd 一跑就結束（0.4.4 剪輯頁啟動後馬上停）。
+/// `\\?\UNC\server\share` 是網路路徑，換回 `\\server\share`。
+fn plain_path(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
 /// 這次要怎麼叫剪輯程式。
 pub fn resolve(app: &tauri::AppHandle, cfg: &CutConfig) -> Result<Cutter, String> {
-    let dir = match cfg.program_dir.trim() {
+    let dir = plain_path(match cfg.program_dir.trim() {
         "" => app
             .path()
             .resource_dir()
             .map(|d| d.join("cutter"))
             .map_err(|e| format!("找不到 App 內建的剪輯程式：{e}"))?,
         set => PathBuf::from(set),
-    };
+    });
     if !dir.join("news_cut").join("__main__.py").is_file() {
         return Err(format!("找不到剪輯程式：{}（設定 → 剪輯 → 剪輯程式資料夾）", dir.display()));
     }
@@ -279,6 +293,16 @@ mod tests {
         // 自己指定的（這台的完整路徑、py）照用，不需要元件
         assert_eq!(pick_python(r"C:\Py\python.exe", None).unwrap(), Path::new(r"C:\Py\python.exe"));
         assert_eq!(pick_python("py", None).unwrap(), Path::new("py"));
+    }
+
+    #[test]
+    fn plain_path_drops_the_verbatim_prefix_cmd_cannot_use() {
+        // 0.4.4：resource_dir 帶 \\?\，cmd.exe 跑 run_watch.cmd 失敗、剪輯頁啟動後馬上停
+        let p = |s: &str| plain_path(PathBuf::from(s));
+        assert_eq!(p(r"\\?\C:\App\cutter"), PathBuf::from(r"C:\App\cutter"));
+        assert_eq!(p(r"\\?\UNC\srv\share\cutter"), PathBuf::from(r"\\srv\share\cutter"));
+        assert_eq!(p(r"C:\App\cutter"), PathBuf::from(r"C:\App\cutter"));
+        assert_eq!(p(r"\\srv\share"), PathBuf::from(r"\\srv\share"));
     }
 
     #[test]

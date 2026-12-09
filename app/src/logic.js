@@ -1963,7 +1963,17 @@
     return (h.openedSecs ?? 0) >= 50;
   }
 
+  /**
+   * 點視窗外面（背景）關掉設定頁／搜尋框：按下和放開都在背景上才算（12/09 使用者回報）。
+   * 只看 click 的話，在設定頁裡按下、拖出去在背景放開（選字、拉捲軸、拖滑桿）也會被關掉：
+   * 瀏覽器把 click 送給按下和放開兩處的共同祖先，也就是背景。
+   */
+  function backdropClickCloses(downOnBackdrop, upOnBackdrop) {
+    return Boolean(downOnBackdrop && upOnBackdrop);
+  }
+
   return {
+    backdropClickCloses,
     otherWrittenSlugs,
     collabShouldResetCache,
     cutRuntimeStep,
