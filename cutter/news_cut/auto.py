@@ -33,7 +33,7 @@ from .match import bar_score, set_score, story_bars, pick_version
 from .ocr import Ocr
 from .recording import DEFAULT_FFMPEG, DEFAULT_ROOT, Segment, format_clock, list_segments
 from .render import render, safe_name
-from .review import HUMAN, apply_requests, cleanup, load_reviews, write_json
+from .review import HUMAN, apply_requests, cleanup, load_reviews, promote_confirmed, write_json
 from .rundown import DEFAULT_DIR as RUNDOWN_DIR, RundownStory, load_json
 from .segment import LEAD_MAX, MIN_PACKAGE, TAG_GAP, _changes, exits, START_AFTER_CHANGE
 from .locate import is_signoff
@@ -1495,7 +1495,10 @@ def watch() -> None:
                 try:
                     # 審查按「對」或人工重剪過的，複製一份到上傳資料夾（12/10）
                     from . import deliver
-                    deliver.run(root, d, load_state(root, d), load_reviews(root, d), cfg["deliver_root"], log)
+                    st, rv = load_state(root, d), load_reviews(root, d)
+                    if promote_confirmed(root, st, rv, log):      # 按「對」的待確認片搬到節次資料夾（12/10）
+                        write_json(state_path(root, d), st)
+                    deliver.run(root, d, st, rv, cfg["deliver_root"], log)
                 except Exception:
                     log(f"複製到上傳資料夾失敗\n{traceback.format_exc()}")
             status.write(round=f"{datetime.now():%H:%M:%S}", **{"from": cfg["watch_from"], "until": cfg["watch_until"]})

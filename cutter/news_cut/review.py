@@ -193,6 +193,41 @@ def frame_check(segs, start: float, frames: int, out: Path, ffmpeg: str, near: i
         shutil.rmtree(work, ignore_errors=True)
 
 
+_MOVE_FAILED: set[str] = set()
+
+
+def promote_confirmed(root: Path, state: dict[str, dict], reviews: dict[str, dict], log) -> bool:
+    """Clips marked 「對」 that sit in MMDD\\待確認\\<show>: move them to MMDD\\<show> (12/10 使用者要求).
+    A clip already there with that name goes to MMDD\\舊版. Updates `state` in place; True when it changed.
+    A file open in a player cannot move: said once, tried again every round."""
+    changed = False
+    for slug, rec in state.items():
+        if rec.get("status") != "已剪輯" or (reviews.get(slug) or {}).get("verdict") != "對":
+            continue
+        src = Path(rec.get("output") or "")
+        if src.parent.parent.name != "待確認" or not src.is_file():
+            continue
+        day_dir = src.parent.parent.parent
+        dest = day_dir / src.parent.name / src.name
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                keep = day_dir / "舊版"
+                keep.mkdir(parents=True, exist_ok=True)
+                os.replace(dest, keep / f"{dest.stem}_{datetime.now():%H%M%S}{dest.suffix}")
+            os.replace(src, dest)
+        except OSError as e:
+            if str(src) not in _MOVE_FAILED:
+                _MOVE_FAILED.add(str(src))
+                log(f"沒能從待確認移出 {slug}：{e}（檔案可能開著，下一輪再試）")
+            continue
+        rec["output"] = str(dest)
+        rec.setdefault("notes", []).append("人工確認「對」，從待確認移到節次資料夾")
+        log(f"已從待確認移到節次資料夾 {slug} → {dest}")
+        changed = True
+    return changed
+
+
 def clip_day(name: str, today: date) -> date | None:
     """`MMDD` folder → its date (the latest one not after today; 1231 seen on 01/02 is last year)."""
     if not re.fullmatch(r"\d{4}", name):
