@@ -1042,6 +1042,12 @@ impl Selection {
     }
 }
 
+/// 節目結尾列：標題含 `ENDING`（不分大小寫，例：`ENDING 50:00`、`ENDING/5000`、`ENDING 要對時間`）。
+/// 只在 2000、2400 出現，下面排的都是備用稿。float 列不算。
+fn is_ending_row(r: &RundownRow) -> bool {
+    !r.floated && r.title.to_uppercase().contains("ENDING")
+}
+
 /// 標記式截止（預設關閉）的設定：(預告關鍵字, 廣告列序號開頭)。
 pub type MarkerCutoff<'a> = Option<(&'a str, &'a str)>;
 
@@ -1057,7 +1063,13 @@ pub fn select_rows(
         None => (None, CutoffRule::None),
     };
     let cume = compute_cume(rows);
-    let end = cutoff.unwrap_or(rows.len());
+    // ENDING 列以下是備用稿，不算播出（v0.4.18）：2200 停播（關鍵時刻）時 2000 的範圍延到
+    // 22:00 整點，ENDING（21:50）下面的備用稿一過累積時間就被寫進去（12/10 涮乃葉農藥2100）。
+    let ending = rows.iter().position(is_ending_row).map(|i| i + 1);
+    let end = match (cutoff, ending) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b).unwrap_or(rows.len()),
+    };
     let mut picked = Vec::new();
     let mut fates = vec![None; rows.len()];
     let mut pending = 0;
@@ -1679,6 +1691,34 @@ mod tests {
         let p = plan_at(&d, clock(3, 0, 0), &night_spans());
         assert_eq!(p.current.slot.show, "0100");
         assert_eq!(p.current.next.as_ref().unwrap().show, "0600");
+    }
+
+    #[test]
+    fn backup_stories_under_ending_are_never_aired() {
+        // 12/10：2200 停播，2000 的範圍到 22:00 整點；ENDING（21:50）下面的備用稿不算播出。
+        let mut d = weekday_night();
+        d.get_mut("2000").unwrap().extend([
+            row("", "ENDING 50:00", 0, Some(clock(21, 52, 0)), false),
+            row("", "節後廣告交關鍵", 0, None, false),
+            styled("X1", "合成備用稿2100", 90, None),
+            styled("X2", "合成備用稿1800", 80, None),
+        ]);
+        let now = clock(21, 58, 0);
+        let p = plan_at(&d, now, &night_spans());
+        assert_eq!(p.current.slot.show, "2000");
+        assert_eq!(p.current.end(), clock(22, 0, 0) as i64, "停播的 2200 讓 2000 播到整點");
+        let rows = &d["2000"];
+        for sel in [select_rows(rows, Some(now), &p.current, false, None), select_rows(rows, None, &p.current, false, None)] {
+            let got = titles(rows, &sel);
+            assert!(got.contains(&"合成九點半稿2000".to_string()));
+            assert!(got.contains(&"ENDING 50:00".to_string()), "ENDING 本身照常（不是稿件，不會寫）");
+            assert!(!got.iter().any(|t| t.starts_with("合成備用稿")), "ENDING 以下不算播出：{got:?}");
+            assert_eq!(sel.fates[rows.len() - 1], Some(RowFate::AfterEnd));
+        }
+        // 小寫、斜線寫法也算；float 的 ENDING 不算。
+        assert!(is_ending_row(&row("", "ending/5000", 0, None, false)));
+        assert!(!is_ending_row(&row("", "ENDING", 0, None, true)));
+        assert!(!is_ending_row(&row("", "08:54end廣告一分", 60, None, false)));
     }
 
     #[test]
