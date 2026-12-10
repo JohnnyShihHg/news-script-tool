@@ -193,8 +193,44 @@ def frame_check(segs, start: float, frames: int, out: Path, ffmpeg: str, near: i
         shutil.rmtree(work, ignore_errors=True)
 
 
-def cleanup(root: Path, keep_days: int = 7) -> None:
-    """Old versions after keep_days, preview files after a day."""
+def clip_day(name: str, today: date) -> date | None:
+    """`MMDD` folder → its date (the latest one not after today; 1231 seen on 01/02 is last year)."""
+    if not re.fullmatch(r"\d{4}", name):
+        return None
+    for year in (today.year, today.year - 1):
+        try:
+            d = date(year, int(name[:2]), int(name[2:]))
+        except ValueError:
+            return None
+        if d <= today:
+            return d
+    return None
+
+
+def old_clip_days(root: Path, keep: int, today: date) -> list[Path]:
+    """Day folders (clips, 待確認, 舊版) at least `keep` days old: keep=3 on 12/10 keeps 1210, 1209, 1208.
+    keep <= 0 keeps everything."""
+    if keep <= 0:
+        return []
+    out = []
+    for f in sorted(root.iterdir()):
+        d = clip_day(f.name, today) if f.is_dir() else None
+        if d is not None and (today - d).days >= keep:
+            out.append(f)
+    return out
+
+
+def cleanup(root: Path, keep_days: int = 7, clip_keep_days: int = 0, log=None) -> None:
+    """Old versions after keep_days, preview files after a day, whole day folders after clip_keep_days
+    (12/10 使用者決定保留 3 天：確認過的已複製到上傳資料夾，E 槽這份只是備份)."""
+    for folder in old_clip_days(root, clip_keep_days, date.today()):
+        try:
+            shutil.rmtree(folder)
+            msg = f"刪除 {folder.name} 的成品（保留 {clip_keep_days} 天）"
+        except OSError as e:          # a clip open in a player: the rest is gone, try again next hour
+            msg = f"刪除 {folder.name} 的成品沒刪完：{e}"
+        if log:
+            log(msg)
     limit = time.time() - keep_days * 86400
     for folder in root.glob("[0-9][0-9][0-9][0-9]/舊版"):
         for f in folder.iterdir():

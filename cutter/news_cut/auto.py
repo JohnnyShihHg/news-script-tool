@@ -103,6 +103,7 @@ DEFAULTS = {
     "proxy_cq": 32,                      # 預覽檔的壓縮值（越大越小越糊；28 約每天 45 GB、32 約 33 GB）
     "index_threads": 3,
     "ocr_workers": 6,
+    "clip_keep_days": 0,                  # 成品日期資料夾（MMDD）保留幾天，0＝不刪（這台 12/10 設 3）
     "old_keep_days": 7,                   # 舊版\ keeps replaced clips this many days (user, 12/08)
     "render_threads": 3,                  # clips rendered at the same time                     # OCR processes shared by the index (one 10-min file: 115 s with 1)
     "top_min_chars": 4,                   # a top-left title reading shorter than this is ignored
@@ -1435,7 +1436,7 @@ def watch() -> None:
                 log(f"人工重剪處理失敗\n{traceback.format_exc()}")
             if now.minute == 0 and now.second < cfg["poll_seconds"] + 5:
                 try:
-                    cleanup(root, cfg["old_keep_days"])
+                    cleanup(root, cfg["old_keep_days"], cfg["clip_keep_days"], log)
                 except OSError:
                     log(f"清理舊版失敗\n{traceback.format_exc()}")
             for d in ((day0,) if cfg["watch_until"] else (now.date(),)):
