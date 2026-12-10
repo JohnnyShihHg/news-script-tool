@@ -74,6 +74,9 @@ DEFAULTS = {
     "start_before_bar": 15.0,             # the start change may come this long before the first bar seen
     "end_after_bar": 12.0,                # the end change may come this long after the last bar seen
     "lead_max": 75.0,                     # the bar may show this long before the start (studio lead-in)
+    "draft_lead_max": 180.0,              # 找不到時放寬導言再找一次（找到的當草稿）；0＝不放寬
+    "draft": True,                        # 切不出來的也從最接近播出的地方剪一份草稿，放待確認、手動校正（12/10）
+    "draft_live_seconds": 120.0,          # 沒有帶長（LIVE）的草稿長度
     "global_change": 0.5,                 # share of pixels changing at once: a cut
     "quiet": 0.15,
     "quiet_seconds": 1.0,
@@ -96,7 +99,8 @@ DEFAULTS = {
     "recording_settle_seconds": 20,       # a segment is complete this long after its 10 minutes end (closes at +1 s)
     "poll_seconds": 20,
     "proxy": True,                        # 錄影錄完就轉預覽檔，剪輯頁點了就播（proxy.py，12/09）
-    "proxy_cq": 32,                       # 預覽檔的壓縮值（越大越小越糊；28 約每天 45 GB、32 約 33 GB）
+    "deliver_root": "",                   # 上傳資料夾（底下是 MMDD早播／MMDD晚播）；空的＝不複製。位址只放 E: 的 config.json
+    "proxy_cq": 32,                      # 預覽檔的壓縮值（越大越小越糊；28 約每天 45 GB、32 約 33 GB）
     "index_threads": 3,
     "ocr_workers": 6,
     "old_keep_days": 7,                   # 舊版\ keeps replaced clips this many days (user, 12/08)
@@ -146,6 +150,7 @@ WAIT = "等待中"
 DONE = "已剪輯"
 SKIP = "不處理"
 NOCLIP = "不出片"
+DRAFT = "草稿"                  # Record.check: cut points are a guess, the clip waits for a person
 CUTTABLE = "可剪"          # decided, render pending / disabled
 
 
@@ -193,6 +198,7 @@ class Record:
     end_clock: str = ""
     tail: float | None = None
     picture_end: float | None = None
+    guess: float | None = None       # where the airing probably starts, when no cut points were found
     package_t0: int | None = None
     score: float = 0.0
     notes: list[str] = field(default_factory=list)
@@ -581,6 +587,24 @@ def check_tail(rec: Record, segs: list[Segment], tape: sources.Tape, cfg: dict) 
     rec.notes.append(f"片尾幀對不上：{where}")
 
 
+def draft_points(rec: Record, hint: float, cfg: dict) -> None:
+    """No cut points: cut a draft from where the airing most likely starts, for a person to fix (12/10).
+
+    From the first bar seen (or the first start candidate), else from the write time; as long as the
+    tape minus its tail (LIVE: draft_live_seconds). Never claims the segment: a real cut may still own it.
+    """
+    start = rec.guess if rec.guess is not None else hint
+    length = (rec.tape_seconds - cfg["tail_seconds"][0]) if rec.tape_seconds > 0 else cfg["draft_live_seconds"]
+    if length < 3.0:
+        return
+    why = rec.reason
+    rec.start, rec.end = round(start, 3), round(start + length, 3)
+    rec.start_clock, rec.end_clock = format_clock(rec.start), format_clock(rec.end)
+    rec.check, rec.reason = DRAFT, ""
+    rec.notes.append(f"草稿：自動找不到切點（{why}），從{'標題條' if rec.guess is not None else '寫入時間'} "
+                     f"{rec.start_clock[:8]} 起剪 {length:.0f} 秒，請在剪輯頁校正")
+
+
 def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, others: list[Texts],
                hint_a: float, hint_b: float, claimed: dict[int, str], cfg: dict,
                tape: sources.Tape | None = None, early: bool = False) -> None:
@@ -617,37 +641,51 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
     ffmpeg = cfg["ffmpeg"]
     # The bar may come up during the studio lead-in, so the start is a change out of a still shot
     # from a little before the first bar to lead_max after it.
-    lo = b0 - cfg["start_before_bar"]
-    s_hi = min(b0 + cfg["lead_max"], b1)
-    hi = s_hi + rec.tape_seconds + 3.0
-    runs = change_runs(_changes(segs, lo - 2.0, hi, work, ffmpeg), cfg)
-    starts = [(last + cfg["start_after_change"], quiet) for first, last, quiet in runs if lo <= last <= s_hi]
-    if cfg["start_quiet_only"]:
-        starts = [s for s in starts if s[1]]
-    # the big screen behind the anchor changing is not a cut: the edges of the picture must change too
-    starts = [(s, q) for s, q in starts if edge_change(rows, s, cfg) is None or edge_change(rows, s, cfg) >= cfg["edge_change_min"]]
-    # a change inside the story before: its bar is still up just after
-    starts = [(s, q) for s, q in starts if not others_bar_after(rows, s, texts, others, cfg)]
+    rec.guess = b0                                 # 切不出來時草稿從這裡剪（12/10）
+
+    def try_lead(lead: float):
+        lo = b0 - cfg["start_before_bar"]
+        s_hi = min(b0 + lead, b1)
+        hi = s_hi + rec.tape_seconds + 3.0
+        runs = change_runs(_changes(segs, lo - 2.0, hi, work, ffmpeg), cfg)
+        starts = [(last + cfg["start_after_change"], quiet) for first, last, quiet in runs if lo <= last <= s_hi]
+        if cfg["start_quiet_only"]:
+            starts = [s for s in starts if s[1]]
+        # the big screen behind the anchor changing is not a cut: the edges of the picture must change too
+        starts = [(s, q) for s, q in starts if edge_change(rows, s, cfg) is None or edge_change(rows, s, cfg) >= cfg["edge_change_min"]]
+        # a change inside the story before: its bar is still up just after
+        starts = [(s, q) for s, q in starts if not others_bar_after(rows, s, texts, others, cfg)]
+        full_ends = [first - cfg["end_before_change"] for first, last, quiet in runs]
+        pairs = []
+        for tail in cfg["tail_seconds"]:
+            length = rec.tape_seconds - tail
+            for s, quiet in starts:
+                want = s + length
+                near = [e for e in full_ends if abs(e - want) <= cfg["end_agree"]]
+                if not near:
+                    near = [t - END_BEFORE_DISSOLVE for t, _ in
+                            scene_peaks(segs, want - cfg["end_agree"] - 0.2, want + cfg["end_agree"] + 0.2,
+                                        "crop=1920:96:0:867", cfg["bar_peak"], work, ffmpeg)
+                            if abs(t - END_BEFORE_DISSOLVE - want) <= cfg["end_agree"]]
+                if near:
+                    e = min(near, key=lambda e: abs(e - want))
+                    pairs.append((tail, s, e, quiet))
+            if pairs:
+                break                                  # the first tail that fits wins
+        return starts, pairs
+
+    starts, pairs = try_lead(cfg["lead_max"])
+    wide = False
+    if not pairs and cfg["draft_lead_max"] > cfg["lead_max"]:
+        # 主播導言很長（「主播嚴選」講 90 秒才進帶，12/10 北捷送樂高）：放寬再找一次，找到的當草稿
+        wide_starts, wide_pairs = try_lead(cfg["draft_lead_max"])
+        if wide_pairs:
+            starts, pairs, wide = wide_starts, wide_pairs, True
+    if starts:
+        rec.guess = starts[0][0]
     if not starts:
         rec.reason = f"標題條在 {format_clock(b0)[:8]} 出現，附近沒有從棚內鏡頭切出去的畫面"
         return
-    full_ends = [first - cfg["end_before_change"] for first, last, quiet in runs]
-    pairs = []
-    for tail in cfg["tail_seconds"]:
-        length = rec.tape_seconds - tail
-        for s, quiet in starts:
-            want = s + length
-            near = [e for e in full_ends if abs(e - want) <= cfg["end_agree"]]
-            if not near:
-                near = [t - END_BEFORE_DISSOLVE for t, _ in
-                        scene_peaks(segs, want - cfg["end_agree"] - 0.2, want + cfg["end_agree"] + 0.2,
-                                    "crop=1920:96:0:867", cfg["bar_peak"], work, ffmpeg)
-                        if abs(t - END_BEFORE_DISSOLVE - want) <= cfg["end_agree"]]
-            if near:
-                e = min(near, key=lambda e: abs(e - want))
-                pairs.append((tail, s, e, quiet))
-        if pairs:
-            break                                  # the first tail that fits wins
     if not pairs:
         rec.reason = (f"標題條在 {format_clock(b0)[:8]} 出現，但起點候選 {len(starts)} 個都找不到"
                       f"相隔帶長（{rec.tape_seconds:.1f}−安全秒）的結尾切換")
@@ -671,6 +709,9 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
         rec.notes.append(f"帶子尾端安全秒用 {tail:g} 秒才對得上")
     if not quiet:
         rec.notes.append("起點前的畫面不是靜止的棚內鏡頭")
+    if wide:
+        rec.notes.append(f"主播導言超過 {cfg['lead_max']:g} 秒，放寬到 {cfg['draft_lead_max']:g} 秒才找到起點")
+        rec.check = DRAFT                  # 片尾幀對上才算數（process_day）
     inside = sum(start - cfg["lead_max"] <= r.t <= end + 2 for r in chain) / len(chain)
     key = round(start)
     if inside < 0.8:
@@ -744,6 +785,7 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
         return
     chain = chains[0]
     first, last = chain[0], chain[-1]
+    rec.guess = first.t                            # 切不出來時草稿從這裡剪（12/10）
     rec.score = round(max(row_score(texts, r, cfg) for r in chain), 2)
     work = Path(tempfile.mkdtemp(prefix="autocut_"))
     # start: the cut into the story, after the last keyframe still showing the story before
@@ -1048,6 +1090,10 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         bars = story_bars(r)
         rec.title = found.get(ev.slug, ("", ""))[1] or (bars[0] if bars else "")   # the title the script tool writes
         live = r.style.strip().lower() in live_styles
+        if not r.style.strip() and "推播" in ev.slug and live_styles:
+            # rundown 的類型欄空白，但 slug 寫明是推播（12/10 國際推播1500）：照 LIVE 剪
+            live = True
+            rec.notes.append("rundown 類型空白，slug 是推播，照 LIVE 剪")
         if r.style.strip().lower() not in styles and not live:
             rec.status, rec.reason = SKIP, f"類型「{r.style or '空白'}」不是 SOT"
             continue
@@ -1119,16 +1165,21 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 rec.status, rec.reason, rec.notes, rec.score, rec.picture_end = WAIT, "ch04 錄影還沒錄完這段", kept, 0.0, None
                 continue
             rec.notes.append("提早剪：帶子首幀已找到，錄影錄到播完就剪")
+        if rec.start is None and cfg["draft"] and not rec.reason.startswith("程式錯誤"):
+            draft_points(rec, hint, cfg)
         if rec.start is None:
             rec.status = NOCLIP
             log(f"不出片 {rec.slug}：{rec.reason}")
             continue
+        drafted = rec.check == DRAFT
         rec.status, rec.reason = CUTTABLE, ""
         if tp is not None and rec.tape_file:
             check_tail(rec, segs, tp, cfg)
+        if drafted and rec.check != "對上":
+            rec.check = DRAFT
         if cfg["render"]:
             folder = root / f"{day:%m%d}"
-            if not rec.tape_file or rec.check == "對不上":
+            if not rec.tape_file or rec.check in ("對不上", DRAFT):
                 folder = folder / "待確認"           # no 2B tape (start from the bar alone), or its tail frame missing
             jobs.append((rec, folder / (rec.show or "未知節次") / (safe_name(rec.title or rec.slug) + ".mp4")))
 
@@ -1395,6 +1446,12 @@ def watch() -> None:
                                        until="" if crosses else cfg["watch_until"])
                 except Exception:
                     log(f"處理 {d} 失敗\n{traceback.format_exc()}")
+                try:
+                    # 審查按「對」或人工重剪過的，複製一份到上傳資料夾（12/10）
+                    from . import deliver
+                    deliver.run(root, d, load_state(root, d), load_reviews(root, d), cfg["deliver_root"], log)
+                except Exception:
+                    log(f"複製到上傳資料夾失敗\n{traceback.format_exc()}")
             status.write(round=f"{datetime.now():%H:%M:%S}", **{"from": cfg["watch_from"], "until": cfg["watch_until"]})
             end = watch_end(day0, cfg["watch_from"], cfg["watch_until"])
             if end and now >= end:

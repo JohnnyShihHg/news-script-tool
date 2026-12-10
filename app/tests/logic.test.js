@@ -2010,6 +2010,9 @@ test("cut label: no 2B tape or tail frame missing is 待確認; any hand review 
   assert.equal(L.cutLabel(cutState["合成氣象0722"]).kind, "pending");
   assert.equal(L.cutLabel(cutState["合成乙0700"], { verdict: "對" }).kind, "reviewed");
   assert.equal(L.cutLabel({ ...cutState["合成甲0700"], check: "人工" }).kind, "reviewed");
+  // 12/10：切不出來的剪一份草稿，算待確認、標籤寫「草稿」；按過對就算確認
+  assert.deepEqual(L.cutLabel({ ...cutState["合成甲0700"], check: "草稿" }), { text: "草稿", kind: "pending" });
+  assert.equal(L.cutLabel({ ...cutState["合成甲0700"], check: "草稿" }, { verdict: "對" }).kind, "reviewed");
   assert.equal(L.cutLabel({ status: "已剪輯", check: "", tape_file: "old.mxf" }).kind, "plain");
 });
 

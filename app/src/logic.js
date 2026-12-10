@@ -1552,6 +1552,8 @@
     if (status === "已剪輯") {
       const verdict = review && review.verdict;
       if (rec.check === "人工" || verdict === "對" || verdict === "重剪") return { text: "已確認", kind: "reviewed" };
+      // 切點是猜的（自動找不到，從最接近播出的地方剪；12/10）：算待確認，標籤寫明是草稿
+      if (rec.check === "草稿") return { text: "草稿", kind: "pending" };
       if (rec.check === "對不上" || !rec.tape_file) return { text: "待確認", kind: "pending" };
       if (rec.check === "對上") return { text: "已剪", kind: "done" };
       return { text: "已剪", kind: "plain" };
