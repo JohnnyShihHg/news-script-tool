@@ -81,6 +81,7 @@ DEFAULTS = {
     "draft": True,                        # 切不出來的也從最接近播出的地方剪一份草稿，放待確認、手動校正（12/10）
     "draft_live_seconds": 120.0,          # 沒有帶長（LIVE）的草稿長度
     "draft_credit": True,                 # 沒標題條的草稿：用片尾「…報導」字卡找播出位置（12/10 專題）
+    "bar_last_slack": 1.5,                # 起點最晚可到最後一格標題條之後幾秒（取格間隔）
     "credit_start_agree": 0.6,            # 字卡往前推帶長的起點，離畫面切換不能超過這麼多秒
     "credit_foreign_top_max": 0.2,        # 範圍內別則天標的畫面比例上限
     "global_change": 0.5,                 # share of pixels changing at once: a cut
@@ -698,9 +699,9 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
     # from a little before the first bar to lead_max after it.
     rec.guess = b0                                 # 切不出來時草稿從這裡剪（12/10）
 
-    def try_lead(lead: float):
+    def try_lead(lead: float, slack: float = 0.0):
         lo = b0 - cfg["start_before_bar"]
-        s_hi = min(b0 + lead, b1)
+        s_hi = min(b0 + lead, b1 + slack)
         hi = s_hi + rec.tape_seconds + 3.0
         runs = change_runs(_changes(segs, lo - 2.0, hi, work, ffmpeg), cfg)
         starts = [(last + cfg["start_after_change"], quiet) for first, last, quiet in runs if lo <= last <= s_hi]
@@ -730,6 +731,13 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
         return starts, pairs
 
     starts, pairs = try_lead(cfg["lead_max"])
+    if (not pairs or pairs[0][0] != cfg["tail_seconds"][0]) and cfg["bar_last_slack"] > 0:
+        # 畫面每 1.5 秒取一格，最後看到標題條那格之後標題條可能還在（12/10 專海爾新品秀：先秀 12 秒標題才進帶，
+        # 起點晚最後一格 0.25 秒被排除，改用尾端 0 秒湊成早 14 秒）。只在原本切不出或要退到備用尾端時才放寬，
+        # 而且放寬後要用正常尾端對上才採用：原本切得好的不受影響
+        slack_starts, slack_pairs = try_lead(cfg["lead_max"], cfg["bar_last_slack"])
+        if slack_pairs and slack_pairs[0][0] == cfg["tail_seconds"][0]:
+            starts, pairs = slack_starts, slack_pairs
     wide = False
     if not pairs and cfg["draft_lead_max"] > cfg["lead_max"]:
         # 主播導言很長（「主播嚴選」講 90 秒才進帶，12/10 北捷送樂高）：放寬再找一次，找到的當草稿
