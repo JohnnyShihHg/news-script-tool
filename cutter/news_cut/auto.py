@@ -66,6 +66,7 @@ DEFAULTS = {
     "tail_seconds": [5.0, 0.0],          # tape file = aired part + this tail; tried in order
     "window_before": 300,                 # seconds before the write time the airing may start
     "window_after": 600,
+    "window_after_wide": 300,             # 正常範圍找不到時，放寬到寫入後這麼多秒再找一次（節目比 rundown 晚，12/10）
     "manual_window_before": 7200,         # manual writes are made later, in batches
     "manual_window_after": 300,
     "match_min": 0.6,
@@ -1190,6 +1191,25 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 continue
             rec.notes.append("提早剪：下一則標題條已出現，不等滿 15 分鐘" if tp is None
                              else "提早剪：帶子首幀已找到，錄影錄到播完就剪")
+        wide_b = hint + cfg["window_after_wide"]
+        if (rec.start is None and not early and tp is not None and wide_b > b
+                and not rec.reason.startswith("程式錯誤")):
+            # 節目比 rundown 晚：寫入後 2 分鐘內沒播（12/10 全拓好年終 19:14 寫入、19:16:55 才播）。
+            # 正常範圍找不到才放寬，已經找得到的不受影響；放寬的範圍還沒錄完就等
+            wide_nb = wide_b + tp.seconds + 10.0
+            if not recording_ready(segs, na, wide_nb, day, now, cfg["recording_settle_seconds"]):
+                rec.status, rec.reason, rec.notes, rec.score, rec.picture_end = WAIT, "ch04 錄影還沒錄完這段（節目可能比 rundown 晚）", kept, 0.0, None
+                continue
+            first_try = rec.reason
+            rec.reason, rec.notes, rec.guess, rec.picture_end, rec.check = "", list(kept), None, None, ""
+            try:
+                index.ensure(covering(segs, nb, wide_nb))
+                cut_points(rec, index.rows_between(segs, na, wide_nb), segs, texts, others, a, wide_b, claimed, cfg, tp)
+            except Exception as e:
+                rec.reason = f"程式錯誤：{e}"
+                log(f"{rec.slug} 錯誤\n{traceback.format_exc()}")
+            if rec.start is not None:
+                rec.notes.append(f"寫入後 {cfg['window_after']:g} 秒內沒找到（{first_try}），放寬到 {cfg['window_after_wide']:g} 秒才找到")
         if rec.start is None and cfg["draft"] and not rec.reason.startswith("程式錯誤"):
             draft_points(rec, hint, cfg)
         if rec.start is None:

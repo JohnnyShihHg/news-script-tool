@@ -1697,16 +1697,27 @@
 
   /**
    * 把一端放到第 f 格（拖拉、I／O、方向鍵都走這裡）。
-   * 限制：在顯示範圍內、長度 CUT_MIN_FRAMES～CUT_MAX_FRAMES；超過就停在最近的合法格。
+   * 限制：在顯示範圍內、長度 CUT_MIN_FRAMES～CUT_MAX_FRAMES。
+   * 起點放到終點後面（或終點放到起點前面）：放到你按的那格，另一端跟著移、長度不變。
+   * 以前會卡在離另一端 3 秒的地方：擴大範圍後在原本成品後面按 I，起點不在按的格上（12/10 使用者回報）。
    */
   function cutSetEdge(edit, edge, f) {
     const { a, b } = edit.view;
     let { inF, outF } = edit;
+    const len = outF - inF;
     const n = Math.round(f);
     if (edge === "in") {
-      inF = Math.min(Math.max(n, a, outF - CUT_MAX_FRAMES + 1), outF - CUT_MIN_FRAMES + 1);
+      if (n > outF - CUT_MIN_FRAMES + 1) {
+        inF = Math.min(Math.max(n, a), b - CUT_MIN_FRAMES + 1);
+        outF = Math.min(inF + len, b);
+      } else {
+        inF = Math.max(n, a, outF - CUT_MAX_FRAMES + 1);
+      }
+    } else if (n < inF + CUT_MIN_FRAMES - 1) {
+      outF = Math.max(Math.min(n, b), a + CUT_MIN_FRAMES - 1);
+      inF = Math.max(outF - len, a);
     } else {
-      outF = Math.max(Math.min(n, b, inF + CUT_MAX_FRAMES - 1), inF + CUT_MIN_FRAMES - 1);
+      outF = Math.min(n, b, inF + CUT_MAX_FRAMES - 1);
     }
     return { ...edit, inF, outF };
   }

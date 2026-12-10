@@ -2060,8 +2060,17 @@ test("cut timeline: edges stay inside the view and at least 3 s apart", () => {
   const e = L.cutEditFor(tlRec);
   assert.equal(L.cutSetEdge(e, "in", -999999).inF, e.view.a);
   assert.equal(L.cutSetEdge(e, "out", 999999).outF, e.view.b);
-  assert.equal(L.cutSetEdge(e, "in", 2590).inF, 2590 - L.CUT_MIN_FRAMES + 1);
-  assert.equal(L.cutSetEdge(e, "out", 0).outF, L.CUT_MIN_FRAMES - 1);
+  // 12/10：起點按在終點附近／後面 → 起點就在按的那格，終點往後推（長度不變，碰到顯示範圍就停）
+  assert.equal(L.cutSetEdge(e, "in", 2590).inF, 2590);
+  assert.equal(L.cutSetEdge(e, "in", 2590).outF, e.view.b);
+  assert.equal(L.cutSetEdge(e, "out", 0).outF, 0);
+  assert.equal(L.cutSetEdge(e, "out", 0).inF, e.view.a);
+  // 擴大範圍後，在原本成品後面設起點、再設終點：兩端都在按的格上
+  const wide = L.cutWiden(L.cutWiden(e));
+  const moved2 = L.cutSetEdge(L.cutSetEdge(wide, "in", 3000), "out", 3400);
+  assert.deepEqual([moved2.inF, moved2.outF], [3000, 3400]);
+  const short = L.cutSetEdge(L.cutSetEdge(e, "in", 100), "out", 300);
+  assert.deepEqual([L.cutSetEdge(short, "in", 290).inF, L.cutSetEdge(short, "in", 290).outF], [290, 490], "長度不變");
   assert.equal(L.cutSetEdge(e, "in", 12.4).inF, 12, "拖到格與格之間 → 最近的一格");
   const len = (x) => x.outF - x.inF + 1;
   assert.ok(len(L.cutSetEdge(e, "in", 2590)) * L.CUT_FRAME >= 3);
@@ -2084,7 +2093,10 @@ test("cut timeline keys: arrows move one frame (Shift 30), the selected edge or 
   e = L.cutSetHead(L.cutEditFor(tlRec), 100);
   assert.equal(L.cutKey(e, "i", false).edit.inF, 100);
   const in100 = L.cutSetHead(L.cutKey(e, "i", false).edit, 50);
-  assert.equal(L.cutKey(in100, "O", false).edit.outF, 100 + L.CUT_MIN_FRAMES - 1, "終點不能比起點早");
+  // 12/10：終點按在起點前面 → 終點就在按的那格，起點往前推、長度不變
+  const o50 = L.cutKey(in100, "O", false).edit;
+  assert.equal(o50.outF, 50);
+  assert.equal(o50.inF, Math.max(50 - (2590 - 100), in100.view.a), "起點往前推，碰到顯示範圍就停");
   assert.equal(L.cutKey(e, " ", false).action, "play");
   assert.equal(L.cutKey({ ...e, sel: "in" }, "Escape", false).edit.sel, "");
   assert.equal(L.cutKey(e, "a", false).action, null);
