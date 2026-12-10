@@ -251,10 +251,15 @@ def ready_until(segs: list[Segment], a: float, day: date, now: datetime, settle:
     """How far the recording is finished, without a gap, from a on; None when a itself is not yet."""
     done = (now - datetime.combine(day, datetime.min.time())).total_seconds() - settle
     end = None
-    for s in sorted((s for s in segs if s.start + 600 > a), key=lambda s: s.start):
+    later = sorted((s for s in segs if s.start + 600 > a), key=lambda s: s.start)
+    for i, s in enumerate(later):
         if (end is None and s.start > a) or (end is not None and s.start > end + 1.0) or s.start + 600 > done:
             break
         end = s.start + 600
+        # 檔案不一定剛好 10 分鐘一檔（16:51:02 那檔、下一檔 17:01:00 開始）：只算到下一檔開頭，
+        # 不然範圍碰到還在錄的下一檔，索引它會失敗、整輪出錯（12/10 17:02–17:10 每輪都失敗）
+        if i + 1 < len(later) and later[i + 1].start < end:
+            end = later[i + 1].start
     return end
 
 
@@ -1141,7 +1146,9 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         plan.append((rec, texts, a, b, need_a, need_b, hint, None if live else tp, early))
 
     if plan:
-        need = {s.path: s for _, _, _, _, na, nb, _, _, _ in plan for s in covering(segs, na, nb)}
+        # 還在錄的檔不索引（讀不到結尾會失敗、整輪出錯）；它的畫面等錄完下一輪再用
+        need = {s.path: s for _, _, _, _, na, nb, _, _, _ in plan for s in covering(segs, na, nb)
+                if now >= midnight + timedelta(seconds=s.start + 600 + cfg["recording_settle_seconds"])}
         index.ensure(sorted(need.values(), key=lambda s: s.start))
     claimed: dict[int, str] = {v.package_t0: v.slug for v in recs.values()
                                if v.status in (DONE, CUTTABLE) and v.package_t0 is not None}
