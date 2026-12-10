@@ -1303,12 +1303,13 @@ WATCH_LOOKBACK_MINUTES = 10     # 從啟動前這麼久開始補：接住剛播�
 
 
 def watch_since(prev: dict, started: datetime, watch_from: str) -> str:
-    """從幾點寫入的稿開始剪（12/09 使用者決定）：按下啟動前 10 分鐘起，但不早於 watch_from。
-    早上的稿別人已經處理過，晚班一開就從頭補一整天沒有意義。
+    """從幾點寫入的稿開始剪：當節次（整點）開頭前 10 分鐘起，但不早於 watch_from。
+    12/09 使用者決定只補按下啟動前 10 分鐘；12/10 改成從當節開頭補：15:30 才啟動，15:00 節開頭的稿也要剪
+    （整理工具會提早換節，所以再往前 10 分鐘）。早上的稿別人已經處理過，不從一整天的頭補。
     同一天上一次沒有正常結束（當掉、被結束，run_watch.cmd 重開）就沿用它的起點，不然中間那段會漏掉。"""
     if prev.get("state") == "running" and prev.get("day") == started.date().isoformat() and prev.get("since"):
         return str(prev["since"])
-    t = started - timedelta(minutes=WATCH_LOOKBACK_MINUTES)
+    t = started.replace(minute=0, second=0, microsecond=0) - timedelta(minutes=WATCH_LOOKBACK_MINUTES)
     own = "00:00" if t.date() < started.date() else f"{t:%H:%M}"
     return max(own, watch_from) if watch_from else own
 
