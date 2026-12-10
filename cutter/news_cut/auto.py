@@ -128,6 +128,7 @@ DEFAULTS = {
     "head2_match_min": 0.7,               # and the other at least this (it may fall in a dissolve)
     "head2_alone_min": 0.97,              # or the second this alike alone (the first frame a fade)
     "head_repeat": True,                  # a looped tape: start at the first round of its first shot
+    "head_dissolve_min": 0.6,             # 同上，首幀前後幾格至少這麼像（半透明疊著）
     "head_bar_places": True,              # nothing found: look frame by frame after this story's bar comes up
     "late_write_seconds": 240,            # written this much after the tool took it in as aired: look from then
     "late_write_max_seconds": 1800,

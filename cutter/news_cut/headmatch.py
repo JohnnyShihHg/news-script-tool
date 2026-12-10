@@ -170,6 +170,26 @@ def earlier_repeat(segs: list[Segment], t: float, lo: float, head: bytes, head2:
                 i += 10
                 continue
         return HeadMatch(frames[k][0], s1[k - i], sc2, -1.0)
+    return _repeat_by_second(frames, t, head, head2, step, cfg)
+
+
+def _repeat_by_second(frames, t: float, head: bytes, head2: bytes | None, step: int, cfg: dict) -> HeadMatch | None:
+    """The first frame under a transition (anchor dissolving into the tape), the one a second later clear.
+
+    12/10 大姐搶詐款: aired 18:04:42.35, the first frame only 0.71 there (dissolve) but the second 1.00 at
+    18:04:43.35; the same opening shot again at 18:06:14 matched both, and the clip was cut from there."""
+    if head2 is None:
+        return None
+    for j in range(step, len(frames)):
+        if frames[j][0] >= t - 2.0 + step / CH04_FPS:
+            break
+        if corr(frames[j][1], head2) < cfg["head2_alone_min"]:
+            continue
+        near = range(max(j - step - 3, 0), min(j - step + 4, len(frames)))
+        s1 = max(corr(frames[n][1], head) for n in near)
+        if s1 < cfg["head_dissolve_min"]:
+            continue
+        return HeadMatch(frames[j][0] - step / CH04_FPS, s1, corr(frames[j][1], head2), -1.0)
     return None
 
 
