@@ -1977,7 +1977,17 @@
     return Boolean(downOnBackdrop && upOnBackdrop);
   }
 
+  /**
+   * 畫面上有沒有開著的對話框（快捷鍵要不要讓給它）。`displays`：每個 .modal-backdrop 算出來的 display。
+   * 搜尋框、審查框關掉只是藏起來（display:none）、還留在頁面上；以前只看「有沒有這個元素」，
+   * 開過一次搜尋，剪輯頁的空白鍵就再也不播放、變成整頁往下捲（12/10 使用者回報）。
+   */
+  function anyBackdropShown(displays) {
+    return (displays ?? []).some((d) => d && d !== "none");
+  }
+
   return {
+    anyBackdropShown,
     backdropClickCloses,
     otherWrittenSlugs,
     collabShouldResetCache,

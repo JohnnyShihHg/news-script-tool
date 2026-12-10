@@ -116,6 +116,7 @@ const {
   collabShouldResetCache,
   otherWrittenSlugs,
   backdropClickCloses,
+  anyBackdropShown,
   cutRuntimeStep,
   cutCheckSummary,
   cutRuntimeProgressText,
@@ -656,7 +657,7 @@ el("list").addEventListener("click", (e) => {
 // ↑↓ 換上一則／下一則（游標在輸入框、選單或彈出視窗裡時不搶按鍵）。
 document.addEventListener("keydown", (e) => {
   if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
-  if (viewMode !== "script" || document.querySelector(".modal-backdrop")) return;
+  if (viewMode !== "script" || modalShown()) return;
   const a = document.activeElement;
   if (a && (a.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName) || a.closest("details.more"))) return;
   const at = visibleOrder.indexOf(selectedId);
@@ -1927,7 +1928,9 @@ function closeUnknownReview() {
   clearInterval(reviewBeepTimer);
   reviewBeepTimer = null;
   const box = el("unknownReview");
-  if (box) box.style.display = "none";
+  if (!box) return;
+  box.style.display = "none";
+  if (box.contains(document.activeElement)) document.activeElement.blur();
 }
 
 // --- 當天 rundown 的 slug 搜尋（v0.3.15）---
@@ -1958,7 +1961,11 @@ function openRundownSearch() {
         </div>
       </div>`;
     document.body.appendChild(box);
-    const close = () => { box.style.display = "none"; };
+    // 藏起來時把游標帶出來：留在看不見的搜尋欄，剪輯頁的空白鍵、方向鍵都會被它吃掉（12/10）
+    const close = () => {
+      box.style.display = "none";
+      if (box.contains(document.activeElement)) document.activeElement.blur();
+    };
     el("searchClose").addEventListener("click", close);
     closeOnBackdrop(box, close);
     box.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
@@ -2891,6 +2898,11 @@ function wireSettingsAccordion() {
   }
   const first = sections.find((sec) => sec.dataset.sec === remembered);
   if (first) setOpen(first);
+}
+
+/** 畫面上有開著的對話框（設定、搜尋、審查）：快捷鍵讓給它。藏起來的不算。 */
+function modalShown() {
+  return anyBackdropShown([...document.querySelectorAll(".modal-backdrop")].map((b) => getComputedStyle(b).display));
 }
 
 /** 點背景關掉：按下和放開都在背景上才關（在裡面按下、拖到外面放開不關）。 */
@@ -4322,7 +4334,7 @@ function cutLeaveOk() {
 // ← → I O 空白 Esc（§4.4）。游標在輸入框或設定視窗裡時不搶。
 document.addEventListener("keydown", (e) => {
   if (viewMode !== "cut" || !cutEdit || e.ctrlKey || e.altKey || e.metaKey) return;
-  if (document.querySelector(".modal-backdrop") || el("settingsBackdrop")) return;
+  if (modalShown()) return;
   const a = document.activeElement;
   if (a && (a.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName))) return;
   const r = cutKey(cutEdit, e.key, e.shiftKey, cutJumpPoints());

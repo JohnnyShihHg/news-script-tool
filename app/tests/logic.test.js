@@ -2306,6 +2306,12 @@ test("cut request state: waiting, waiting for tape, stale after 2 min, results o
   assert.equal(L.cutRequestState("甲", p, bad, now).kind, "waiting", "有新的需求在跑就先顯示出片中");
 });
 
+test("anyBackdropShown：關掉後藏起來的搜尋框不擋剪輯頁的空白鍵（12/10）", () => {
+  assert.equal(L.anyBackdropShown(["none"]), false, "開過又關掉的搜尋框：不算開著");
+  assert.equal(L.anyBackdropShown(["none", "flex"]), true, "設定頁開著：快捷鍵讓給它");
+  assert.equal(L.anyBackdropShown([]), false);
+});
+
 test("backdropClickCloses：按下和放開都在背景上才關設定頁", () => {
   assert.equal(L.backdropClickCloses(true, true), true, "在背景上點一下：關");
   assert.equal(L.backdropClickCloses(false, true), false, "在設定頁裡按下、拖到背景放開（選字、拖滑桿）：不關");
