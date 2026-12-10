@@ -56,6 +56,8 @@ DEFAULTS = {
     "live_max": 600.0,
     "live_credit_words": ["記", "者:", "氣象", "預報", "主播"],
     "live_lead_search": 8.0,             # how far before the first bar the cut into the story may be
+    "live_early": True,                   # LIVE 看到下一則標題條站穩就剪，不等滿 live_window_after（12/10）
+    "live_early_confirm": 20.0,           # 下一則標題條出現後，再錄這麼久都沒回到這則才算播完
     "live_tail_search": 40.0,            # how far after the last bar another story's bar may come
     "live_move": 8.0,                    # mean gray change (0-255) between frames that counts as changing
     "live_cut_min": 12.0,                # a cut or dissolve: at least this much at its peak ...
@@ -770,7 +772,7 @@ def _transitions(segs: list[Segment], lo: float, hi: float, work: Path, cfg: dic
 
 
 def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, others: list[Texts],
-             hint_a: float, hint_b: float, claimed: dict[int, str], cfg: dict) -> None:
+             hint_a: float, hint_b: float, claimed: dict[int, str], cfg: dict, early: bool = False) -> None:
     """A live link (LIVE / 4G): no tape, so the story is its bars on screen. It may show several bars in turn
     and pictures without one (inserts, the temperature box), so runs a little apart are one airing.
 
@@ -846,6 +848,14 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
                   or (not r.has_bar and not r.credit and row_score(texts, r, cfg) < cfg["match_min"]
                       and all(len(WEATHER_RE.sub("", s)) < cfg["others_min_chars"] for s in (r.bar, r.bar2))))]
     hi = after[0].t if after else last.t + 3.0
+    if early:
+        # 只錄到一部分：要看到別則的標題條，而且之後錄了 live_early_confirm 秒都沒再出現這則，才算播完。
+        # 沒到就照舊等（清掉原因，process_day 記成等待中）
+        nxt = next((r for r in after if _other_row(r, texts, cfg)), None)
+        if (nxt is None or rows[-1].t < nxt.t + cfg["live_early_confirm"]
+                or any(row_score(texts, r, cfg) >= cfg["match_min"] for r in rows if r.t > nxt.t)):
+            rec.reason = ""
+            return
     # the last cut before the next story's bar: cuts inside the live (box to full screen) come earlier
     # (12/04 外牆落險砸: the reporter's box going full screen at 58.4, the next story at 01.9)
     # the bar may stay up a moment after the picture has cut away (a 12/04 weather report: 1.5 s), so from a
@@ -1135,8 +1145,13 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             # whole length fits in it, cut now.
             ru = (ready_until(segs, need_a, day, now, cfg["recording_settle_seconds"])
                   if cfg["early_cut"] and tp.head is not None and cfg["head_match"] and not ev.manual else None)
+            # LIVE（沒帶長）：不等滿 15 分鐘，錄到下一則的標題條出現、站穩了就剪（12/10 使用者要求）
+            live_ru = (ready_until(segs, need_a, day, now, cfg["recording_settle_seconds"])
+                       if live and cfg["live_early"] and not ev.manual else None)
             if ru is not None and min(b, ru - tp.seconds - 10.0) > a:
                 b, need_b, early = min(b, ru - tp.seconds - 10.0), ru, True
+            elif live_ru is not None and live_ru > hint:
+                b, need_b, early = min(b, live_ru), live_ru, True
             elif now > midnight + timedelta(days=2):
                 rec.status, rec.reason = NOCLIP, "ch04 錄影缺這段"
                 continue
@@ -1163,7 +1178,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         try:
             rows = index.rows_between(segs, na, nb)
             if tp is None:
-                cut_live(rec, rows, segs, texts, others, a, b, claimed, cfg)
+                cut_live(rec, rows, segs, texts, others, a, b, claimed, cfg, early)
             else:
                 cut_points(rec, rows, segs, texts, others, a, b, claimed, cfg, tp, early)
         except Exception as e:
@@ -1173,7 +1188,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             if rec.start is None:              # not settled by the first frame yet: the full range decides later
                 rec.status, rec.reason, rec.notes, rec.score, rec.picture_end = WAIT, "ch04 錄影還沒錄完這段", kept, 0.0, None
                 continue
-            rec.notes.append("提早剪：帶子首幀已找到，錄影錄到播完就剪")
+            rec.notes.append("提早剪：下一則標題條已出現，不等滿 15 分鐘" if tp is None
+                             else "提早剪：帶子首幀已找到，錄影錄到播完就剪")
         if rec.start is None and cfg["draft"] and not rec.reason.startswith("程式錯誤"):
             draft_points(rec, hint, cfg)
         if rec.start is None:
