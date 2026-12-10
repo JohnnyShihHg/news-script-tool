@@ -80,6 +80,9 @@ DEFAULTS = {
     "draft_lead_max": 180.0,              # 找不到時放寬導言再找一次（找到的當草稿）；0＝不放寬
     "draft": True,                        # 切不出來的也從最接近播出的地方剪一份草稿，放待確認、手動校正（12/10）
     "draft_live_seconds": 120.0,          # 沒有帶長（LIVE）的草稿長度
+    "draft_credit": True,                 # 沒標題條的草稿：用片尾「…報導」字卡找播出位置（12/10 專題）
+    "credit_start_agree": 0.6,            # 字卡往前推帶長的起點，離畫面切換不能超過這麼多秒
+    "credit_foreign_top_max": 0.2,        # 範圍內別則天標的畫面比例上限
     "global_change": 0.5,                 # share of pixels changing at once: a cut
     "quiet": 0.15,
     "quiet_seconds": 1.0,
@@ -597,22 +600,64 @@ def check_tail(rec: Record, segs: list[Segment], tape: sources.Tape, cfg: dict) 
     rec.notes.append(f"片尾幀對不上：{where}")
 
 
-def draft_points(rec: Record, hint: float, cfg: dict) -> None:
+def credit_spans(rows: list[Row], segs: list[Segment], tops: list[str], length: float,
+                 lo: float, hi: float, taken: list[tuple[float, float]], cfg: dict) -> list[tuple[float, float]]:
+    """Where a story with no headline bar may have aired (12/10 專題：整段沒有標題條，只有片尾記者字卡).
+
+    Every package ends on the reporter credit (「…台北報導」), cut to the studio right after it. A credit
+    is this story's when, `length` before that cut, the picture also changes; the run between shows no
+    other story's top-left title; and no story already cut sits there.
+    """
+    runs: list[list[float]] = []
+    for r in rows:
+        if lo <= r.t <= hi and "報導" in r.bar + r.bar2 + r.credit:
+            if runs and r.t - runs[-1][-1] <= 4.0:
+                runs[-1].append(r.t)
+            else:
+                runs.append([r.t])
+    work = Path(tempfile.mkdtemp(prefix="autocut_"))
+    ffmpeg = cfg["ffmpeg"]
+    out = []
+    for run in runs:
+        last = run[-1]
+        cuts = [first - cfg["end_before_change"]
+                for first, _, _ in change_runs(_changes(segs, last - 1.0, last + 3.5, work, ffmpeg), cfg)
+                if first >= last - 0.2]
+        end = cuts[0] if cuts else last + 0.3
+        start = end - length
+        if start < lo or any(min(b, end) - max(a, start) > 5.0 for a, b in taken):
+            continue
+        near = [abs(l + cfg["start_after_change"] - start)
+                for _, l, _ in change_runs(_changes(segs, start - 4.0, start + 4.0, work, ffmpeg), cfg)]
+        if not near or min(near) > cfg["credit_start_agree"]:
+            continue
+        inside = [r for r in rows if start + 3.0 <= r.t <= end - 3.0]
+        foreign = [r for r in inside if len(r.top) >= 3 and not (tops and bar_score(tops, r.top) >= cfg["top_match_min"])]
+        if not inside or len(foreign) > cfg["credit_foreign_top_max"] * len(inside):
+            continue
+        out.append((round(start, 3), round(end, 3)))
+    return out
+
+
+def draft_points(rec: Record, hint: float, cfg: dict, span: tuple[float, float] | None = None) -> None:
     """No cut points: cut a draft from where the airing most likely starts, for a person to fix (12/10).
 
-    From the first bar seen (or the first start candidate), else from the write time; as long as the
-    tape minus its tail (LIVE: draft_live_seconds). Never claims the segment: a real cut may still own it.
+    `span`: where the reporter credit says it aired (credit_spans). Else from the first bar seen (or the
+    first start candidate), else from the write time; as long as the tape minus its tail (LIVE:
+    draft_live_seconds). Never claims the segment: a real cut may still own it.
     """
     start = rec.guess if rec.guess is not None else hint
     length = (rec.tape_seconds - cfg["tail_seconds"][0]) if rec.tape_seconds > 0 else cfg["draft_live_seconds"]
+    if span is not None:
+        start, length = span[0], span[1] - span[0]
     if length < 3.0:
         return
     why = rec.reason
     rec.start, rec.end = round(start, 3), round(start + length, 3)
     rec.start_clock, rec.end_clock = format_clock(rec.start), format_clock(rec.end)
     rec.check, rec.reason = DRAFT, ""
-    rec.notes.append(f"草稿：自動找不到切點（{why}），從{'標題條' if rec.guess is not None else '寫入時間'} "
-                     f"{rec.start_clock[:8]} 起剪 {length:.0f} 秒，請在剪輯頁校正")
+    src = "片尾記者字卡" if span is not None else ("標題條" if rec.guess is not None else "寫入時間")
+    rec.notes.append(f"草稿：自動找不到切點（{why}），從{src}推 {rec.start_clock[:8]} 起剪 {length:.0f} 秒，請在剪輯頁校正")
 
 
 def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, others: list[Texts],
@@ -1211,7 +1256,29 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             if rec.start is not None:
                 rec.notes.append(f"寫入後 {cfg['window_after']:g} 秒內沒找到（{first_try}），放寬到 {cfg['window_after_wide']:g} 秒才找到")
         if rec.start is None and cfg["draft"] and not rec.reason.startswith("程式錯誤"):
-            draft_points(rec, hint, cfg)
+            span = None
+            if cfg["draft_credit"] and tp is not None and rec.tape_seconds > 0:
+                # 標題條找不到或切不出來：找片尾記者字卡（12/10 專整體衛浴夯 整段沒標題條、寫入時已播完）
+                lo, hi = a, max(b, wide_b)
+                taken = [(v.start, v.end) for v in recs.values() if v is not rec and v.start is not None
+                         and v.end is not None and v.status in (DONE, CUTTABLE) and v.check != DRAFT]
+                taken += [(o["start"], o["end"]) for k, o in on_file.items() if k != rec.slug and k not in recs
+                          and o.get("status") == DONE and o.get("start") is not None and o.get("end") is not None
+                          and o.get("check") != DRAFT]
+                try:
+                    index.ensure(covering(segs, lo - 5.0, hi + 5.0))
+                    spans = credit_spans(index.rows_between(segs, lo - 5.0, hi + 5.0), segs, texts.tops,
+                                         rec.tape_seconds - cfg["tail_seconds"][0], lo, hi, taken, cfg)
+                except Exception as e:
+                    spans = []
+                    log(f"{rec.slug} 找片尾字卡出錯：{e}")
+                if rec.guess is not None:      # 看到過標題條：字卡要包住它
+                    spans = [sp for sp in spans if sp[0] - cfg["draft_lead_max"] <= rec.guess <= sp[1]]
+                if spans:
+                    span = min(spans, key=lambda sp: abs(sp[1] - hint))
+                    if len(spans) > 1:
+                        rec.notes.append(f"片尾字卡有 {len(spans)} 處都可能，取最接近寫入時間的")
+            draft_points(rec, hint, cfg, span)
         if rec.start is None:
             rec.status = NOCLIP
             log(f"不出片 {rec.slug}：{rec.reason}")
