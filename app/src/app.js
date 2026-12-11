@@ -3811,7 +3811,7 @@ function renderCut() {
         if (r.type === "divider") return `<div class="cut-divider">==== ${escapeHtml(r.hour || "？")} ====</div>`;
         const secs = cutSeconds(r.rec);
         return `<button class="cut-row${r.slug === cutSelected ? " selected" : ""}" data-slug="${escapeHtml(r.slug)}">
-          <span class="mono">${escapeHtml(cutClock(r.written))}</span>
+          <span class="mono" title="${escapeHtml(`寫入 ${r.written}`)}">${escapeHtml(cutClock(r.rec.start_clock || r.written))}</span>
           <span class="cut-slug">${escapeHtml(r.slug)}</span>
           <span class="mono muted">${secs === null ? "" : `${secs}s`}</span>
           <span class="cut-tag cut-${r.label.kind}">${escapeHtml(r.label.text)}</span>
@@ -3840,7 +3840,8 @@ function renderCutDetail() {
   const notes = [rec.reason, ...(rec.notes || [])].filter(Boolean);
   const video = rec.output
     ? `<video id="cutVideo" class="cut-video" controls preload="metadata" src="${escapeHtml(convertFileSrc(rec.output, "cutvideo"))}"></video>`
-    : `<div class="cut-novideo">${rec.status === "已剪輯" ? "找不到成品路徑" : "還沒有成品"}</div>`;
+    : `<div class="cut-novideo">${rec.hold ? "前一天寫過又抓新：只給草稿，用下方 ch04 預覽看，準的話按「對」就出片"
+        : rec.status === "已剪輯" ? "找不到成品路徑" : "還沒有成品"}</div>`;
   const right = review?.verdict === "對";
   // 時間軸跟著「這則目前的成品」：換一則或成品換新（重剪成功）才重來，20 秒重讀不打斷拖到一半的起訖。
   const editKey = `${cutSelected}|${rec.start}|${rec.end}`;

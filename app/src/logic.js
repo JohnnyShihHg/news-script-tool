@@ -1568,6 +1568,10 @@
     const status = rec && rec.status;
     if (status === "已剪輯") {
       const verdict = review && review.verdict;
+      // 前一天寫過又抓新（12/11）：只算了起訖、沒出片；按「對」後剪輯程式下一輪才出片
+      if (rec.hold && !rec.output) {
+        return verdict === "對" ? { text: "等出片", kind: "wait" } : { text: "草稿未出片", kind: "pending" };
+      }
       if (rec.check === "人工" || verdict === "對" || verdict === "重剪") return { text: "已確認", kind: "reviewed" };
       // 切點是猜的（自動找不到，從最接近播出的地方剪；12/10）：算待確認，標籤寫明是草稿
       if (rec.check === "草稿") return { text: "草稿", kind: "pending" };
@@ -1581,7 +1585,17 @@
   }
 
   /**
-   * 清單：依節次分組（新的節次在上），同節次依寫入時間新的在上，前面插 `==== 07 ====` 分隔。
+   * 剪輯頁排序用的播出時間（當天秒數）：剪好的用起點（rec.start），還沒剪的用寫入時間（"HH:MM:SS"，
+   * 24 節是 "24:02:14"）。都沒有回傳 -1。
+   */
+  function cutAiredAt(rec) {
+    if (rec && typeof rec.start === "number" && Number.isFinite(rec.start)) return rec.start;
+    const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(String((rec && rec.written) || ""));
+    return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3] || 0) : -1;
+  }
+
+  /**
+   * 清單：依節次分組（新的節次在上），同節次依播出時間新的在上（cutAiredAt），前面插 `==== 07 ====` 分隔。
    * filter："all"／"pending"（待確認）／"noclip"（不出片）。不處理的只有 showSkipped 才列。
    * 回傳 [{type:"divider", hour}] 與 [{type:"row", slug, written, hour, label, rec}] 交錯。
    */
@@ -1594,13 +1608,15 @@
       if (label.kind === "skip" && !o.showSkipped) continue;
       if (filter === "pending" && label.kind !== "pending") continue;
       if (filter === "noclip" && label.kind !== "noclip") continue;
-      rows.push({ type: "row", slug, written: String(rec.written || ""), hour: cutShowHour(rec.show), label, rec });
+      const written = String(rec.written || "");
+      rows.push({ type: "row", slug, written, at: cutAiredAt(rec), hour: cutShowHour(rec.show), label, rec });
     }
-    // 沒有節次的排最後；同節次寫入時間新的在上；同時間照 slug 排，畫面不跳。
+    // 沒有節次的排最後；同節次播出時間新的在上（晚寫入的稿不會插到前面，12/11 青菜園 19:19 播、19:26 寫入）；
+    // 同時間照 slug 排，畫面不跳。
     rows.sort((a, b) => {
       if (!a.hour !== !b.hour) return a.hour ? -1 : 1;
       if (a.hour !== b.hour) return a.hour < b.hour ? 1 : -1;
-      if (a.written !== b.written) return a.written < b.written ? 1 : -1;
+      if (a.at !== b.at) return a.at < b.at ? 1 : -1;
       return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
     });
     const out = [];
@@ -2055,6 +2071,7 @@
     cutShowHour,
     cutLabel,
     cutRows,
+    cutAiredAt,
     cutStats,
     statusBarView,
     writeParts,

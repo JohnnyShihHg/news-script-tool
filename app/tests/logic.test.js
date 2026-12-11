@@ -2018,6 +2018,27 @@ test("cut list: newest show on top, newest write on top within a show, dividers 
   ]);
 });
 
+test("cut list: within a show, rows go by air time (clip start), so a late write does not jump ahead", () => {
+  // 晚寫入：合成晚寫 19:19 播（start 69541）、19:26 才寫入；合成早播 19:16 播、19:15 寫入；合成等待 還沒剪，用寫入時間
+  const state = {
+    "合成早播1800": { status: "已剪輯", show: "1800", written: "19:15:36", start: 69380.2, check: "對上", tape_file: "a.mxf" },
+    "合成晚寫1800": { status: "已剪輯", show: "1800", written: "19:26:21", start: 69661.8, check: "對上", tape_file: "b.mxf" },
+    "合成後播1800": { status: "已剪輯", show: "1800", written: "19:24:47", start: 69900.0, check: "對上", tape_file: "c.mxf" },
+    "合成等待1800": { status: "等待中", show: "1800", written: "19:29:24" },
+  };
+  const flat = L.cutRows(state, {}, {}).filter((r) => r.type === "row").map((r) => r.slug);
+  assert.deepEqual(flat, ["合成等待1800", "合成後播1800", "合成晚寫1800", "合成早播1800"]);
+  assert.equal(L.cutAiredAt({ written: "24:02:14" }), 86534);
+  assert.equal(L.cutAiredAt({}), -1);
+});
+
+test("cut label: a held draft (re-air of yesterday's story) is pending until 對, then waits for the clip", () => {
+  const rec = { status: "已剪輯", show: "0700", written: "07:20:00", start: 26400, end: 26500, check: "對上", hold: true, output: "" };
+  assert.deepEqual(L.cutLabel(rec, null), { text: "草稿未出片", kind: "pending" });
+  assert.deepEqual(L.cutLabel(rec, { verdict: "對" }), { text: "等出片", kind: "wait" });
+  assert.deepEqual(L.cutLabel({ ...rec, output: "E:/x.mp4" }, { verdict: "對" }), { text: "已確認", kind: "reviewed" });
+});
+
 test("cut list: 不處理 is hidden unless asked for; filters keep only their kind", () => {
   assert.ok(!L.cutRows(cutState, {}, {}).some((r) => r.slug === "合成電話0800"));
   assert.ok(L.cutRows(cutState, {}, { showSkipped: true }).some((r) => r.slug === "合成電話0800"));

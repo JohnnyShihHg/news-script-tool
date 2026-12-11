@@ -76,6 +76,9 @@ DEFAULTS = {
     "window_back_to_show": True,          # 還找不到：往前放寬到寫入那一節的開頭（晚寫入的稿，12/11）
     "show_lead_seconds": 600,             # 節開頭再往前這麼多秒（整理工具會提早換節）
     "window_back_max": 3600,              # 往前最多放寬這麼多秒
+    "cut_reairs": True,                   # 文稿怎貼怎剪：同一天在別節又寫一次（抓新）另剪一支（12/11）
+    "prev_day_draft": True,               # 前一天寫過又抓新：只給草稿不出片，按「對」才出片（False＝當重播跳過）
+    "window_back_near": 600,              # 節次開頭超過上面那麼遠：改從正常範圍再往前這麼多秒（寫入前共 15 分，12/11）
     "manual_window_before": 7200,         # manual writes are made later, in batches
     "manual_window_after": 300,
     "match_min": 0.6,
@@ -233,6 +236,7 @@ class Record:
     updated: str = ""
     finished: str = ""            # when the clip was written to E: (or when it was given up on)
     check: str = ""               # 2B tail frame check: "對上" / "對不上" / "" (not checked)
+    hold: bool = False            # 前一天寫過又抓新：只算起訖不出片，剪輯頁按「對」才出片（12/11）
 
 
 class Logger:
@@ -1256,28 +1260,47 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     noted = sources.blocked_by_note(day, found)
     secs = sources.sections(day)
     airs = sources.aired(day)
+    last_key: dict[str, str] = {}                  # slug → 這個 slug 最近一次播出的紀錄鍵
     for ev in events:
         retry = False
-        if ev.slug in recs:
-            p = recs[ev.slug]
-            # 第一次寫入時畫面上根本沒這則（沒播的備用稿），後來又寫一次＝真的播了，改看這次（12/10 興宇遭掏空
-            # 21:58 寫入沒播、00:13 在 24 節播出又寫一次，以前被當重播跳過）。有剪到的才算重播
-            if not (p.status == NOCLIP and p.reason.startswith(NOT_SEEN) and day_clock(ev.when, day) > p.written):
-                continue                              # a later write of the same slug is a re-air
-            del recs[ev.slug]
-            retry = True
+        key = ev.slug
+        if ev.slug in last_key:
+            p = recs[last_key[ev.slug]]
+            sec = sources.section_at(secs, ev.when)
+            if p.status == NOCLIP and p.reason.startswith(NOT_SEEN) and day_clock(ev.when, day) > p.written:
+                # 第一次寫入時畫面上根本沒這則（沒播的備用稿），後來又寫一次＝真的播了，改看這次（12/10 興宇遭掏空
+                # 21:58 寫入沒播、00:13 在 24 節播出又寫一次，以前被當重播跳過）
+                key = last_key[ev.slug]
+                del recs[key]
+                retry = True
+            elif cfg["cut_reairs"] and sec and p.show and sec != p.show and p.status != SKIP:
+                # 文稿怎貼怎剪（12/11 使用者）：文稿工具在別節又寫一次（抓新）＝又播了一次，另剪一支，
+                # 鍵是「slug｜節次」（12/11 表舅外甥毆 1800 播、2000 抓新）。同一節再寫是重貼，不另剪
+                key = f"{ev.slug}｜{sec}"
+                if key in recs:
+                    continue
+            else:
+                continue
+        elif cfg["cut_reairs"]:
+            # 監看從 since 開始補：較早那次寫入不在 events 裡，看存檔（12/11 表舅外甥毆 1800 已剪、20:10 在 2000 抓新）
+            q, sec = old.get(ev.slug), sources.section_at(secs, ev.when)
+            if q and q.get("show") and sec and q["show"] != sec and q.get("status") != SKIP \
+                    and str(q.get("written", "")) < day_clock(ev.when, day) \
+                    and not (q.get("status") == NOCLIP and str(q.get("reason", "")).startswith(NOT_SEEN)):
+                key = f"{ev.slug}｜{sec}"
         if only and ev.slug not in only:
             continue
-        o = None if retry else old.get(ev.slug)
+        last_key[ev.slug] = key
+        o = None if retry else old.get(key)
         if o and o["status"] == NOCLIP and str(o.get("reason", "")).startswith(NOT_SEEN) and o.get("written", "") < day_clock(ev.when, day):
             o = None                                  # 存檔裡是較早那次沒播的寫入：這次是後來的寫入，重新判斷
         if o and o["status"] == SKIP and str(o.get("reason", "")).startswith("類型「"):
             o = None                                  # 類型規則會改（12/11 專字頭一律剪）：每輪重看，很快
         if o and o["status"] in (DONE, SKIP, NOCLIP) and not (o["status"] == NOCLIP and redo):
-            recs[ev.slug] = Record(**o)
+            recs[key] = Record(**o)
             continue
         rec = Record(ev.slug, day_clock(ev.when, day), ev.manual, updated=f"{now:%Y-%m-%d %H:%M:%S}")
-        recs[ev.slug] = rec
+        recs[key] = rec
         if ev.slug in xlist:
             rec.status, rec.reason = SKIP, "預列清單的 (X) 稿（不上網）"
             continue
@@ -1285,8 +1308,13 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             rec.status, rec.reason = SKIP, "不上網：" + noted[ev.slug]
             continue
         if ev.slug in prev:
-            rec.status, rec.reason = SKIP, f"前一天 {prev[ev.slug]['written'][:5]} 已寫入過（重播）"
-            continue
+            if not cfg["prev_day_draft"]:
+                rec.status, rec.reason = SKIP, f"前一天 {prev[ev.slug]['written'][:5]} 已寫入過（重播）"
+                continue
+            # 前一天寫過、今天文稿工具又寫（抓新）：每天會有不少，全出片太多（12/11 使用者）。照樣找起訖，
+            # 只給草稿不出片；剪輯頁看過抓得準按「對」，下一輪才出片
+            rec.hold = True
+            rec.notes.append(f"前一天 {prev[ev.slug]['written'][:5]} 寫過、今天又抓新：只給草稿不出片，按「對」才出片")
         hint = (ev.when - midnight).total_seconds()
         r, notes = find_story(rundowns, ev.slug, day, hint)
         rec.notes += notes
@@ -1429,7 +1457,13 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             # 寫得比播出晚很多（12/09 07:31 文稿工具才開，一次補寫 07 節前段 5 則；工具日誌沒有它們的納入時間）：
             # 往前放寬到寫入那一節的開頭前 10 分鐘。正常範圍找得到的不會走到這裡
             lo = show_t0 - cfg["show_lead_seconds"]
-            if lo < a - 30.0 and a - lo <= cfg["window_back_max"]:
+            where = f"{rec.show} 節開頭"
+            if a - lo > cfg["window_back_max"]:
+                # 節次開頭太遠（12/11 青菜園換人1800：19:19 播、文稿工具 9 分鐘沒跑輪次、19:26 才寫入，
+                # 1800 節開頭在 1 小時半前）：改往前找 window_back_near 秒
+                # 只找帶子首幀；片尾字卡草稿不跟著放寬（12/09 牆壁長店面 放寬後草稿落在廣告和別則上）
+                lo, where = a - cfg["window_back_near"], f"寫入前 {(cfg['window_before'] + cfg['window_back_near']) / 60:g} 分鐘"
+            if lo < a - 30.0:
                 first_try = rec.reason
                 rec.reason, rec.notes, rec.guess, rec.picture_end, rec.check = "", list(kept), None, None, ""
                 try:
@@ -1439,8 +1473,9 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                     rec.reason = f"程式錯誤：{e}"
                     log(f"{rec.slug} 錯誤\n{traceback.format_exc()}")
                 if rec.start is not None:
-                    rec.notes.append(f"寫入時間附近沒找到（{first_try}），往前放寬到 {rec.show} 節開頭才找到")
-                back_a = lo
+                    rec.notes.append(f"寫入時間附近沒找到（{first_try}），往前放寬到{where}才找到")
+                if where.endswith("節開頭"):
+                    back_a = lo
         if rec.start is None and cfg["draft"] and not rec.reason.startswith("程式錯誤"):
             span = None
             if cfg["draft_credit"] and tp is not None and rec.tape_seconds > 0:
@@ -1485,11 +1520,23 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             check_tail(rec, segs, tp, cfg)
         if drafted and rec.check != "對上":
             rec.check = DRAFT
+        if rec.hold:
+            rec.status, rec.finished = DONE, f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+            log(f"草稿（不出片）{rec.slug} {rec.start_clock}-{rec.end_clock}：前一天寫過又抓新，按「對」才出片")
+            continue
         if cfg["render"]:
             folder = root / f"{day:%m%d}"
             if not rec.tape_file or rec.check in ("對不上", DRAFT):
                 folder = folder / "待確認"           # no 2B tape (start from the bar alone), or its tail frame missing
             jobs.append((rec, folder / (rec.show or "未知節次") / (safe_name(rec.title or rec.slug) + ".mp4")))
+
+    # 只給草稿的（前一天寫過又抓新）：剪輯頁按了「對」才出片，放節次資料夾
+    if cfg["render"]:
+        reviews = load_reviews(root, day)
+        for k, v in recs.items():
+            if v.hold and v.status == DONE and not v.output and v.start is not None and \
+                    (reviews.get(k) or {}).get("verdict") == "對":
+                jobs.append((v, root / f"{day:%m%d}" / (v.show or "未知節次") / (safe_name(v.title or v.slug) + ".mp4")))
 
     def output(job) -> None:
         rec, out = job
