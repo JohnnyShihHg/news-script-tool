@@ -163,6 +163,21 @@ if ($hits.Count) {
   Pass "沒有空的 catch"
 }
 
+Step "文稿篩選按鈕不能連到剪輯頁的篩選"
+# 12/11：文稿頁的篩選用 querySelectorAll(".stat") 綁，剪輯頁的篩選（data-cut-filter）也是 .stat，
+# 按剪輯頁的「待確認」→ activeFilter 變 undefined、文稿清單整個變空。文稿頁只能綁 .stat[data-filter]。
+$appJs = [System.IO.File]::ReadAllText((Join-Path $root "app\src\app.js"))
+$indexHtml = [System.IO.File]::ReadAllText((Join-Path $root "app\src\index.html"))
+$bareStat = [regex]::Matches($appJs, 'querySelectorAll\(\s*"\.stat"\s*\)')
+$cutStats = [regex]::Matches($indexHtml, 'class="stat[^"]*"[^>]*data-cut-filter')
+if ($bareStat.Count -and $cutStats.Count) {
+  Fail "app.js 有 $($bareStat.Count) 處用 querySelectorAll(`".stat`") 綁全部 .stat，會連剪輯頁的 $($cutStats.Count) 個篩選按鈕一起綁；改成 .stat[data-filter]"
+} elseif (-not [regex]::IsMatch($appJs, 'querySelectorAll\(\s*"\.stat\[data-filter\]"\s*\)')) {
+  Fail "app.js 找不到文稿頁篩選按鈕的綁定（.stat[data-filter]），這個檢查要跟著改"
+} else {
+  Pass "文稿篩選只綁 .stat[data-filter]（剪輯頁篩選 $($cutStats.Count) 個不受影響）"
+}
+
 # ---------------------------------------------------------------- 4c. 內嵌樣式
 # App 的 CSP 是 style-src 'self'：HTML 字串裡的 style="…" 在 App 裡整個被擋掉（瀏覽器測試頁卻正常），
 # 0.4.4 剪輯時間軸的尺規、縮圖、波形因此全擠在最左邊。位置用 data-left 再由 JS 設 element.style。

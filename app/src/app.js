@@ -2397,10 +2397,12 @@ async function compareWithCollabDoc({ silent = false } = {}) {
     if (!silent) throw err;
   }
 }
-document.querySelectorAll(".stat").forEach((btn) => {
+// 只綁文稿頁的篩選（有 data-filter 的）：剪輯頁的篩選也用 .stat 的外觀（data-cut-filter），
+// 以前一起綁，按剪輯頁的「待確認」會把 activeFilter 設成 undefined、文稿清單整個變空（12/11）。
+document.querySelectorAll(".stat[data-filter]").forEach((btn) => {
   btn.addEventListener("click", () => {
     activeFilter = btn.dataset.filter;
-    document.querySelectorAll(".stat").forEach((b) => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".stat[data-filter]").forEach((b) => b.classList.toggle("active", b === btn));
     render();
   });
 });
