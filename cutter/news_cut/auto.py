@@ -12,6 +12,7 @@ Everything tunable is in config.json under the output root; the code only holds 
 from __future__ import annotations
 
 import csv
+from difflib import SequenceMatcher
 import json
 import os
 import queue
@@ -48,6 +49,11 @@ DEFAULTS = {
     "tape_dir": "",                       # 2B 帶長掃描的每日 txt 資料夾
     "rundown_url": "",                    # rundown XML 網址，{d}＝YYYYMMDD
     "sot_styles": ["sot", "短sot"],
+    # slug 開頭是這些字的一律照 SOT 剪，不看類型（12/11 使用者：專題「專」字頭的 BS 也要剪）
+    "always_cut_prefixes": ["專"],
+    "bs_whole": True,                     # 上面字頭的 BS／SOBS：剪上一則回棚到下一則開始前整段（含主播，12/11）
+    "bs_search": 240.0,                   # 往前／往後找上一則結尾、下一則標題條最多這麼遠
+    "bs_min": 8.0,                        # 算出來短於這個就不出片
     # live links (no tape): the airing is the run of this story's bars, from the cut into it to the cut out
     "live_styles": [],
     "live_start": "full",                # "full": from the cut out of the anchor two-box; "story": from the story's first cut
@@ -67,6 +73,9 @@ DEFAULTS = {
     "window_before": 300,                 # seconds before the write time the airing may start
     "window_after": 600,
     "window_after_wide": 300,             # 正常範圍找不到時，放寬到寫入後這麼多秒再找一次（節目比 rundown 晚，12/10）
+    "window_back_to_show": True,          # 還找不到：往前放寬到寫入那一節的開頭（晚寫入的稿，12/11）
+    "show_lead_seconds": 600,             # 節開頭再往前這麼多秒（整理工具會提早換節）
+    "window_back_max": 3600,              # 往前最多放寬這麼多秒
     "manual_window_before": 7200,         # manual writes are made later, in batches
     "manual_window_after": 300,
     "match_min": 0.6,
@@ -139,6 +148,14 @@ DEFAULTS = {
     "head_bar_places": True,              # nothing found: look frame by frame after this story's bar comes up
     "late_write_seconds": 240,            # written this much after the tool took it in as aired: look from then
     "late_write_max_seconds": 1800,
+    "head_clean": True,                   # 開頭幾格還疊著主播（溶接）：起點往後移到乾淨格（12/11）
+    "head_clean_max_frames": 6,           # 最多往後移這麼多格（0.2 秒）
+    "head_clean_prev": 0.5,               # 第 0 格跟起點前的畫面（主播）至少這麼像，才算還疊著主播
+    "head_clean_drop": 0.3,               # 乾淨格跟主播的相似度比第 0 格低這麼多（主播淡掉了；慢慢搖鏡掉不了這麼快）
+    "head_clean_drop_same": 0.15,         # 第 0 格整格就是主播時，掉這麼多就算切過去了
+    "head_clean_dissolve_frames": 3,      # 疊著主播的溶接最多這麼多格（第 0 格整格是主播時看到 max_frames）
+    "head_clean_sudden": 0.92,            # 乾淨格跟 2 格前低於這個：是突然換的畫面，不是鏡頭在動
+    "head_clean_steady": 0.9,             # 乾淨格跟下一格至少這麼像（不是還在溶）
     "head_hold": 0.01,                    # a held picture: take the first frame this close to the best
     "edge_change_min": 20.0,              # a start must change the picture's edges this much (0-255 gray)
     "edge_after": 2.0,                  # a start whose bar is still another story's this long after is dropped                    # and this far after it for the title coming up
@@ -160,6 +177,7 @@ DONE = "已剪輯"
 SKIP = "不處理"
 NOCLIP = "不出片"
 DRAFT = "草稿"                  # Record.check: cut points are a guess, the clip waits for a person
+NOT_SEEN = "畫面上找不到這則（可能沒播）"   # NOCLIP reason: no bar, first frame or credit seen at all
 CUTTABLE = "可剪"          # decided, render pending / disabled
 
 
@@ -572,6 +590,52 @@ def cut_by_head(rec: Record, rows: list[Row], segs: list[Segment], tape: sources
     return True
 
 
+def skip_dissolve_head(rec: Record, segs: list[Segment], cfg: dict) -> None:
+    """開頭幾格還疊著前一個畫面（主播棚溶接進帶子，半透明）：起點往後移到乾淨的那格，結尾不動。
+
+    12/11 使用者：成品第一格常夾到半透明的主播收尾。看過圖的例子（12/09 追債當街擄、12/10 當選被爆打、
+    12/09 美加不軍演）：帶子第 0 格播出時導播正從主播溶進來，開頭 1–2 格是兩個畫面疊在一起。
+    只用 ch04 自己的格比（帶子首幀縮圖跟 ch04 的亮度、字卡不同，拿它比會把乾淨的格也當成溶接）。
+    起點前的畫面當「主播」：第 0 格要明顯還像它（head_clean_prev），才往後 6 格內找跟主播的相似度掉了
+    head_clean_drop、下一格也站穩的那格。慢慢搖鏡（12/09 鯖魚變奢侈，6 格只掉 0.17）、跟主播本來就不像的
+    乾淨開頭（威秀、狗吠、阿婆）不會動；12/09 藍再逼宮 開頭 2 格是上一個鏡頭，移 2 格。"""
+    if not cfg["head_clean"] or rec.start is None or rec.end is None:
+        return
+    from .headmatch import corr, decode
+    fps = 30000 / 1001
+    n = int(cfg["head_clean_max_frames"])
+    s = rec.start
+    frames = decode(segs, s - 5 / fps, s + (n + 6) / fps, Path(tempfile.mkdtemp(prefix="autocut_")), cfg["ffmpeg"])
+    if not frames:
+        return
+    i0 = min(range(len(frames)), key=lambda i: abs(frames[i][0] - s))     # 成品第 0 格
+    if i0 < 3 or i0 + n + 3 >= len(frames):
+        return
+    pic = [f for _, f in frames]
+    f0 = pic[i0]
+    best = None
+    for back in (1, 3):                          # 起點前 1 格、3 格當「前一個畫面」（溶接可能比起點早開始）
+        a = pic[i0 - back]
+        a0 = corr(f0, a)
+        if a0 < cfg["head_clean_prev"]:
+            continue                             # 第 0 格裡看不出前一個畫面：乾淨的
+        # 第 0 格就是前一個畫面本身（起點早了幾格，12/09 追窄路輾斃 開頭 4 格整格是主播）：掉一點就算換了
+        same = a0 >= 0.97
+        drop = cfg["head_clean_drop_same"] if same else cfg["head_clean_drop"]
+        # 溶接很快（2–3 格）；慢慢搖鏡 5、6 格也會掉這麼多（12/09 威秀、鯖魚），所以只看前 3 格
+        for k in range(1, (n if same else min(n, cfg["head_clean_dissolve_frames"])) + 1):
+            fk = pic[i0 + k]
+            # 而且是在 2 格內突然變的（溶接、切換），不是一路慢慢變（12/09 鯖魚變奢侈 起點前後是同一個搖鏡）
+            sudden = corr(pic[i0 + max(k - 2, 0)], fk) < cfg["head_clean_sudden"]
+            if corr(fk, a) <= a0 - drop and sudden and corr(fk, pic[i0 + k + 1]) >= cfg["head_clean_steady"]:
+                best = k if best is None else min(best, k)
+                break
+    if best:
+        rec.start = round(frames[i0 + best][0], 3)
+        rec.start_clock = format_clock(rec.start)
+        rec.notes.append(f"開頭 {best} 格還是前一個畫面（主播溶接殘影），起點往後 {best} 格")
+
+
 def check_tail(rec: Record, segs: list[Segment], tape: sources.Tape, cfg: dict) -> None:
     """Is the tape's tail frame (scan: file − tail safety) on ch04 where the start puts it? Sets rec.check.
 
@@ -801,6 +865,61 @@ def _other_row(r: Row, texts: Texts, cfg: dict) -> bool:
             and row_score(texts, r, cfg) < cfg["match_min"])   # mostly Chinese: not a misread of a moving graphic
 
 
+def cut_bs(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, hint_a: float, hint_b: float,
+           cfg: dict) -> None:
+    """專題 BS／SOBS（12/11 使用者）：上一則結束回棚主播就開始講，中間可能帶一點這則的畫面，講完接著講下一則。
+    剪整段含主播：上一則結束後的第一個切換 → 下一則標題條出現前的最後一個切換。
+
+    標題條常讀不清楚（12/11 專饗賓法說會 15:20:16–15:21:12 只有 15:20:25 一格讀到），所以只要有一格讀到就算；
+    上一則的結尾＝讀到這則之前最後一格「別則標題條（連 3 格）」或「…報導」字卡，下一則＝之後第一格別則標題條、
+    或標題條消失（片頭、預告）。"""
+    hits = [r for r in rows if hint_a <= r.t <= hint_b and row_score(texts, r, cfg) >= cfg["match_min"]]
+    if not hits:
+        rec.reason = "寫入時間附近的 ch04 畫面找不到這則的標題條"
+        return
+    # 別則：別的標題條連 3 格都一樣。SOBS 的 SO 段字幕也在標題條位置、每 1–2 格就換（12/11 專台南開江紀
+    # 10:50:58–10:51:24），不算
+    other = set()
+    for i in range(len(rows) - 2):
+        w = rows[i:i + 3]
+        if all(_other_row(q, texts, cfg) for q in w) and \
+                all(SequenceMatcher(None, w[0].text, q.text).ratio() >= 0.6 for q in w[1:]):
+            other.add(w[0].t)
+    mid = (hint_a + hint_b) / 2
+    first = last = min(hits, key=lambda r: abs(r.t - mid))
+    for r in sorted(hits, key=lambda r: r.t):            # 同一段（中間沒有別則）的都算進來
+        if r.t < first.t and not any(r.t < t < first.t for t in other):
+            first = r
+        if r.t > last.t and not any(last.t < t < r.t for t in other):
+            last = r
+    rec.guess = first.t
+    rec.score = round(max(row_score(texts, r, cfg) for r in hits), 2)
+    prev = [r for r in rows if first.t - cfg["bs_search"] <= r.t < first.t
+            and (r.t in other or "報導" in r.bar + r.bar2 + r.credit)]
+    # 下一則：別則標題條，或標題條連兩格不見（片頭／預告／廣告，12/11 專饗賓 15:21:10 進「NEXT ON」）
+    after = [r for r in rows if last.t < r.t <= last.t + cfg["bs_search"]]
+    nxt = [r for i, r in enumerate(after) if r.t in other
+           or (not r.has_bar and i + 1 < len(after) and not after[i + 1].has_bar)]
+    if not prev or not nxt:
+        rec.reason = f"專題 BS：前後 {cfg['bs_search']:.0f} 秒內找不到{'上一則的結尾' if not prev else '下一則的標題條'}"
+        return
+    work = Path(tempfile.mkdtemp(prefix="autocut_"))
+    lo = prev[-1].t
+    cuts = _transitions(segs, lo, first.t + 0.1, work, cfg)
+    start = cuts[0][1] + 1 / 29.97 if cuts else lo + 1.5
+    hi = nxt[0].t
+    before = max([r.t for r in rows if last.t <= r.t < hi] + [last.t])
+    cuts = _transitions(segs, before, hi + 0.1, work, cfg)
+    end = cuts[-1][0] - 1 / 29.97 if cuts else before
+    if end - start < cfg["bs_min"]:
+        rec.reason = f"專題 BS：算出來只有 {end - start:.0f} 秒"
+        return
+    rec.start, rec.end = round(start, 3), round(end, 3)
+    rec.start_clock, rec.end_clock = format_clock(rec.start), format_clock(rec.end)
+    rec.notes.append(f"上一則結尾 {format_clock(lo)[:8]} 後切回棚 → 下一則標題條 {format_clock(hi)[:8]} 前，"
+                     f"{end - start:.0f} 秒" + ("" if cuts else "（結尾找不到切換，用最後一格）"))
+
+
 def _transitions(segs: list[Segment], lo: float, hi: float, work: Path, cfg: dict) -> list[tuple[float, float, float]]:
     """Cuts and short dissolves/wipes in [lo, hi], every frame: (first new frame, last changing frame, peak).
 
@@ -1007,6 +1126,13 @@ def cut_points_by_tag(rec: Record, rows: list[Row], segs: list[Segment], bars: l
 
 # ---------------------------------------------------------------- one day
 
+def show_start(show: str) -> float | None:
+    """"0700" → 25200 (seconds from the day's midnight; "2400" = 86400). Not a show folder: None."""
+    if not (len(show) == 4 and show.isdigit()):
+        return None
+    return int(show[:2]) * 3600 + int(show[2:]) * 60
+
+
 def day_clock(when: datetime, day: date) -> str:
     """"HH:MM:SS" counted from `day`'s midnight: the small hours of the next day are 24:00–25:59."""
     s = int((when - datetime.combine(day, datetime.min.time())).total_seconds())
@@ -1117,6 +1243,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
 
     # first pass: who is a candidate, and the window to look in
     plan = []
+    bs_slugs: set[str] = set()     # 專題 BS：照 LIVE 用標題條剪整段、不跳主播導言
     tops = load_tops(day, root, cfg["xml_refresh_minutes"], log, cfg["rundown_url"])
     written_bars: list[tuple[float, str, Texts]] = []   # every written story, for telling stories apart
     for ev in events:
@@ -1130,11 +1257,22 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     secs = sources.sections(day)
     airs = sources.aired(day)
     for ev in events:
+        retry = False
         if ev.slug in recs:
-            continue                                  # a later write of the same slug is a re-air
+            p = recs[ev.slug]
+            # 第一次寫入時畫面上根本沒這則（沒播的備用稿），後來又寫一次＝真的播了，改看這次（12/10 興宇遭掏空
+            # 21:58 寫入沒播、00:13 在 24 節播出又寫一次，以前被當重播跳過）。有剪到的才算重播
+            if not (p.status == NOCLIP and p.reason.startswith(NOT_SEEN) and day_clock(ev.when, day) > p.written):
+                continue                              # a later write of the same slug is a re-air
+            del recs[ev.slug]
+            retry = True
         if only and ev.slug not in only:
             continue
-        o = old.get(ev.slug)
+        o = None if retry else old.get(ev.slug)
+        if o and o["status"] == NOCLIP and str(o.get("reason", "")).startswith(NOT_SEEN) and o.get("written", "") < day_clock(ev.when, day):
+            o = None                                  # 存檔裡是較早那次沒播的寫入：這次是後來的寫入，重新判斷
+        if o and o["status"] == SKIP and str(o.get("reason", "")).startswith("類型「"):
+            o = None                                  # 類型規則會改（12/11 專字頭一律剪）：每輪重看，很快
         if o and o["status"] in (DONE, SKIP, NOCLIP) and not (o["status"] == NOCLIP and redo):
             recs[ev.slug] = Record(**o)
             continue
@@ -1172,9 +1310,20 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             # rundown 的類型欄空白，但 slug 寫明是推播（12/10 國際推播1500）：照 LIVE 剪
             live = True
             rec.notes.append("rundown 類型空白，slug 是推播，照 LIVE 剪")
+        bare = re.sub(r"^\([^)]*\)", "", ev.slug).strip()
+        prefixed = any(p and bare.startswith(p) for p in cfg["always_cut_prefixes"])
+        if prefixed and cfg["bs_whole"] and "bs" in r.style.strip().lower():
+            # 專題 BS／SOBS（12/11 使用者）：上一則結束回棚主播就開始講，中間可能帶一點這則的畫面（沒聲音）
+            # 或一段 SO，講完接著講下一則。剪整段含主播：上一則回棚 → 下一則帶子開始前
+            # 沒有帶長可用（主播講多久不一定）：跟 LIVE 一樣等錄影、用畫面找範圍（cut_bs）
+            rec.notes.append(f"專題 {r.style.strip()}：從上一則結束回棚剪到下一則開始前（含主播）")
+            live = True
+            bs_slugs.add(ev.slug)
         if r.style.strip().lower() not in styles and not live:
-            rec.status, rec.reason = SKIP, f"類型「{r.style or '空白'}」不是 SOT"
-            continue
+            if not prefixed:
+                rec.status, rec.reason = SKIP, f"類型「{r.style or '空白'}」不是 SOT"
+                continue
+            rec.notes.append(f"類型「{r.style or '空白'}」不是 SOT，但 slug 是「{bare[0]}」字頭，照 SOT 剪")
         tp = sources.tape_for(tapes, ev.slug, ev.when) if not live else             sources.Tape("", cfg["live_window_after"] - cfg["window_after"], ev.when)   # no tape: the range to wait for
         if tp is None:
             waited = now - ev.when
@@ -1239,7 +1388,10 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         try:
             rows = index.rows_between(segs, na, nb)
             if tp is None:
-                cut_live(rec, rows, segs, texts, others, a, b, claimed, cfg, early)
+                if rec.slug in bs_slugs:
+                    cut_bs(rec, rows, segs, texts, a, b, cfg)
+                else:
+                    cut_live(rec, rows, segs, texts, others, a, b, claimed, cfg, early)
             else:
                 cut_points(rec, rows, segs, texts, others, a, b, claimed, cfg, tp, early)
         except Exception as e:
@@ -1270,11 +1422,30 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 log(f"{rec.slug} 錯誤\n{traceback.format_exc()}")
             if rec.start is not None:
                 rec.notes.append(f"寫入後 {cfg['window_after']:g} 秒內沒找到（{first_try}），放寬到 {cfg['window_after_wide']:g} 秒才找到")
+        back_a = a
+        show_t0 = show_start(rec.show)
+        if (rec.start is None and not early and tp is not None and cfg["window_back_to_show"]
+                and show_t0 is not None and not rec.reason.startswith("程式錯誤")):
+            # 寫得比播出晚很多（12/09 07:31 文稿工具才開，一次補寫 07 節前段 5 則；工具日誌沒有它們的納入時間）：
+            # 往前放寬到寫入那一節的開頭前 10 分鐘。正常範圍找得到的不會走到這裡
+            lo = show_t0 - cfg["show_lead_seconds"]
+            if lo < a - 30.0 and a - lo <= cfg["window_back_max"]:
+                first_try = rec.reason
+                rec.reason, rec.notes, rec.guess, rec.picture_end, rec.check = "", list(kept), None, None, ""
+                try:
+                    index.ensure(covering(segs, lo - 80.0, a))
+                    cut_points(rec, index.rows_between(segs, lo - 80.0, nb), segs, texts, others, lo, b, claimed, cfg, tp)
+                except Exception as e:
+                    rec.reason = f"程式錯誤：{e}"
+                    log(f"{rec.slug} 錯誤\n{traceback.format_exc()}")
+                if rec.start is not None:
+                    rec.notes.append(f"寫入時間附近沒找到（{first_try}），往前放寬到 {rec.show} 節開頭才找到")
+                back_a = lo
         if rec.start is None and cfg["draft"] and not rec.reason.startswith("程式錯誤"):
             span = None
             if cfg["draft_credit"] and tp is not None and rec.tape_seconds > 0:
                 # 標題條找不到或切不出來：找片尾記者字卡（12/10 專整體衛浴夯 整段沒標題條、寫入時已播完）
-                lo, hi = a, max(b, wide_b)
+                lo, hi = back_a, max(b, wide_b)
                 taken = [(v.start, v.end) for v in recs.values() if v is not rec and v.start is not None
                          and v.end is not None and v.status in (DONE, CUTTABLE) and v.check != DRAFT]
                 taken += [(o["start"], o["end"]) for k, o in on_file.items() if k != rec.slug and k not in recs
@@ -1293,13 +1464,23 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                     span = min(spans, key=lambda sp: abs(sp[1] - hint))
                     if len(spans) > 1:
                         rec.notes.append(f"片尾字卡有 {len(spans)} 處都可能，取最接近寫入時間的")
-            draft_points(rec, hint, cfg, span)
+            if span is None and rec.guess is None:
+                # 標題條、帶子首幀、片尾字卡都沒看到：從寫入時間剪的草稿是別則的畫面（12/10 興宇遭掏空、
+                # 涮乃葉農藥 21:58 是 ENDING 下的備用稿、當時沒播），不出片
+                rec.reason = f"{NOT_SEEN}：{rec.reason}" if rec.reason else NOT_SEEN
+            else:
+                draft_points(rec, hint, cfg, span)
         if rec.start is None:
             rec.status = NOCLIP
             log(f"不出片 {rec.slug}：{rec.reason}")
             continue
         drafted = rec.check == DRAFT
         rec.status, rec.reason = CUTTABLE, ""
+        if not drafted and tp is not None:
+            try:
+                skip_dissolve_head(rec, segs, cfg)
+            except Exception as e:
+                log(f"{rec.slug} 檢查開頭溶接出錯：{e}")
         if tp is not None and rec.tape_file:
             check_tail(rec, segs, tp, cfg)
         if drafted and rec.check != "對上":
