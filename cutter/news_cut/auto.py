@@ -1007,6 +1007,12 @@ def cut_points_by_tag(rec: Record, rows: list[Row], segs: list[Segment], bars: l
 
 # ---------------------------------------------------------------- one day
 
+def day_clock(when: datetime, day: date) -> str:
+    """"HH:MM:SS" counted from `day`'s midnight: the small hours of the next day are 24:00–25:59."""
+    s = int((when - datetime.combine(day, datetime.min.time())).total_seconds())
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 0 else f"{when:%H:%M:%S}"
+
+
 def load_rundowns(day: date) -> dict[date, dict[str, list[RundownStory]]]:
     out = {}
     for d in (day - timedelta(days=1), day):
@@ -1097,10 +1103,11 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         prev.pop(s, None)
     recs: dict[str, Record] = {}
     events = sources.write_events(day) + sources.extra_writes(day, root)
+    # 播出日的鐘點：隔天凌晨記成 24:xx（24 節 00:02 寫入的稿＝"24:02"），才比得過 since／until
     if since:
-        events = [ev for ev in events if f"{ev.when:%H:%M}" >= since]
+        events = [ev for ev in events if day_clock(ev.when, day)[:5] >= since]
     if until:
-        events = [ev for ev in events if f"{ev.when:%H:%M}" < until]
+        events = [ev for ev in events if day_clock(ev.when, day)[:5] < until]
     rundowns = load_rundowns(day)
     tapes = sources.load_tapes([day - timedelta(days=1), day], cfg["tape_dir"])
     segs = day_segments(day, cfg["recording_root"])
@@ -1131,7 +1138,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         if o and o["status"] in (DONE, SKIP, NOCLIP) and not (o["status"] == NOCLIP and redo):
             recs[ev.slug] = Record(**o)
             continue
-        rec = Record(ev.slug, f"{ev.when:%H:%M:%S}", ev.manual, updated=f"{now:%Y-%m-%d %H:%M:%S}")
+        rec = Record(ev.slug, day_clock(ev.when, day), ev.manual, updated=f"{now:%Y-%m-%d %H:%M:%S}")
         recs[ev.slug] = rec
         if ev.slug in xlist:
             rec.status, rec.reason = SKIP, "預列清單的 (X) 稿（不上網）"
@@ -1422,15 +1429,17 @@ def watch_status(root: Path) -> dict:
 WATCH_LOOKBACK_MINUTES = 10     # 從啟動前這麼久開始補：接住剛播完、還沒剪的那則
 
 
-def watch_since(prev: dict, started: datetime, watch_from: str) -> str:
+def watch_since(prev: dict, started: datetime, watch_from: str, day0: date | None = None) -> str:
     """從幾點寫入的稿開始剪：當節次（整點）開頭前 10 分鐘起，但不早於 watch_from。
     12/09 使用者決定只補按下啟動前 10 分鐘；12/10 改成從當節開頭補：15:30 才啟動，15:00 節開頭的稿也要剪
     （整理工具會提早換節，所以再往前 10 分鐘）。早上的稿別人已經處理過，不從一整天的頭補。
-    同一天上一次沒有正常結束（當掉、被結束，run_watch.cmd 重開）就沿用它的起點，不然中間那段會漏掉。"""
-    if prev.get("state") == "running" and prev.get("day") == started.date().isoformat() and prev.get("since"):
+    同一天上一次沒有正常結束（當掉、被結束，run_watch.cmd 重開）就沿用它的起點，不然中間那段會漏掉。
+    `day0` 是播出日（12/11）：00:03 啟動算 12/10 的 24 節，起點 23:50（播出日的鐘點，隔天凌晨是 24:xx）。"""
+    day0 = day0 or started.date()
+    if prev.get("state") == "running" and prev.get("day") == day0.isoformat() and prev.get("since"):
         return str(prev["since"])
     t = started.replace(minute=0, second=0, microsecond=0) - timedelta(minutes=WATCH_LOOKBACK_MINUTES)
-    own = "00:00" if t.date() < started.date() else f"{t:%H:%M}"
+    own = "00:00" if t < datetime.combine(day0, datetime.min.time()) else day_clock(t, day0)[:5]
     return max(own, watch_from) if watch_from else own
 
 
@@ -1521,8 +1530,10 @@ def watch() -> None:
     started = datetime.now()
     # 開始那天。有作業結束時間時一律處理這一天、照這一天的結束時間停：23:59 結束、還在等的稿
     # 會跨過午夜，以前會變成換到隔天、一路跑到隔天的結束時間（12/09 改）。
-    day0 = started.date()
-    since = watch_since(other, started, cfg0["watch_from"])
+    # 用播出日，不用日曆日：00:03 重開還是 12/10 的 24 節（12/11 改；以前變成 12/11、整晚讀不到稿）。
+    day_start = sources.day_start()
+    day0 = sources.broadcast_day(started, day_start)
+    since = watch_since(other, started, cfg0["watch_from"], day0)
     status = _Status(root, {"state": "running", "pid": os.getpid(), "host": os.environ.get("COMPUTERNAME", ""),
                             "started": f"{started:%Y-%m-%d %H:%M:%S}", "day": day0.isoformat(), "since": since,
                             "from": cfg0["watch_from"], "until": cfg0["watch_until"], "round": "", "ended": "",
@@ -1551,7 +1562,7 @@ def watch() -> None:
                     cleanup(root, cfg["old_keep_days"], cfg["clip_keep_days"], log)
                 except OSError:
                     log(f"清理舊版失敗\n{traceback.format_exc()}")
-            for d in ((day0,) if cfg["watch_until"] else (now.date(),)):
+            for d in ((day0,) if cfg["watch_until"] else (sources.broadcast_day(now, day_start),)):
                 try:
                     # index each segment as soon as it closes, so a story ending in it need not wait the 45 s
                     segs = day_segments(d, cfg["recording_root"])

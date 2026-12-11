@@ -2038,6 +2038,15 @@ test("cut day key and show hour", () => {
   assert.equal(L.cutShowHour("未知節次"), "");
 });
 
+test("the cut page opens on the broadcast day: 00:16 is still the day before (24 節)", () => {
+  // 12/11 00:16 opened the page on 12/11 and showed nothing; the 24 show belongs to 12/10
+  assert.equal(L.cutDefaultDay(new Date(2026, 11, 11, 0, 16), "02:00"), "2026-12-10");
+  assert.equal(L.cutDefaultDay(new Date(2026, 11, 11, 1, 59), "02:00"), "2026-12-10");
+  assert.equal(L.cutDefaultDay(new Date(2026, 11, 11, 2, 0), "02:00"), "2026-12-11");
+  assert.equal(L.cutDefaultDay(new Date(2026, 11, 11, 15, 30), "02:00"), "2026-12-11");
+  assert.equal(L.cutDefaultDay(new Date(2027, 0, 1, 0, 30), ""), "2026-12-31");   // 沒設定 → 02:00
+});
+
 // 合成的一則：07:17:31.649 起、2591 格（約 86.5 秒）
 const tlRec = { start: 26251.649, end: 26251.649 + 2591 * L.CUT_FRAME, status: "已剪輯" };
 

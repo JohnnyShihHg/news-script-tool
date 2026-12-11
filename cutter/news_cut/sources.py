@@ -43,14 +43,51 @@ class Tape:
     tail2: bytes | None = None           # and the one a second before
 
 
-def write_events(day: date, log_dir: Path = LOG_DIR) -> list[WriteEvent]:
-    """Every slug written on `day`, in log order (one entry per write, repeats kept)."""
-    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
-    if not path.exists():
-        return []
+STAMP_RE = re.compile(r"^\d{4}-\d\d-\d\d (\d\d:\d\d):\d\d ")
+DEFAULT_DAY_START = "02:00"
+
+
+def day_start(config_dir: Path | None = None) -> str:
+    """播出日分界（"HH:MM"），跟文稿工具同一個設定（config.toml 的 inews.broadcast_day_start，預設 02:00）。"""
+    import tomllib
+    try:
+        path = Path(config_dir or TOOL_DIR / "config") / "config.toml"
+        text = str(tomllib.loads(path.read_text(encoding="utf-8")).get("inews", {}).get("broadcast_day_start", ""))
+    except (OSError, ValueError):
+        text = ""
+    return text if re.fullmatch(r"\d\d:\d\d", text) else DEFAULT_DAY_START
+
+
+def broadcast_day(when: datetime, start: str = DEFAULT_DAY_START) -> date:
+    """這個時間屬於哪個播出日：分界（02:00）以前算前一天（24 節 00:00–01:00 是前一天的節目）。"""
+    return when.date() - timedelta(days=1) if f"{when:%H:%M}" < start else when.date()
+
+
+def log_lines(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> list[str]:
+    """播出日 `day` 的文稿工具日誌：inews-day.log 分界以後的行，加上 inews-(day+1).log 分界以前的行。
+    12/11：24 節 00:02 寫入的稿記在隔天的日誌，剪輯程式只讀當天的日誌，24 節從來沒剪過。
+    沒有時間戳的行（多行訊息的後續）跟著上一行走。"""
+    start = start or day_start()
+    out: list[str] = []
+    for d, keep_before in ((day, False), (day + timedelta(days=1), True)):
+        path = Path(log_dir) / f"inews-{d:%Y%m%d}.log"
+        if not path.exists():
+            continue
+        inside = not keep_before
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = STAMP_RE.match(line)
+            if m:
+                inside = (m[1] < start) == keep_before
+            if inside:
+                out.append(line)
+    return out
+
+
+def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> list[WriteEvent]:
+    """Every slug written on broadcast day `day`, in log order (one entry per write, repeats kept)."""
     out = []
     seen: set[str] = set()
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in log_lines(day, log_dir, start):
         m = WRITE_RE.match(line)
         if not m:
             continue
@@ -78,18 +115,16 @@ def extra_writes(day: date, root: Path) -> list[WriteEvent]:
     for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         parts = line.split("#", 1)[0].split(None, 1)
         if len(parts) == 2 and re.fullmatch(r"\d\d:\d\d:\d\d", parts[0]):
-            when = datetime.combine(day, datetime.strptime(parts[0], "%H:%M:%S").time())
+            h, mi, se = (int(x) for x in parts[0].split(":"))      # 24:05:00 = the next day's 00:05 (24 節)
+            when = datetime.combine(day, datetime.min.time()) + timedelta(hours=h, minutes=mi, seconds=se)
             out.append(WriteEvent(when, parts[1].strip(), False))
     return out
 
 
-def prelisted(day: date, log_dir: Path = LOG_DIR) -> set[str]:
+def prelisted(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> set[str]:
     """Slugs on the day's pre-list (written as (X)slug: marked not for the web)."""
-    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
-    if not path.exists():
-        return set()
     out: set[str] = set()
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in log_lines(day, log_dir, start):
         m = PRELIST_RE.match(line)
         if m:
             out.update(s.strip() for s in m[1].split("、") if s.strip())
@@ -232,14 +267,11 @@ def blocked_by_note(day: date, found: dict[str, tuple[str, str]] | None = None) 
 SECTION_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[自動\] 節次 (\d{4})")
 
 
-def sections(day: date, log_dir: Path = LOG_DIR) -> list[tuple[datetime, str]]:
+def sections(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> list[tuple[datetime, str]]:
     """The tool's own show changes ("[自動] 節次 1200"), in log order: the show it writes into from then on.
     It changes show early when the next show's first story comes (1100 → 1200 at 11:40)."""
-    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
-    if not path.exists():
-        return []
     out: list[tuple[datetime, str]] = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in log_lines(day, log_dir, start):
         m = SECTION_RE.match(line)
         if m and (not out or out[-1][1] != m[2]):
             out.append((datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S"), m[2]))
@@ -258,18 +290,15 @@ def section_at(secs: list[tuple[datetime, str]], when: datetime) -> str:
 AIRED_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(?:自動|手動)\] 節次 .*?最後納入 (\d\d:\d\d:\d\d) ([^｜]+?)｜")
 
 
-def aired(day: date, log_dir: Path = LOG_DIR) -> dict[str, list[tuple[datetime, datetime]]]:
+def aired(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> dict[str, list[tuple[datetime, datetime]]]:
     """slug -> [(logged at, rundown time)] from the tool's "最後納入 06:54:01 slug": the rundown's time of the
     last story it took in as aired (the rundown runs up to a minute ahead of ch04)."""
-    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
-    if not path.exists():
-        return {}
     out: dict[str, list[tuple[datetime, datetime]]] = {}
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in log_lines(day, log_dir, start):
         m = AIRED_RE.match(line)
         if m:
             logged = datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S")
-            t = datetime.combine(day, datetime.strptime(m[2], "%H:%M:%S").time())
+            t = datetime.combine(logged.date(), datetime.strptime(m[2], "%H:%M:%S").time())
             if t > logged + timedelta(hours=1):
                 t -= timedelta(days=1)                      # a time before midnight logged after it
             out.setdefault(m[3].strip(), []).append((logged, t))
@@ -285,13 +314,10 @@ def aired_before(airs: dict[str, list[tuple[datetime, datetime]]], slug: str, wh
 RENEWED_RE =re.compile(r"^\S+ \S+ \[比對\] 前一天有同 slug，當新稿寫：([^｜]+)｜")
 
 
-def renewed(day: date, log_dir: Path = LOG_DIR) -> set[str]:
+def renewed(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> set[str]:
     """Slugs the tool found were written yesterday too but are a new story today (title changed)."""
-    path = Path(log_dir) / f"inews-{day:%Y%m%d}.log"
-    if not path.exists():
-        return set()
     out = set()
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in log_lines(day, log_dir, start):
         m = RENEWED_RE.match(line)
         if m:
             out.add(m[1].strip())

@@ -1536,6 +1536,18 @@
     return String(iso || "").replace(/-/g, "");
   }
 
+  /**
+   * 剪輯頁預設看哪一天："YYYY-MM-DD" 的播出日。播出日分界（例 02:00）以前算前一天：
+   * 12/11 00:16 打開剪輯頁要看 12/10（24 節屬於 12/10），不是空白的 12/11。
+   */
+  function cutDefaultDay(now, dayStartText) {
+    const dayStart = hhmmToMinutes(dayStartText) ?? 120;
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (now.getHours() * 60 + now.getMinutes() < dayStart) d.setDate(d.getDate() - 1);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
   /** 節次的小時："0700" → "07"；讀不到回 ""。 */
   function cutShowHour(show) {
     const m = /^(\d{2})/.exec(String(show || ""));
@@ -2034,6 +2046,7 @@
     cutFrameOfMedia,
     cutRequestState,
     cutDayKey,
+    cutDefaultDay,
     cutShowHour,
     cutLabel,
     cutRows,

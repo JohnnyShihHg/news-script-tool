@@ -88,6 +88,7 @@ const {
   slugLineMarker,
   activityPausesAuto,
   cutDayKey,
+  cutDefaultDay,
   cutLabel,
   cutRows,
   cutStats,
@@ -3632,7 +3633,7 @@ function cutOnShow(visible) {
     if (v) v.pause();
     return;
   }
-  if (!el("cutDate").value) el("cutDate").value = todayIso();
+  if (!el("cutDate").value) el("cutDate").value = cutDefaultDay(new Date(), inewsCfg.broadcast_day_start);
   loadCutDay();
 }
 
