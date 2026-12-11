@@ -134,9 +134,14 @@
     return `${fields?.tel_marker ?? ""}${prelisted ? "(X)" : ""}${fields?.slug_marker ?? ""}`;
   }
 
-  /** 樣式是 TEL（大小寫、全形半形不分）。TEL 稿不產生關鍵字，也不用等關鍵字就能寫入。 */
+  /**
+   * 電連類稿：樣式是 TEL（大小寫、全形半形不分），或後端判定要加 `(TEL)` 的稿（樣式電連／電聯、
+   * SL／SLIVE＋備註「掐」，v0.4.22）。電連類不產生關鍵字，也不用等關鍵字就能寫入。
+   * 以前只看樣式 TEL，電連／電聯和 SL＋掐 slug 前面有 (TEL) 卻照樣打 Gemini（一天約 10 則）。
+   */
   function isTelStyle(item) {
     const fields = item?.dto ? item.dto[item.kind] ?? item.dto : item;
+    if (String(fields?.tel_marker ?? item?.tel_marker ?? "").trim() !== "") return true;
     const style = String(fields?.style ?? item?.style ?? "")
       .replace(/[！-～]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
       .trim()

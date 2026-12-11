@@ -90,6 +90,29 @@ function entry(over) {
   };
 }
 
+test("every card marked (TEL) skips keywords and writes without them; 勿上網 rules unchanged", () => {
+  // 12/11：電連／電聯、SL／SLIVE＋掐 的稿 slug 前面有 (TEL)，以前只看樣式 TEL，照樣打 Gemini。
+  const card = (style, telMarker, over = {}) =>
+    entry({ kind: "Passed", dto: { Passed: { style, tel_marker: telMarker, slug: "合成電連1400" } }, ...over });
+  const tel = [card("TEL", "(TEL)"), card("電連", "(TEL)"), card("電聯", "(TEL)"), card("SL", "(TEL)"), card("slive", "(TEL)"), card("ｔｅｌ", "")];
+  for (const c of tel) assert.equal(L.isTelStyle(c), true, `${c.dto.Passed.style} ${c.dto.Passed.tel_marker}`);
+  assert.equal(L.selectKeywordTargets(tel).length, 0, "電連類一則都不打 API");
+  // 沒加 (TEL) 的 SL（沒有「掐」）、SOT 照常產生關鍵字。
+  const normal = [card("SL", ""), card("SOT", "")];
+  assert.equal(L.selectKeywordTargets(normal).length, 2);
+  // 寫入：電連類不用等關鍵字；一般稿沒關鍵字要等。
+  const ready = (items) => L.autoWriteCandidates(items, new Set(), NO_UPLOAD).length;
+  assert.equal(ready(tel.map((c) => ({ ...c, matchStatus: "to_cut" }))), tel.length);
+  assert.equal(ready(normal), 0);
+  // 勿上網照舊：不產生關鍵字、不用等關鍵字。
+  const noUpload = card("SOT", "", { slug_marker: NO_UPLOAD });
+  assert.equal(L.isTelStyle(noUpload), false, "勿上網不是電連");
+  assert.equal(L.selectKeywordTargets([noUpload], NO_UPLOAD).length, 0);
+  assert.equal(ready([noUpload]), 1);
+  // 標籤沒設定時勿上網不算（原本的規則），照常產生關鍵字。
+  assert.equal(L.selectKeywordTargets([noUpload], "").length, 1);
+});
+
 test("entries already in the doc never reach the API", () => {
   const items = [entry({ alreadyInDoc: true }), entry({ matchStatus: "removed" }), entry()];
   assert.equal(L.selectKeywordTargets(items).length, 1);
