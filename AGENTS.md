@@ -58,6 +58,25 @@
 
 存檔失敗要記進決策紀錄（`saveWriteSession` 用 `noteOnce` 記 `[錯誤]`）。
 
+## Commit 訊息格式（0.4.23 起）
+
+用 Conventional Commits，不再用「版本 0.4.x：…」：
+
+```
+type(scope): 中文摘要（一句話，說使用者看得到的變化）
+
+版本 0.4.x。（發版的 commit 才寫這行）
+
+- 一點一點列這次的改動
+- …
+
+Co-Authored-By: …（照當下的署名規則）
+```
+
+- `type`：`feat` 新功能、`fix` 修錯、`refactor` 重構不改行為、`test` 只改測試、`docs` 只改文件、`chore` 雜項（版號、建置設定）。
+- `scope`（選填）：`app`（文稿工具）、`cut-page`（剪輯頁）、`cutter`（Python 剪輯）、`collab`（寫入／守門員）、`inews`、`release`。
+- 摘要和 body 用繁體中文；body 跟摘要之間空一行。
+
 ## 不能做的事
 
 - **不能執行**任何連 iNEWS FTP 的程式、寫入或校正協作文件的流程、呼叫 Gemini、抓氣象署、啟動 App 的自動刷新。只能看程式碼、用測試裡的假資料。
