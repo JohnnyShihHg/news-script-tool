@@ -81,6 +81,7 @@ const {
   releaseForRewrite,
   slugGuardReport,
   writeLogNote: writeLogNoteFor,
+  roundLateNote,
   heldText: heldTextFor,
   noteChange,
   COLLAB_NOT_READY,
@@ -95,6 +96,9 @@ const {
   CUT_FRAME,
   cutClockText,
   cutEditFor,
+  cutEditForRecord,
+  cutEditMoveTo,
+  cutParseClock,
   cutWiden,
   cutSetEdge,
   cutSetHead,
@@ -1623,7 +1627,7 @@ function heldText(held) {
 
 /// 寫進決策紀錄的一行：幾則、哪些 slug、分隔線。
 function writeLogNote(written, dividers) {
-  return writeLogNoteFor(written, dividers, dateHeaderOwed, slugOf);
+  return writeLogNoteFor(written, dividers, dateHeaderOwed, slugOf, (i) => outputFieldsOf(i).time);
 }
 
 /**
@@ -2134,8 +2138,11 @@ function scheduleInewsRound(delayMs) {
   nextRoundAt = null;
   if (!el("inewsAutoToggle").checked) return;
   nextRoundAt = Date.now() + delayMs;
+  const dueAt = nextRoundAt;
   inewsTimer = setTimeout(async () => {
     nextRoundAt = null;
+    const late = roundLateNote(dueAt, Date.now());
+    if (late) logDecision(late);
     // 這一輪出錯也要排下一輪（v0.3.40）：以前錯誤往外丟，下一輪不會再排，自動刷新默默停掉，
     // 開關卻還是開著，紀錄也什麼都沒有。
     try {
@@ -3847,8 +3854,8 @@ function renderCutDetail() {
   const editKey = `${cutSelected}|${rec.start}|${rec.end}`;
   if (editKey !== cutEditKey) {
     cutEditKey = editKey;
-    cutEdit = cutEditFor(rec);
-    cutPlayer = "product";
+    cutEdit = cutEditForRecord(rec);
+    cutPlayer = rec.output ? "product" : "preview";
     cutPv = null;
     cutThumbs = null;
     cutShownFrame = null;
@@ -3900,7 +3907,9 @@ function renderCutDetail() {
         title="${right ? "撤回「對」" : "這則剪得對（記進正確率）"}">${right ? "撤回「對」" : "對"}</button>
       ${cutEdit ? `<button id="cutRecutBtn" title="用時間軸上的起訖重新出片（舊成品搬到 舊版\\）">重新出片</button>
       <button id="cutUndoBtn" title="起訖回到目前成品的位置">還原</button>
-      <button id="cutWidenBtn" title="時間軸前後各多 30 秒（起點錯很多時用）">擴大範圍</button>` : ""}
+      <button id="cutWidenBtn" title="時間軸前後各多 30 秒（起點錯很多時用）">擴大範圍</button>
+      <input id="cutGotoTime" class="cut-goto" size="8" placeholder="13:22:16" title="起點直接移到這個時間（文稿上的播出時間）">
+      <button id="cutGotoBtn" title="起點移到左邊輸入的時間，長度不變">移到</button>` : ""}
       <button id="cutRevealBtn" ${rec.output ? "" : "disabled"}>開資料夾</button>
       <span id="cutActionNote" class="muted"></span>
     </div>
@@ -4002,7 +4011,7 @@ function cutLoadMedia() {
 
 function cutWireTimeline(rec) {
   const video = el("cutVideo");
-  cutPlayer = "product";
+  cutPlayer = rec.output && !cutEdit?.rough ? "product" : "preview";     // 沒成品（不出片）只能看 ch04
   if (rec.output) video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
   // 播成品時播放頭跟著走：成品第 i 格＝時間軸第 baseIn + i 格。
   video.addEventListener("timeupdate", () => {
@@ -4032,6 +4041,26 @@ function cutWireTimeline(rec) {
     cutThumbsDrawn = -1;
     cutLoadMedia();
     renderCutTimeline();
+  });
+  const gotoTime = () => {
+    const t = cutParseClock(el("cutGotoTime").value);
+    if (t === null) {
+      el("cutActionNote").textContent = "⚠ 時間格式看不懂，請輸入 13:22:16";
+      return;
+    }
+    el("cutActionNote").textContent = "";
+    cutEdit = cutEditMoveTo(cutEdit, t);
+    cutPlayer = "preview";
+    cutPv = null;
+    cutThumbs = null;
+    cutShownFrame = null;
+    cutThumbsDrawn = -1;
+    cutLoadMedia();
+    renderCutTimeline();
+  };
+  el("cutGotoBtn").addEventListener("click", gotoTime);
+  el("cutGotoTime").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") gotoTime();
   });
   const tl = el("cutTl");
   // 在軌道上、靠近片段兩端 8 px 內＝抓端點（游標變左右箭頭）；尺規或其他地方＝移播放頭。

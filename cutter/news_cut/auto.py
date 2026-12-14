@@ -36,7 +36,7 @@ from .recording import DEFAULT_FFMPEG, DEFAULT_ROOT, Segment, format_clock, list
 from .render import render, safe_name
 from .review import HUMAN, apply_requests, cleanup, load_reviews, promote_confirmed, write_json
 from .rundown import DEFAULT_DIR as RUNDOWN_DIR, RundownStory, load_json
-from .segment import LEAD_MAX, MIN_PACKAGE, TAG_GAP, _changes, exits, START_AFTER_CHANGE
+from .segment import LEAD_MAX, MIN_PACKAGE, TAG_GAP, _changes, exits
 from .locate import is_signoff
 
 DEFAULTS = {
@@ -48,14 +48,14 @@ DEFAULTS = {
     "bar_png": "",
     "tape_dir": "",                       # 2B 帶長掃描的每日 txt 資料夾
     "rundown_url": "",                    # rundown XML 網址，{d}＝YYYYMMDD
-    "sot_styles": ["sot", "短sot"],
+    "sot_styles": ["sot", "短sot", "sl", "dl", "slive"],
     # slug 開頭是這些字的一律照 SOT 剪，不看類型（12/11 使用者：專題「專」字頭的 BS 也要剪）
     "always_cut_prefixes": ["專"],
     "bs_whole": True,                     # 上面字頭的 BS／SOBS：剪上一則回棚到下一則開始前整段（含主播，12/11）
     "bs_search": 240.0,                   # 往前／往後找上一則結尾、下一則標題條最多這麼遠
-    "bs_min": 8.0,                        # 算出來短於這個就不出片
+    "bs_min": 5.0,                        # 算出來短於這個就不出片
     # live links (no tape): the airing is the run of this story's bars, from the cut into it to the cut out
-    "live_styles": [],
+    "live_styles": ["live", "4g"],
     "live_start": "full",                # "full": from the cut out of the anchor two-box; "story": from the story's first cut
     "live_window_after": 900,            # a live may run long: how far after the write the end may be
     "live_min": 20.0,
@@ -71,7 +71,7 @@ DEFAULTS = {
     "live_cut_big": 25.0,                # a cut to another scene, as opposed to movement in the picture                # ... over at most this many frames (a moving camera goes on longer)
     "tail_seconds": [5.0, 0.0],          # tape file = aired part + this tail; tried in order
     "window_before": 300,                 # seconds before the write time the airing may start
-    "window_after": 600,
+    "window_after": 120,
     "window_after_wide": 300,             # 正常範圍找不到時，放寬到寫入後這麼多秒再找一次（節目比 rundown 晚，12/10）
     "window_back_to_show": True,          # 還找不到：往前放寬到寫入那一節的開頭（晚寫入的稿，12/11）
     "show_lead_seconds": 600,             # 節開頭再往前這麼多秒（整理工具會提早換節）
@@ -84,9 +84,9 @@ DEFAULTS = {
     "match_min": 0.6,
     "match_margin": 0.15,                 # another written story's bar this close: the keyframe is not counted
     "others_window": 900,                 # other written stories this close in time are told apart from this one
-    "chain_gap": 15.0,                   # seconds without this story's bar that still belong to one airing
+    "chain_gap": 60.0,                   # seconds without this story's bar that still belong to one airing
     "chain_min": 6.0,
-    "start_before_bar": 15.0,             # the start change may come this long before the first bar seen
+    "start_before_bar": 8.0,              # the start change may come this long before the first bar seen
     "end_after_bar": 12.0,                # the end change may come this long after the last bar seen
     "lead_max": 75.0,                     # the bar may show this long before the start (studio lead-in)
     "draft_lead_max": 180.0,              # 找不到時放寬導言再找一次（找到的當草稿）；0＝不放寬
@@ -99,15 +99,15 @@ DEFAULTS = {
     "global_change": 0.5,                 # share of pixels changing at once: a cut
     "quiet": 0.15,
     "quiet_seconds": 1.0,
-    "start_quiet_only": False,
+    "start_quiet_only": True,
     "end_before_change": 0.1,
     "bar_peak": 0.4,
     "start_agree": 0.5,                   # all start candidates that fit the tape must lie within this
     "end_from": "tape",                   # "tape": start + tape - tail; "picture": the change found there
     "start_reach": 8.0,                   # start change must be this close before the first location tag
     "start_pre_gap": 8.0,                 # another studio exit this close before: ambiguous start
-    "start_after_change": START_AFTER_CHANGE,
-    "end_agree": 1.2,                     # tape end vs picture end, seconds
+    "start_after_change": 0.2,
+    "end_agree": 1.0,                     # tape end vs picture end, seconds
     "end_without_picture": False,         # output when the picture end is missing
     "end_without_picture_range": [-1.5, 6.0],   # tape end allowed vs last tag time, when picture end is missing
     "start_from_end": True,               # no start change: start = picture end - tape length, snapped to a change
@@ -122,7 +122,7 @@ DEFAULTS = {
     "proxy_cq": 32,                      # 預覽檔的壓縮值（越大越小越糊；28 約每天 45 GB、32 約 33 GB）
     "index_threads": 3,
     "ocr_workers": 6,
-    "clip_keep_days": 0,                  # 成品日期資料夾（MMDD）保留幾天，0＝不刪（這台 12/10 設 3）
+    "clip_keep_days": 3,                  # 成品日期資料夾（MMDD）保留幾天，0＝不刪
     "old_keep_days": 7,                   # 舊版\ keeps replaced clips this many days (user, 12/08)
     "render_threads": 3,                  # clips rendered at the same time                     # OCR processes shared by the index (one 10-min file: 115 s with 1)
     "top_min_chars": 4,                   # a top-left title reading shorter than this is ignored
@@ -152,20 +152,21 @@ DEFAULTS = {
     "late_write_seconds": 240,            # written this much after the tool took it in as aired: look from then
     "late_write_max_seconds": 1800,
     "head_clean": True,                   # 開頭幾格還疊著主播（溶接）：起點往後移到乾淨格（12/11）
+    "start_trim_frames": 1,               # 自動剪的起點一律再往後收這麼多格（12/14：開頭還常夾一格主播）
     "head_clean_max_frames": 6,           # 最多往後移這麼多格（0.2 秒）
     "head_clean_prev": 0.5,               # 第 0 格跟起點前的畫面（主播）至少這麼像，才算還疊著主播
     "head_clean_drop": 0.3,               # 乾淨格跟主播的相似度比第 0 格低這麼多（主播淡掉了；慢慢搖鏡掉不了這麼快）
     "head_clean_drop_same": 0.15,         # 第 0 格整格就是主播時，掉這麼多就算切過去了
     "head_clean_dissolve_frames": 3,      # 疊著主播的溶接最多這麼多格（第 0 格整格是主播時看到 max_frames）
     "head_clean_sudden": 0.92,            # 乾淨格跟 2 格前低於這個：是突然換的畫面，不是鏡頭在動
-    "head_clean_steady": 0.9,             # 乾淨格跟下一格至少這麼像（不是還在溶）
+    "head_clean_steady": 0.95,            # 乾淨格跟下一格至少這麼像（不是還在溶）
     "head_hold": 0.01,                    # a held picture: take the first frame this close to the best
     "edge_change_min": 20.0,              # a start must change the picture's edges this much (0-255 gray)
     "edge_after": 2.0,                  # a start whose bar is still another story's this long after is dropped                    # and this far after it for the title coming up
     "xml_refresh_minutes": 10,            # the rundown XML (for 天標) is fetched again after this
     "render": True,
     "watch_from": "07:00",
-    "watch_until": "",                    # sync run: writes from this time of day on are left out; "" = no end
+    "watch_until": "01:00",                   # sync run: writes from this time of day on are left out; "" = no end
     "watch_grace_minutes": 40,            # after watch_until, keep going this long for stories still waiting
     "inews_length": True,            # no 2B tape: cut with iNEWS's tape length and the bar
     "tail_check": True,                   # 2B tail frame (scan 12/06 on): the clip's end must show it, else 待確認
@@ -184,12 +185,24 @@ NOT_SEEN = "畫面上找不到這則（可能沒播）"   # NOCLIP reason: no ba
 CUTTABLE = "可剪"          # decided, render pending / disabled
 
 
+# 每台自己的設定（路徑、位址、這台電腦跑得動幾條）：改版不動
+LOCAL_KEYS = {"output_root", "recording_root", "ffmpeg", "bar_png", "tape_dir", "rundown_url", "deliver_root",
+              "index_threads", "ocr_workers", "render_threads"}
+# 剪輯規則跟著程式發佈（12/14 使用者：兩台設定不同，要剪哪些類型這種直接推上去）。規則改了就 +1，
+# 每台的 config.json 版本較舊時，LOCAL_KEYS 以外的值一律換成程式的預設，舊的不認得的鍵刪掉
+CONFIG_VERSION = 1      # 12/14：版本 1 起（含 start_trim_frames）
+
+
 def load_config(root: Path) -> dict:
     cfg = dict(DEFAULTS)
     path = root / "config.json"
     saved = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    stale = saved.get("config_version", 0) < CONFIG_VERSION
+    if stale:
+        saved = {k: v for k, v in saved.items() if k in LOCAL_KEYS}
     cfg.update(saved)
-    if set(DEFAULTS) - set(saved):                 # new settings show up in the file with their defaults
+    cfg["config_version"] = CONFIG_VERSION
+    if stale or set(DEFAULTS) - set(saved):        # new settings show up in the file with their defaults
         root.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     for key, env in ENV_KEYS.items():              # 文稿工具設定填了就以它為準（不寫回 config.json）
@@ -1261,6 +1274,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     secs = sources.sections(day)
     airs = sources.aired(day)
     last_key: dict[str, str] = {}                  # slug → 這個 slug 最近一次播出的紀錄鍵
+    quiet: dict[int, float] = {}                   # id(rec) → 寫入前文稿工具停擺的開始（當天秒數）
     for ev in events:
         retry = False
         key = ev.slug
@@ -1301,6 +1315,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             continue
         rec = Record(ev.slug, day_clock(ev.when, day), ev.manual, updated=f"{now:%Y-%m-%d %H:%M:%S}")
         recs[key] = rec
+        if ev.quiet_since is not None and ev.aired is None:
+            quiet[id(rec)] = (ev.quiet_since - midnight).total_seconds()
         if ev.slug in xlist:
             rec.status, rec.reason = SKIP, "預列清單的 (X) 稿（不上網）"
             continue
@@ -1318,7 +1334,9 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         hint = (ev.when - midnight).total_seconds()
         r, notes = find_story(rundowns, ev.slug, day, hint)
         rec.notes += notes
-        air = sources.aired_before(airs, ev.slug, ev.when)
+        # 寫入紀錄附的播出時間優先（0.4.25 起每則都有）；舊紀錄只有每輪「最後納入」那一則（12/14 鄭嗆不提名
+        # 13:22 播，工具暫停 24 分鐘、13:42 才寫入，又不是最後納入，剪輯去錯時間點找）
+        air = ev.aired or sources.aired_before(airs, ev.slug, ev.when)
         if air is not None and not ev.manual and \
                 cfg["late_write_seconds"] < (ev.when - air).total_seconds() <= cfg["late_write_max_seconds"]:
             # written late (paused while the user worked, or held for the next show's divider): the search
@@ -1463,6 +1481,11 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 # 1800 節開頭在 1 小時半前）：改往前找 window_back_near 秒
                 # 只找帶子首幀；片尾字卡草稿不跟著放寬（12/09 牆壁長店面 放寬後草稿落在廣告和別則上）
                 lo, where = a - cfg["window_back_near"], f"寫入前 {(cfg['window_before'] + cfg['window_back_near']) / 60:g} 分鐘"
+            q = quiet.get(id(rec))
+            if q is not None and q - 60.0 < lo and a - (q - 60.0) <= cfg["window_back_max"]:
+                # 文稿工具整段沒紀錄、恢復後才補寫，寫入紀錄又沒附播出時間（12/14 13:18–13:42 停擺，
+                # 鄭嗆不提名 13:23 播、13:42 寫入）：從停擺開始前 1 分鐘找
+                lo, where = q - 60.0, f"文稿工具停擺開始（{format_clock(q)[:8]}）"
             if lo < a - 30.0:
                 first_try = rec.reason
                 rec.reason, rec.notes, rec.guess, rec.picture_end, rec.check = "", list(kept), None, None, ""
@@ -1516,6 +1539,10 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 skip_dissolve_head(rec, segs, cfg)
             except Exception as e:
                 log(f"{rec.slug} 檢查開頭溶接出錯：{e}")
+        if not drafted and cfg["start_trim_frames"] > 0:
+            # 起點再往後收 N 格（12/14 使用者：開頭還是常夾到一格主播進帶子，溶接偵測抓不到的那種）
+            rec.start = round(rec.start + cfg["start_trim_frames"] * 1001 / 30000, 3)
+            rec.start_clock = format_clock(rec.start)
         if tp is not None and rec.tape_file:
             check_tail(rec, segs, tp, cfg)
         if drafted and rec.check != "對上":

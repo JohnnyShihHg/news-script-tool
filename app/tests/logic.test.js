@@ -1789,6 +1789,14 @@ test("prelist is marked done only after the write succeeds (v0.3.44)", () => {
   assert.equal(L.needsPrelist(false, "1121", ""), false);
 });
 
+test("roundLateNote: a round starting over a minute late leaves a line (12/14 24-minute silent gap)", () => {
+  const due = new Date(2026, 11, 14, 13, 18, 26).getTime();
+  assert.equal(L.roundLateNote(due, due + 2_000), "");
+  assert.equal(L.roundLateNote(due, due + 60_000), "");
+  const line = L.roundLateNote(due, due + 24 * 60_000);
+  assert.match(line, /^\[延遲\] 自動刷新這一輪晚了 24 分鐘才開始（排定 13:18:26）/);
+});
+
 test("log note, held text, note-once and the not-ready marker", () => {
   const w = [heldCard("甲0900", "0900"), heldCard("乙0900", "0900")];
   assert.equal(L.writeLogNote(w, ["==== 08 ===="], "==========1120==========", appSlugOf),
@@ -1796,6 +1804,11 @@ test("log note, held text, note-once and the not-ready marker", () => {
   assert.equal(L.writeLogNote([], [], "", appSlugOf), "0 則");
   // 換播出日的第一次寫入會帶日期分隔線；同一天之後就不帶。
   assert.equal(L.writeLogNote(w.slice(0, 1), [], "", appSlugOf), "1 則（甲0900）");
+  // 播出時間跟 slug 同順序附在最後（12/14 工具暫停 24 分鐘後補寫，剪輯靠它找播出位置）；讀不到的寫 -
+  const times = { 甲0900: "09:22:16", 乙0900: "" };
+  assert.equal(L.writeLogNote(w, [], "", appSlugOf, (i) => times[appSlugOf(i)]),
+    "2 則（甲0900、乙0900）｜播出 09:22:16、-");
+  assert.equal(L.writeLogNote(w, [], "", appSlugOf, () => ""), "2 則（甲0900、乙0900）");
   assert.equal(L.heldText(w, "0800", 10), "2 則 0900 的稿等 0800 節延遲補掃完成、寫完分隔線後再寫入（換節次後 10 分鐘）。");
 
   const last = new Map();
@@ -2037,6 +2050,32 @@ test("cut label: a held draft (re-air of yesterday's story) is pending until 對
   assert.deepEqual(L.cutLabel(rec, null), { text: "草稿未出片", kind: "pending" });
   assert.deepEqual(L.cutLabel(rec, { verdict: "對" }), { text: "等出片", kind: "wait" });
   assert.deepEqual(L.cutLabel({ ...rec, output: "E:/x.mp4" }, { verdict: "對" }), { text: "已確認", kind: "reviewed" });
+});
+
+test("cut timeline for 不出片: a rough range people can cut by hand, and 移到 a typed time (12/14)", () => {
+  // 不出片、沒有起訖：從寫入時間開始、長度用帶長；沒拖過起訖也能送出
+  const noclip = { status: "不出片", written: "13:42:48", tape_seconds: 105.81 };
+  const e = L.cutEditForRecord(noclip);
+  assert.equal(e.origin, 13 * 3600 + 42 * 60 + 48);
+  assert.equal(e.rough, true);
+  assert.equal(L.cutEdited(e), true);
+  assert.equal(Math.round((e.outF + 1) * L.CUT_FRAME), 106);
+  // 有自動猜的位置就從那裡；沒帶長用 90 秒
+  assert.equal(L.cutEditForRecord({ status: "不出片", written: "13:42:48", guess: 48000 }).origin, 48000);
+  assert.equal(Math.round((L.cutEditForRecord({ status: "不出片", written: "13:42:48" }).outF + 1) * L.CUT_FRAME), 90);
+  // 等待中、不處理不給時間軸；有成品的照舊
+  assert.equal(L.cutEditForRecord({ status: "等待中", written: "13:42:48" }), null);
+  assert.equal(L.cutEditForRecord({ status: "已剪輯", start: 100, end: 200 }).rough, undefined);
+  // 移到 13:22:16：長度不變，算要送出
+  const moved = L.cutEditMoveTo(e, L.cutParseClock("13:22:16"));
+  assert.equal(moved.origin, 13 * 3600 + 22 * 60 + 16);
+  assert.equal(moved.outF, e.outF);
+  assert.equal(L.cutRequestOf(moved).start, 13 * 3600 + 22 * 60 + 16);
+  assert.equal(L.cutParseClock("132216"), 48136);
+  assert.equal(L.cutParseClock("13:22"), 48120);
+  assert.equal(L.cutParseClock("24:05:00"), 86700);
+  assert.equal(L.cutParseClock("13:72:00"), null);
+  assert.equal(L.cutParseClock("abc"), null);
 });
 
 test("cut list: 不處理 is hidden unless asked for; filters keep only their kind", () => {

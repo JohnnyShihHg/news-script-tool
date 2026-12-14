@@ -20,7 +20,7 @@ PRELIST_RE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[預列\] 讀 [^：]*
 # 12/09: also the tool's "[別台寫入]" line -- another PC wrote the story first, this PC only found it in the doc.
 # Without it a story written from the other PC was never cut here.
 WRITE_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(?:寫入\] 成功|別台寫入\] 已在文件、不是這台寫的)："
-                      r"(手動寫入 )?\d+ 則（([^）]*)）")
+                      r"(手動寫入 )?\d+ 則（([^）]*)）(?:.*?｜播出 ([^｜]*))?")
 
 
 @dataclass
@@ -28,6 +28,8 @@ class WriteEvent:
     when: datetime
     slug: str
     manual: bool
+    aired: datetime | None = None   # 文稿工具寫入紀錄附的 rundown 播出時間（0.4.25 起，「｜播出 …」）
+    quiet_since: datetime | None = None   # 寫入前 3 分鐘內剛結束一段 5 分鐘以上沒紀錄的空白：空白從這時開始
 
 
 @dataclass
@@ -44,6 +46,9 @@ class Tape:
 
 
 STAMP_RE = re.compile(r"^\d{4}-\d\d-\d\d (\d\d:\d\d):\d\d ")
+FULL_STAMP_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ")
+QUIET_GAP_SECONDS = 300      # 文稿工具平常 10 秒一輪，5 分鐘以上沒紀錄＝停擺
+QUIET_AFTER_SECONDS = 180    # 停擺結束後這麼久內的寫入，算停擺期間播出的補寫
 DEFAULT_DAY_START = "02:00"
 
 
@@ -83,23 +88,46 @@ def log_lines(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> l
     return out
 
 
+def _aired_at(text: str, when: datetime) -> datetime | None:
+    """「13:22:16」→ 寫入前最近的那個時刻（跨午夜：00:02 寫入、23:58 播＝前一天）；讀不到或在寫入之後太多回 None。"""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2}):(\d{2})", text)
+    if not m:
+        return None
+    t = datetime.combine(when.date(), datetime.min.time()) + timedelta(hours=int(m[1]), minutes=int(m[2]), seconds=int(m[3]))
+    if t - when > timedelta(hours=12):
+        t -= timedelta(days=1)
+    return t if t <= when + timedelta(minutes=10) else None
+
+
 def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> list[WriteEvent]:
     """Every slug written on broadcast day `day`, in log order (one entry per write, repeats kept)."""
     out = []
     seen: set[str] = set()
+    last = gap_start = gap_end = None
     for line in log_lines(day, log_dir, start):
+        st = FULL_STAMP_RE.match(line)
+        if st:
+            t = datetime.strptime(st[1], "%Y-%m-%d %H:%M:%S")
+            if last is not None and (t - last).total_seconds() >= QUIET_GAP_SECONDS:
+                # 文稿工具整段沒紀錄（12/14 13:18–13:42、12/11 19:15–19:24）：這段播出的稿恢復後才補寫，
+                # 寫入紀錄又沒有播出時間時，剪輯程式從空白開始找
+                gap_start, gap_end = last, t
+            last = t
         m = WRITE_RE.match(line)
         if not m:
             continue
         other = "[別台寫入]" in line
         when = datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S")
-        for slug in m[3].split("、"):
+        times = [t.strip() for t in m[4].split("、")] if m[4] else []
+        for n, slug in enumerate(m[3].split("、")):
             slug = slug.strip()
+            aired = _aired_at(times[n] if n < len(times) else "", when)
             # "[別台寫入]" only stands in for a write this log lacks. A slug already written (here or seen
             # before) is not new: 12/09 21:51, right after the tool was reinstalled and restarted, it listed
             # three stories it had written itself at 21:37/21:49 and the cutter waited on them a second time.
+            quiet = gap_start if gap_end is not None and (when - gap_end).total_seconds() <= QUIET_AFTER_SECONDS else None
             if slug and not (other and slug in seen):
-                out.append(WriteEvent(when, slug, bool(m[2])))
+                out.append(WriteEvent(when, slug, bool(m[2]), aired, quiet))
             seen.add(slug)
     return out
 

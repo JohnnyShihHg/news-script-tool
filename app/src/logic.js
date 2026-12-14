@@ -994,15 +994,35 @@
     }
   }
 
-  /** 寫進決策紀錄的一行：幾則、哪些 slug、分隔線、日期分隔線。 */
-  function writeLogNote(written, dividers, dateHeader, slugOf) {
+  /**
+   * 寫進決策紀錄的一行：幾則、哪些 slug、分隔線、日期分隔線，有 timeOf 再加「｜播出 t1、t2」
+   * （跟 slug 同順序，讀不到的寫 -）。剪輯程式用它找播出位置：工具暫停或晚寫入時，寫入時間會比
+   * 播出晚很多（12/14 鄭嗆不提名 13:22 播、工具暫停 24 分鐘、13:42 才寫入，剪輯去錯時間點找）。
+   */
+  function writeLogNote(written, dividers, dateHeader, slugOf, timeOf) {
     const slugs = (written ?? []).map(slugOf);
+    const times = timeOf ? (written ?? []).map((i) => String(timeOf(i) ?? "").trim()) : [];
+    const aired = times.map((t) => (/^\d{1,2}:\d{2}:\d{2}$/.test(t) ? t : "-"));
     return (
       `${slugs.length} 則` +
       (slugs.length ? `（${slugs.join("、")}）` : "") +
       ((dividers ?? []).length ? `｜分隔線 ${dividers.join("、")}` : "") +
-      (dateHeader ? `｜日期分隔線 ${dateHeader}` : "")
+      (dateHeader ? `｜日期分隔線 ${dateHeader}` : "") +
+      (aired.some((t) => t !== "-") ? `｜播出 ${aired.join("、")}` : "")
     );
+  }
+
+  /**
+   * 自動刷新這一輪比排定的晚了多久才跑：超過 1 分鐘回一行決策紀錄，否則 ""。
+   * 12/14 13:18–13:42、12/11 19:15–19:24 整段沒有任何紀錄，事後查不出是計時器被暫停（視窗縮小、
+   * 螢幕關閉、休眠）還是這一輪卡住；記下來下次才分得出。
+   */
+  function roundLateNote(dueAt, now) {
+    const late = now - dueAt;
+    if (!(late > 60_000)) return "";
+    const mins = Math.round(late / 60_000);
+    return `[延遲] 自動刷新這一輪晚了 ${mins} 分鐘才開始（排定 ${new Date(dueAt).toTimeString().slice(0, 8)}）：` +
+      "計時器被暫停（視窗縮小、螢幕關閉、休眠）或上一輪卡住；這段時間播出的稿會晚寫入";
   }
 
   /** 畫面上「等上一節補掃完」的說明。 */
@@ -1693,6 +1713,39 @@
     return { origin: rec.start, baseIn: 0, baseOut: outF, inF: 0, outF, extra, view, zoom: view, head: 0, sel: "" };
   }
 
+  /**
+   * 時間軸：有成品照 cutEditFor；「不出片」的也給一段讓人自己剪（12/14 鄭嗆不提名 判斷去錯時間點，
+   * 不出片又開不了時間軸，連人工都剪不了）：從自動猜的位置（guess），沒有就寫入時間開始，長度用帶長
+   * （沒有就 90 秒）。rough＝還沒有成品，不用拖過起訖也能送出。
+   */
+  function cutEditForRecord(rec) {
+    const edit = cutEditFor(rec);
+    if (edit || !rec || rec.status !== "不出片") return edit;
+    const t = Number.isFinite(rec.guess) ? rec.guess : cutAiredAt(rec);
+    if (!(t >= 0)) return null;
+    return cutEditMoveTo(null, t, rec.tape_seconds > 0 ? rec.tape_seconds : 90);
+  }
+
+  /**
+   * 「移到」：起點換到 seconds（當天秒數），長度不變（沒有舊的就用 length 秒），整段重來。
+   * 移過的一律當成要送出（rough）。
+   */
+  function cutEditMoveTo(edit, seconds, length) {
+    const len = edit ? (edit.outF - edit.inF + 1) * CUT_FRAME : length;
+    const next = cutEditFor({ start: seconds, end: seconds + len });
+    return next && { ...next, rough: true };
+  }
+
+  /** 輸入的時間 "13:22:16"／"13:22"／"132216" → 當天秒數；讀不懂回 null。 */
+  function cutParseClock(text) {
+    const s = String(text ?? "").trim();
+    const m = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(s) || /^(\d{2})(\d{2})(\d{2})?$/.exec(s);
+    if (!m) return null;
+    const [h, mi, se] = [Number(m[1]), Number(m[2]), Number(m[3] || 0)];
+    if (h > 29 || mi > 59 || se > 59) return null;
+    return h * 3600 + mi * 60 + se + (m[4] ? Number(`0.${m[4]}`) : 0);
+  }
+
   /** 「擴大範圍」：顯示範圍前後各多 30 秒，起訖不動，縮放回到看全部。 */
   function cutWiden(edit) {
     const extra = edit.extra + 1;
@@ -1847,7 +1900,7 @@
 
   /** 起訖改過了沒（還沒送出重新出片）。 */
   function cutEdited(edit) {
-    return !!edit && (edit.inF !== edit.baseIn || edit.outF !== edit.baseOut);
+    return !!edit && (!!edit.rough || edit.inF !== edit.baseIn || edit.outF !== edit.baseOut);
   }
 
   /** 送給剪輯程式的重剪需求：起點那一格的時間、幾格。 */
@@ -2048,6 +2101,9 @@
     cutClockText,
     cutView,
     cutEditFor,
+    cutEditForRecord,
+    cutEditMoveTo,
+    cutParseClock,
     cutWiden,
     cutZoom,
     cutPan,
@@ -2100,6 +2156,7 @@
     releaseForRewrite,
     slugGuardReport,
     writeLogNote,
+    roundLateNote,
     heldText,
     noteChange,
     COLLAB_NOT_READY,
