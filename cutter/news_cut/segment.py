@@ -108,32 +108,33 @@ def package_runs(rows: list[Row]) -> list[tuple[int, int]]:
 
 
 def split_stories(rows: list[Row], segments: list[Segment], ffmpeg: str = DEFAULT_FFMPEG) -> list[Story]:
-    work = Path(tempfile.mkdtemp(prefix="newscut_"))
     stories: list[Story] = []
     previous_end = 0.0
-    for first, last in package_runs(rows):
-        t0, t1 = rows[first].t, rows[last].t
-        lead_from = max(previous_end, t0 - LEAD_MAX)
-        # The studio lead-in begins when this story's bar comes up after the previous story.
-        bar_up = next((r.t for r in rows[max(first - 40, 0):first] if r.t >= lead_from and r.has_bar), None)
-        if bar_up is not None:
-            lead_from = bar_up
-        lead = [r.bar for r in rows[max(first - 40, 0):first] if r.t >= lead_from]
-        story = Story(0.0, 0.0, bars=[b for b in lead + [r.bar for r in rows[first:last + 1]] if len(b) >= 5])
-        start = find_start(_changes(segments, lead_from, t0 + 0.6, work, ffmpeg))
-        if start is None:
-            story.notes.append("找不到棚內轉場，起點用地名標籤時間")
-            story.start = t0
-        else:
-            story.start = start + START_AFTER_CHANGE
-        peaks = scene_peaks(segments, t1, t1 + 4.0, "crop=1920:96:0:867", END_PEAK, work, ffmpeg)
-        story.end = (peaks[0][0] - END_BEFORE_DISSOLVE) if peaks else t1 + 1.0
-        if not peaks:
-            story.notes.append("結尾找不到轉場")
-        if not any(is_signoff(r.bar) for r in rows[max(last - 4, first):last + 2]):
-            story.notes.append("結尾沒看到報導字樣")
-        previous_end = story.end
-        stories.append(story)
+    with tempfile.TemporaryDirectory(prefix="newscut_") as td:
+        work = Path(td)
+        for first, last in package_runs(rows):
+            t0, t1 = rows[first].t, rows[last].t
+            lead_from = max(previous_end, t0 - LEAD_MAX)
+            # The studio lead-in begins when this story's bar comes up after the previous story.
+            bar_up = next((r.t for r in rows[max(first - 40, 0):first] if r.t >= lead_from and r.has_bar), None)
+            if bar_up is not None:
+                lead_from = bar_up
+            lead = [r.bar for r in rows[max(first - 40, 0):first] if r.t >= lead_from]
+            story = Story(0.0, 0.0, bars=[b for b in lead + [r.bar for r in rows[first:last + 1]] if len(b) >= 5])
+            start = find_start(_changes(segments, lead_from, t0 + 0.6, work, ffmpeg))
+            if start is None:
+                story.notes.append("找不到棚內轉場，起點用地名標籤時間")
+                story.start = t0
+            else:
+                story.start = start + START_AFTER_CHANGE
+            peaks = scene_peaks(segments, t1, t1 + 4.0, "crop=1920:96:0:867", END_PEAK, work, ffmpeg)
+            story.end = (peaks[0][0] - END_BEFORE_DISSOLVE) if peaks else t1 + 1.0
+            if not peaks:
+                story.notes.append("結尾找不到轉場")
+            if not any(is_signoff(r.bar) for r in rows[max(last - 4, first):last + 2]):
+                story.notes.append("結尾沒看到報導字樣")
+            previous_end = story.end
+            stories.append(story)
     return stories
 
 
@@ -177,19 +178,20 @@ def locate_live(rows: list[Row], segments: list[Segment], title: str, hint: floa
             break
         if _on_reporter(rows[i]):
             last = i
-    work = Path(tempfile.mkdtemp(prefix="newscut_"))
-    t0, t1 = rows[first].t, rows[last].t
-    story = Story(0.0, 0.0, bars=[r.bar for r in rows[first:last + 1] if len(r.bar) >= 5], kind="live")
-    story.dual = any(r.dual for r in rows[first:min(first + 8, last + 1)])
-    change = find_start(_changes(segments, t0 - 20, t0 + 0.6, work, ffmpeg))
-    story.start = (change + START_AFTER_CHANGE) if change else t0
-    if not change:
-        story.notes.append("找不到轉場，起點用記者字樣時間")
-    change = first_change(_changes(segments, t1, t1 + 6, work, ffmpeg))
-    story.end = (change - END_BEFORE_DISSOLVE) if change else t1 + 1.0
-    if not change:
-        story.notes.append("結尾找不到轉場")
-    return story, max(h[1] for h in strong)
+    with tempfile.TemporaryDirectory(prefix="newscut_") as td:
+        work = Path(td)
+        t0, t1 = rows[first].t, rows[last].t
+        story = Story(0.0, 0.0, bars=[r.bar for r in rows[first:last + 1] if len(r.bar) >= 5], kind="live")
+        story.dual = any(r.dual for r in rows[first:min(first + 8, last + 1)])
+        change = find_start(_changes(segments, t0 - 20, t0 + 0.6, work, ffmpeg))
+        story.start = (change + START_AFTER_CHANGE) if change else t0
+        if not change:
+            story.notes.append("找不到轉場，起點用記者字樣時間")
+        change = first_change(_changes(segments, t1, t1 + 6, work, ffmpeg))
+        story.end = (change - END_BEFORE_DISSOLVE) if change else t1 + 1.0
+        if not change:
+            story.notes.append("結尾找不到轉場")
+        return story, max(h[1] for h in strong)
 
 def locate_chain(rows: list[Row], segments: list[Segment], bars: list[str], hint: float,
                  ffmpeg: str = DEFAULT_FFMPEG) -> tuple[Story | None, str]:
@@ -204,26 +206,27 @@ def locate_chain(rows: list[Row], segments: list[Segment], bars: list[str], hint
     if chain is None:
         return None, why
     t0, t1 = rows[chain.first].t, rows[chain.last].t
-    work = Path(tempfile.mkdtemp(prefix="newscut_"))
-    story = Story(0.0, 0.0, bars=[r.bar for r in rows[chain.first:chain.last + 1] if len(r.bar) >= 5], kind="live")
-    story.dual = any(r.dual for r in rows[max(chain.first - 4, 0):chain.first + 6])
-    story.notes.append(f"標題條連續段 {t1 - t0:.0f} 秒，字卡 {chain.bars_hit} 種")
-    # The bar comes up with the shot and goes away a little after the human's cut: both are strong
-    # peaks in the bar crop. The two offsets were read off four stories (see 進度.md).
-    bar_crop = "crop=1920:96:0:867"
-    up = [p for p in scene_peaks(segments, t0 - 3.0, t0 + 0.4, bar_crop, BAR_PEAK, work, ffmpeg) if p[1] >= BAR_PEAK]
-    down = [p for p in scene_peaks(segments, t1, t1 + 4.0, bar_crop, BAR_PEAK, work, ffmpeg) if p[1] >= BAR_PEAK]
-    if up:
-        story.start = up[-1][0] + LIVE_START_AFTER
-    else:
-        story.start = t0
-        story.notes.append("起點附近沒有明顯轉場")
-    if down:
-        story.end = down[0][0] - LIVE_END_BEFORE
-    else:
-        story.end = t1 + 1.0
-        story.notes.append("結尾找不到轉場")
-    return story, ""
+    with tempfile.TemporaryDirectory(prefix="newscut_") as td:
+        work = Path(td)
+        story = Story(0.0, 0.0, bars=[r.bar for r in rows[chain.first:chain.last + 1] if len(r.bar) >= 5], kind="live")
+        story.dual = any(r.dual for r in rows[max(chain.first - 4, 0):chain.first + 6])
+        story.notes.append(f"標題條連續段 {t1 - t0:.0f} 秒，字卡 {chain.bars_hit} 種")
+        # The bar comes up with the shot and goes away a little after the human's cut: both are strong
+        # peaks in the bar crop. The two offsets were read off four stories (see 進度.md).
+        bar_crop = "crop=1920:96:0:867"
+        up = [p for p in scene_peaks(segments, t0 - 3.0, t0 + 0.4, bar_crop, BAR_PEAK, work, ffmpeg) if p[1] >= BAR_PEAK]
+        down = [p for p in scene_peaks(segments, t1, t1 + 4.0, bar_crop, BAR_PEAK, work, ffmpeg) if p[1] >= BAR_PEAK]
+        if up:
+            story.start = up[-1][0] + LIVE_START_AFTER
+        else:
+            story.start = t0
+            story.notes.append("起點附近沒有明顯轉場")
+        if down:
+            story.end = down[0][0] - LIVE_END_BEFORE
+        else:
+            story.end = t1 + 1.0
+            story.notes.append("結尾找不到轉場")
+        return story, ""
 
 
 TAG_REACH = 8.0           # the start change must be this close before the location tag; a package whose tag comes later is not guessed

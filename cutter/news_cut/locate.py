@@ -9,6 +9,7 @@ the picture. Rules, measured on finished clips (see README):
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import tempfile
 import unicodedata
@@ -108,77 +109,78 @@ def locate(rows: list[Row], segments: list[Segment], title: str, style: str = ""
     if len(airings) > 1:
         result.notes.append(f"畫面上出現 {len(airings)} 次，取{'最接近文稿時間' if hint is not None else '第一次'}的那次")
     live = style.strip().lower() in LIVE_STYLES
-    work = Path(tempfile.mkdtemp(prefix="newscut_"))
-    t_hit = rows[first].t
+    with tempfile.TemporaryDirectory(prefix="newscut_") as td:
+        work = Path(td)
+        t_hit = rows[first].t
 
-    # Evidence that we are out of the studio: a location tag, the bar's tag gone, or a dual box.
-    i = first
-    evidence = None
-    dual_at = None
-    while i < len(rows) and rows[i].t < t_hit + 60:
-        r = rows[i]
-        if r.dual and dual_at is None:
-            dual_at = r.t
-        if r.blue_tag or (rows[first].left_tag and not r.left_tag and r.has_bar):
-            evidence = r.t
-            break
-        i += 1
-    if live and dual_at is not None and (evidence is None or dual_at <= evidence):
-        evidence = dual_at
-        result.dual = True
-    if evidence is None:
-        evidence = t_hit + 6
-        result.notes.append("找不到離開棚內的畫面證據，起點可信度低")
+        # Evidence that we are out of the studio: a location tag, the bar's tag gone, or a dual box.
+        i = first
+        evidence = None
+        dual_at = None
+        while i < len(rows) and rows[i].t < t_hit + 60:
+            r = rows[i]
+            if r.dual and dual_at is None:
+                dual_at = r.t
+            if r.blue_tag or (rows[first].left_tag and not r.left_tag and r.has_bar):
+                evidence = r.t
+                break
+            i += 1
+        if live and dual_at is not None and (evidence is None or dual_at <= evidence):
+            evidence = dual_at
+            result.dual = True
+        if evidence is None:
+            evidence = t_hit + 6
+            result.notes.append("找不到離開棚內的畫面證據，起點可信度低")
 
-    peaks = scene_peaks(segments, max(t_hit - LEAD_WINDOW, evidence - 60), evidence + 0.5,
-                        "crop=1920:800:0:0", START_PEAK, work, ffmpeg)
-    if peaks:
-        # A dissolve spans several frames: take the start of the last run of frames.
-        last = peaks[-1][0]
-        result.start = last + START_AFTER_DISSOLVE
-    else:
-        result.start = evidence
-        result.notes.append("附近沒有明顯轉場，起點用畫面證據的時間")
-
-    # End: the sign-off bar, then the dissolve back to the studio.
-    signoff = None
-    j = first
-    while j < len(rows) and rows[j].t < result.start + MAX_STORY:
-        if rows[j].t > result.start and is_signoff(rows[j].bar):
-            signoff = j
-            k = j
-            while k + 1 < len(rows) and is_signoff(rows[k + 1].bar):
-                k += 1
-            signoff = k
-            break
-        j += 1
-    if signoff is not None:
-        a, b = rows[signoff].t, rows[signoff].t + 4.0
-        bar_peaks = scene_peaks(segments, a, b, "crop=1920:96:0:867", END_PEAK, work, ffmpeg)
-        if bar_peaks:
-            result.end = bar_peaks[0][0] - END_BEFORE_DISSOLVE
+        peaks = scene_peaks(segments, max(t_hit - LEAD_WINDOW, evidence - 60), evidence + 0.5,
+                            "crop=1920:800:0:0", START_PEAK, work, ffmpeg)
+        if peaks:
+            # A dissolve spans several frames: take the start of the last run of frames.
+            last = peaks[-1][0]
+            result.start = last + START_AFTER_DISSOLVE
         else:
-            result.end = a + 1.5
-            result.notes.append("報導字樣後找不到轉場")
-        result.confidence = "high"
-    else:
-        # No sign-off (usual for live shots): follow the bar until it stops being on this story.
-        k = first
-        last_on = first
-        gap = 0
-        while k + 1 < len(rows) and rows[k + 1].t < t_hit + MAX_STORY and gap < 6:
-            k += 1
-            same_block = rows[k].has_bar and not rows[k].dual and rows[k].blue_tag == rows[last_on].blue_tag
-            if rows[k].has_bar and (similarity(title, rows[k].bar) >= TITLE_WEAK or same_block):
-                last_on = k
-                gap = 0
+            result.start = evidence
+            result.notes.append("附近沒有明顯轉場，起點用畫面證據的時間")
+
+        # End: the sign-off bar, then the dissolve back to the studio.
+        signoff = None
+        j = first
+        while j < len(rows) and rows[j].t < result.start + MAX_STORY:
+            if rows[j].t > result.start and is_signoff(rows[j].bar):
+                signoff = j
+                k = j
+                while k + 1 < len(rows) and is_signoff(rows[k + 1].bar):
+                    k += 1
+                signoff = k
+                break
+            j += 1
+        if signoff is not None:
+            a, b = rows[signoff].t, rows[signoff].t + 4.0
+            bar_peaks = scene_peaks(segments, a, b, "crop=1920:96:0:867", END_PEAK, work, ffmpeg)
+            if bar_peaks:
+                result.end = bar_peaks[0][0] - END_BEFORE_DISSOLVE
             else:
-                gap += 1
-        a = rows[last_on].t
-        full = scene_peaks(segments, a, a + 6.0, "crop=1920:800:0:0", START_PEAK, work, ffmpeg)
-        result.end = (full[0][0] - END_BEFORE_DISSOLVE) if full else a + 1.5
-        result.confidence = "low"
-        result.notes.append("沒有報導字樣，終點只靠標題條推算")
+                result.end = a + 1.5
+                result.notes.append("報導字樣後找不到轉場")
+            result.confidence = "high"
+        else:
+            # No sign-off (usual for live shots): follow the bar until it stops being on this story.
+            k = first
+            last_on = first
+            gap = 0
+            while k + 1 < len(rows) and rows[k + 1].t < t_hit + MAX_STORY and gap < 6:
+                k += 1
+                same_block = rows[k].has_bar and not rows[k].dual and rows[k].blue_tag == rows[last_on].blue_tag
+                if rows[k].has_bar and (similarity(title, rows[k].bar) >= TITLE_WEAK or same_block):
+                    last_on = k
+                    gap = 0
+                else:
+                    gap += 1
+            a = rows[last_on].t
+            full = scene_peaks(segments, a, a + 6.0, "crop=1920:800:0:0", START_PEAK, work, ffmpeg)
+            result.end = (full[0][0] - END_BEFORE_DISSOLVE) if full else a + 1.5
+            result.confidence = "low"
+            result.notes.append("沒有報導字樣，終點只靠標題條推算")
     if result.end - result.start < 8 or result.end - result.start > MAX_STORY:
         result.confidence = "low"
         result.notes.append(f"長度異常（{result.end - result.start:.1f} 秒）")

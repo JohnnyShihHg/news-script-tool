@@ -905,6 +905,10 @@ impl InewsState {
         let mut program_divider = None;
         let mut resumed_show = None;
         let today = broadcast_days(taipei_now(), &cfg.broadcast_day_start).0;
+        // 先用區域變數推算這輪結束後的 last_show / swept_for，等所有 FTP rundown 讀完才寫回 self，
+        // 避免中途斷線重連重試時丟失換節最後同步與延遲補掃。
+        let mut next_last_show = self.last_show.clone();
+        let mut next_swept_for = self.swept_for.clone();
         if let FetchMode::Auto { session_start } = mode {
             if self.guard_day != today {
                 self.guard.new_day();
@@ -922,22 +926,22 @@ impl InewsState {
                 self.followed.insert(cur.slot.show.clone());
             }
             if session_start {
-                self.last_show = None;
-                self.swept_for = None;
+                next_last_show = None;
+                next_swept_for = None;
                 if let Some(saved) = self.resume.clone() {
                     let prev = plan.previous.as_ref().map(|p| p.slot.show.as_str());
                     match saved.last_show.as_deref() {
                         Some(last) if last == cur.slot.show => {
                             events.push(format!("接續上次的節次 {last}"));
-                            self.last_show = saved.last_show.clone();
-                            self.swept_for = saved.swept_for.clone();
+                            next_last_show = saved.last_show.clone();
+                            next_swept_for = saved.swept_for.clone();
                             resumed_show = saved.last_show.clone();
                         }
                         Some(last) if Some(last) == prev => {
                             events.push(format!("接續上次：程式停下時在跟 {last}，補做 {last} 的收尾"));
-                            self.last_show = saved.last_show.clone();
+                            next_last_show = saved.last_show.clone();
                             // 補掃要看到 swept_for 不是目前節次才會做。
-                            self.swept_for = saved.swept_for.clone().or_else(|| saved.last_show.clone());
+                            next_swept_for = saved.swept_for.clone().or_else(|| saved.last_show.clone());
                             resumed_show = saved.last_show.clone();
                         }
                         Some(last) => events.push(format!(
@@ -949,11 +953,11 @@ impl InewsState {
                 }
             }
             // 剛開始自動刷新：不回頭補掃開啟前就結束的節次。
-            if self.swept_for.is_none() {
-                self.swept_for = Some(cur.slot.show.clone());
+            if next_swept_for.is_none() {
+                next_swept_for = Some(cur.slot.show.clone());
             }
-            let sweep = inews::sweep_target(&plan, now, cfg.sweep_delay_minutes, self.swept_for.as_deref()).cloned();
-            if let Some(last) = self.last_show.clone().filter(|l| *l != cur.slot.show) {
+            let sweep = inews::sweep_target(&plan, now, cfg.sweep_delay_minutes, next_swept_for.as_deref()).cloned();
+            if let Some(last) = next_last_show.clone().filter(|l| *l != cur.slot.show) {
                 events.push(format!("換節 {last} → {}", cur.slot.show));
                 match plan.previous.as_ref().filter(|p| p.slot.show == last) {
                     // 停播節次沒有要同步的稿。
@@ -992,9 +996,9 @@ impl InewsState {
                             .replace("{name}", name),
                     );
                 }
-                self.swept_for = Some(cur.slot.show.clone());
+                next_swept_for = Some(cur.slot.show.clone());
             }
-            self.last_show = Some(cur.slot.show.clone());
+            next_last_show = Some(cur.slot.show.clone());
         }
 
         // 定時複查（v0.3.11）：這個播出日程式跟過、已經補掃完的節次。
@@ -1009,7 +1013,10 @@ impl InewsState {
                 && (self.recheck.pass == 1
                     || self.recheck.last.is_some_and(|t| (now as i64 - t as i64).rem_euclid(86_400) >= interval));
             if due {
-                let windows = self.recheck_windows(cfg, creds, &names, now, &mut rundowns, &mut retrieved, &plan, closed_show.as_deref())?;
+                let windows = self.recheck_windows(
+                    cfg, creds, &names, now, &mut rundowns, &mut retrieved, &plan,
+                    closed_show.as_deref(), next_swept_for.as_deref(),
+                )?;
                 let second = self.recheck.pass == 1;
                 let mut candidates = HashSet::new();
                 let mut shows = Vec::new();
@@ -1067,6 +1074,9 @@ impl InewsState {
                 rundown_of(self, &mut rundowns, &prev.slot.show, &mut retrieved)?;
             }
         }
+        // 所有 FTP rundown 讀取均成功後才提交這輪的 last_show / swept_for。
+        self.last_show = next_last_show;
+        self.swept_for = next_swept_for;
 
         // rundown 異常保護（v0.3.11）：目前節次每一輪跟上一輪比。
         let gcfg = GuardConfig::from_inews(cfg);
@@ -1393,6 +1403,7 @@ impl InewsState {
         retrieved: &mut usize,
         plan: &inews::Plan,
         closed_this_round: Option<&str>,
+        swept_for: Option<&str>,
     ) -> FtpResult<Vec<inews::Window>> {
         let queue_of = |show: &str| format!("{}.{}.{}", cfg.root, show, cfg.queue);
         let mut err: Option<FtpError> = None;
@@ -1424,7 +1435,7 @@ impl InewsState {
         let day_start = cfg.broadcast_day_start.as_str();
         // 上一節還沒補掃完（這一輪也沒補掃）就不在複查範圍。
         let prev_open = plan.previous.as_ref().map(|p| p.slot.show.as_str()).filter(|p| {
-            self.swept_for.as_deref() != Some(cur.show.as_str()) && closed_this_round != Some(*p)
+            swept_for != Some(cur.show.as_str()) && closed_this_round != Some(*p)
         });
         let picked: Vec<inews::Window> = windows
             .into_iter()

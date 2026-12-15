@@ -1036,7 +1036,9 @@
 
   function freshForWrite(ready, writtenKeys, writtenSlugs, slugOf) {
     return (ready ?? []).filter(
-      (i) => isPendingWrite(i, writtenKeys) && !writtenSlugs.has(`${slugOf(i)}|${i.inews?.version ?? ""}`)
+      (i) =>
+        isPendingWrite(i, writtenKeys) &&
+        (i.matchStatus === "keep_refresh" || !writtenSlugs.has(`${slugOf(i)}|${i.inews?.version ?? ""}`))
     );
   }
 
@@ -1356,6 +1358,10 @@
       const key = writtenKey(i);
       if (!p || !key || !prints.has(p)) continue;
       writtenKeys.add(key);
+      // 認回已寫過後同步取消勾選並標記已在文件，避免後續 selectKeywordTargets 浪費 Gemini 額度或手動重複寫入。
+      i.included = false;
+      i.defaultIncluded = false;
+      i.alreadyInDoc = true;
       adopted.push(i);
     }
     return adopted;
@@ -1429,13 +1435,19 @@
    * 下面。定時複查撿回來的、手動載入的卡片本來就寫在最下面，不擋（v0.3.35：11/19 複查撿回
    * 的 1200 卡片寫不出去，1200 一直收不了尾，1400 整節等到 15:05 才寫）。可疑稿也不擋。
    */
-  function pendingShows(items, ready, writtenKeys) {
+  function pendingShows(items, ready, writtenKeys, writtenSlugs = null, slugOf = null) {
     const inReady = new Set(ready ?? []);
     return new Set(
       (items ?? [])
         .filter(
           (i) =>
             i.inews && !inReady.has(i) && isPendingWrite(i, writtenKeys) &&
+            !(
+              writtenSlugs &&
+              slugOf &&
+              i.matchStatus !== "keep_refresh" &&
+              writtenSlugs.has(`${slugOf(i)}|${i.inews?.version ?? ""}`)
+            ) &&
             i.inews.hold !== "suspect" && !i.inews.recheck && !i.inews.manual
         )
         .map((i) => i.inews.show)

@@ -1325,6 +1325,26 @@ async function inewsRound() {
     }
     const meta = summary.inews;
     await restoreWriteSessionOnce(meta);
+    // 換了播出日：昨天記憶體裡的所有寫入／收尾／同步／比對狀態一律清乾淨，
+    // 避免隔天複查把昨天的稿全標成「疑似誤寫」、或因昨天最後一節未收尾而永遠卡住隔天寫入。
+    if (meta.day && writeSessionDay && meta.day !== writeSessionDay) {
+      writtenPrints.clear();
+      writtenKeys.clear();
+      writtenSlugs.clear();
+      writtenStories.clear();
+      vanishStreaks.clear();
+      unknownSeen.clear();
+      writeSync.writtenAt.clear();
+      writeSync.synced.clear();
+      writeSync.deleted.clear();
+      writeSync.deletedSlugs.clear();
+      lastWrittenShow = "";
+      closedShows.clear();
+      programDividers.clear();
+      collabDocReady = false;
+      otherWrittenLogged.day = "";
+      otherWrittenLogged.slugs.clear();
+    }
     noteInewsRound(closedShows, programDividers, meta);
     lastWrittenShow = resumeShowForProgram(lastWrittenShow, meta);
     // Restarted mid-show: the backend picked up the show it was following, so the
@@ -1336,12 +1356,6 @@ async function inewsRound() {
     // 一起送，已經在文件裡的話寫入前比對會濾掉（v0.3.12 起），不會重複。
     if (meta.resumed_show && !lastWrittenShow && inewsCfg.divider_position !== "before") {
       lastWrittenShow = meta.resumed_show;
-    }
-    // 換了播出日：昨天寫過的指紋不算（同一節同一個 slug 隔天重播要照常寫）。
-    // 被刪除的 slug（v0.3.55）也只算當天。
-    if (meta.day && writeSessionDay && meta.day !== writeSessionDay) {
-      writtenPrints.clear();
-      writeSync.deletedSlugs.clear();
     }
     writeSessionDay = meta.day ?? writeSessionDay;
     saveWriteSession();
@@ -1597,7 +1611,7 @@ async function runInewsPipeline() {
 /// Shows that still have entries waiting for keywords or a compare: their divider
 /// waits for those, or a straggler would land under the next show's divider.
 function pendingShowsOutside(ready) {
-  return pendingShows(items, ready, writtenKeys);
+  return pendingShows(items, ready, writtenKeys, writtenSlugs, slugOf);
 }
 
 function inewsWriteText(ready) {
@@ -2324,7 +2338,19 @@ function noteOtherWritten(targets) {
     otherWrittenLogged.day = compareDay;
     otherWrittenLogged.slugs.clear();
   }
-  const slugs = otherWrittenSlugs(targets, writtenStories, otherWrittenLogged.slugs, slugOf, writtenPrints);
+  // writtenStories 以 iNEWS key 為鍵，須先轉成「節次|slug」集合（無節次者用 slug），
+  // 才不會因鍵型別不合永遠查不到本台已寫稿而誤記 [別台寫入]；同時保留不同節次別台抓新的偵測。
+  const ownWritten = new Set();
+  for (const s of writtenStories.values()) {
+    if (s?.slug) ownWritten.add(s.show ? `${s.show}|${s.slug}` : s.slug);
+  }
+  for (const t of targets ?? []) {
+    if (!t?.inews) {
+      const s = slugOf(t);
+      if (s && writtenSlugs.has(s)) ownWritten.add(s);
+    }
+  }
+  const slugs = otherWrittenSlugs(targets, ownWritten, otherWrittenLogged.slugs, slugOf, writtenPrints);
   if (!slugs.length) return;
   for (const t of targets) {
     const s = slugOf(t);

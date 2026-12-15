@@ -867,7 +867,7 @@ def run_evening(
     # Build `others` pool from ALL 1800 rundown stories + ALL evening.json items (including excluded ones)
     all_texts: list[tuple[str, Texts]] = []
     seen_slugs: set[str] = set()
-    for r in rundowns.get(rules["inews_show"], []):
+    for r in rundowns.get(ev_day, {}).get(rules["inews_show"], []):
         if r.slug and r.slug not in seen_slugs:
             bs = story_bars(r)
             ts = tops.get(r.slug, [])

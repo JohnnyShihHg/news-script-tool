@@ -1042,10 +1042,28 @@ impl Selection {
     }
 }
 
-/// 節目結尾列：標題含 `ENDING`（不分大小寫，例：`ENDING 50:00`、`ENDING/5000`、`ENDING 要對時間`）。
-/// 只在 2000、2400 出現，下面排的都是備用稿。float 列不算。
+/// 節目結尾列：非 float、非稿件列（`!styled`），且標題含獨立字詞 `ENDING`（不分大小寫，
+/// 例：`ENDING 50:00`、`ENDING/5000`、`ENDING 要對時間`）。
+/// 要求字詞邊界避免新聞稿名含 `Trending`、`Pending`、`Vending` 等子字串誤截斷整節新聞。
 fn is_ending_row(r: &RundownRow) -> bool {
-    !r.floated && r.title.to_uppercase().contains("ENDING")
+    if r.floated || r.styled {
+        return false;
+    }
+    let upper = r.title.to_uppercase();
+    let bytes = upper.as_bytes();
+    let needle = b"ENDING";
+    let mut at = 0;
+    while let Some(pos) = upper[at..].find("ENDING") {
+        let start = at + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        at = start + 1;
+    }
+    false
 }
 
 /// 標記式截止（預設關閉）的設定：(預告關鍵字, 廣告列序號開頭)。
@@ -1715,10 +1733,13 @@ mod tests {
             assert!(!got.iter().any(|t| t.starts_with("合成備用稿")), "ENDING 以下不算播出：{got:?}");
             assert_eq!(sel.fates[rows.len() - 1], Some(RowFate::AfterEnd));
         }
-        // 小寫、斜線寫法也算；float 的 ENDING 不算。
+        // 小寫、斜線寫法也算；float 的 ENDING、或稿件列／含英文子字串（Trending、Pending）不算。
         assert!(is_ending_row(&row("", "ending/5000", 0, None, false)));
         assert!(!is_ending_row(&row("", "ENDING", 0, None, true)));
         assert!(!is_ending_row(&row("", "08:54end廣告一分", 60, None, false)));
+        assert!(!is_ending_row(&styled("A1", "Trending熱潮1800", 90, None)));
+        assert!(!is_ending_row(&row("", "Pending話題1800", 0, None, false)));
+        assert!(!is_ending_row(&styled("A2", "ENDING 特別企劃1800", 90, None)));
     }
 
     #[test]

@@ -27,7 +27,8 @@ def new_start(s: Story, n: int, rows: list[Row], segments: list[Segment], lead_c
     if lead_cache and n in lead_cache:
         changes = lead_cache[n]["changes"]
     else:
-        changes = _changes(segments, t0 - LEAD_WINDOW, t0 + 1.2, Path(tempfile.mkdtemp(prefix="newscut_")), ffmpeg)
+        with tempfile.TemporaryDirectory(prefix="newscut_") as td:
+            changes = _changes(segments, t0 - LEAD_WINDOW, t0 + 1.2, Path(td), ffmpeg)
     start, why = package_start(changes, t0, "start_multi" in relax, 75.0 if "start_far" in relax else TAG_REACH,
                                "start_nonq" not in relax)
     tape_note = ""

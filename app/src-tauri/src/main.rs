@@ -170,8 +170,34 @@ fn config_path() -> Option<std::path::PathBuf> {
 }
 
 fn load_config_from_disk_or_default() -> Config {
+    let mut loaded_ok = true;
     let mut cfg = match config_path() {
-        Some(path) if path.exists() => news_script_core::config::load_from_path(&path).unwrap_or_default(),
+        Some(path) if path.exists() => match news_script_core::config::load_from_path(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                // 絕不靜默覆寫損毀或手改寫錯的 config.toml：先留 .bad.<timestamp> 備份再退回預設值。
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = path.with_file_name(format!("config.toml.bad.{stamp}"));
+                match std::fs::copy(&path, &backup) {
+                    Ok(_) => eprintln!(
+                        "[設定] 讀取 {} 失敗（{e}），已備份原檔至 {} 並暫用預設值",
+                        path.display(),
+                        backup.display()
+                    ),
+                    Err(be) => {
+                        loaded_ok = false;
+                        eprintln!(
+                            "[設定] 讀取 {} 失敗（{e}），且備份原檔失敗（{be}），本次不覆寫磁碟設定",
+                            path.display()
+                        );
+                    }
+                }
+                Config::default()
+            }
+        },
         _ => Config::default(),
     };
 
@@ -179,9 +205,11 @@ fn load_config_from_disk_or_default() -> Config {
     // default (a new style, a new refresh keyword) would never reach a machine that
     // already has a config file -- which is every machine that has opened settings.
     // Persist immediately so the merge happens once rather than on every launch.
-    if news_script_core::config::migrate(&mut cfg) {
+    if news_script_core::config::migrate(&mut cfg) && loaded_ok {
         if let Some(path) = config_path() {
-            let _ = news_script_core::config::save_to_path(&cfg, &path);
+            if let Err(e) = news_script_core::config::save_to_path(&cfg, &path) {
+                eprintln!("[設定] 寫回升級後設定檔失敗：{e}");
+            }
         }
     }
     cfg
@@ -784,10 +812,12 @@ async fn load_evening_from_records(
     .await
     .map_err(|e| fail(format!("讀 iNEWS {show} 節時出錯（{e}）")))?
     .map_err(|e| fail(format!("讀 iNEWS {show} 節失敗（{e}）")))?;
-    let now_secs = i64::from(inews::taipei_seconds_of_day());
+    let bds = parse_broadcast_day_start_secs(&cfg.inews.broadcast_day_start);
+    let shift = |s: i64| if s < bds { s + 86_400 } else { s };
+    let now_adj = shift(i64::from(inews::taipei_seconds_of_day()));
     let picked: Vec<_> = rows
         .into_iter()
-        .filter(|(t, secs, _)| news_script_core::search::air_time_in_window(t, &from, &to) && *secs <= now_secs)
+        .filter(|(t, secs, _)| news_script_core::search::air_time_in_window(t, &from, &to) && shift(*secs) <= now_adj)
         .collect();
     if picked.is_empty() {
         return Err(fail(format!("iNEWS {show} 節裡也還沒有 {from}～{to} 已播出的稿")));
@@ -1911,6 +1941,13 @@ async fn collab_health(
     }))
 }
 
+fn parse_broadcast_day_start_secs(hhmm: &str) -> i64 {
+    let mut parts = hhmm.trim().split(':');
+    let h: i64 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(2);
+    let m: i64 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    (h * 3600 + m * 60).clamp(0, 86_399)
+}
+
 /// Minimal percent-decoder for the probe's `encodeURIComponent` payload, so the
 /// rejection reason comes back readable instead of as `%E5%...` noise.
 fn percent_decode(s: &str) -> String {
@@ -1919,7 +1956,10 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
                 out.push(b);
                 i += 3;
                 continue;
@@ -2860,5 +2900,22 @@ mod window_size_tests {
         assert_eq!(parse_window_preset("auto", (1920, 1080)), Ok(Some((1280, 720))));
         assert!(parse_window_preset("1000x500", (1920, 1080)).is_err());
         assert!(parse_window_preset("big", (1920, 1080)).is_err());
+    }
+
+    #[test]
+    fn percent_decode_handles_multibyte_utf8_after_percent_without_panic() {
+        assert_eq!(super::percent_decode("%E4%B8%AD%E6%96%87"), "中文");
+        assert_eq!(super::percent_decode("bad%中文tail"), "bad%中文tail");
+        assert_eq!(super::percent_decode("ok%20%"), "ok %");
+    }
+
+    #[test]
+    fn broadcast_day_start_shift_handles_midnight_rollover() {
+        let bds = super::parse_broadcast_day_start_secs("02:00");
+        assert_eq!(bds, 7200);
+        let shift = |s: i64| if s < bds { s + 86_400 } else { s };
+        // 凌晨 00:30 (1800s) 視為前一天播出日延續 (88200s)，應大於 18:30 (66600s) 與 19:30 (70200s)。
+        assert!(shift(18 * 3600 + 30 * 60) <= shift(30 * 60));
+        assert!(shift(19 * 3600 + 30 * 60) <= shift(30 * 60));
     }
 }

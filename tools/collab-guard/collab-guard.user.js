@@ -96,6 +96,12 @@
       }
       waited += 500;
       if (waited > 20_000) {
+        if (CONFIG.coldBackfill) {
+          // App 專用協作視窗可能因登入頁或慢載入超過 20 秒才掛出編輯器：改每 2 秒續等，
+          // 絕不永久放棄而讓 coldBackfillDone 永遠卡死在 false。
+          setTimeout(tick, 2000);
+          return;
+        }
         console.log("[守門員] 這一頁沒有協作編輯器，不啟動");
         return;
       }
@@ -743,7 +749,7 @@
     stale.reason = stale.gapConfirmed
       ? `伺服器那段（${stale.gap ? `${stale.gap.from}～${stale.gap.to}` : "?"}）沒拿到`
       : `收到 ${stale.count} 筆，畫面都沒變（${Math.round((Date.now() - stale.since) / 1000)} 秒）`;
-    if (document.hidden) return true; // 背景分頁：等切回來再處理
+    if (document.hidden && !CONFIG.backfillWhenHidden) return true; // 背景分頁：等切回來再處理（App 視窗縮小仍允許補讀）
     if (backfill.wanted || backfill.inFlight) return true;
     // 上一次補讀畫面完全沒變（1.7.0）：再補一次多半也一樣，直接等時機重整。
     if (!backfill.uselessLast && requestBackfill(stale.reason)) return true;

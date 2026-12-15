@@ -54,8 +54,9 @@ def plan(recs: dict[str, dict], reviews: dict[str, dict], ledger: dict[str, dict
         if not stamp or ledger.get(slug, {}).get("stamp") == stamp:
             continue
         dest = target_folder(base, day, float(rec["start"])) / Path(rec["output"]).name
+        prev_entry = ledger.get(slug, {})
         out.append({"slug": slug, "src": rec["output"], "dest": str(dest), "stamp": stamp, "why": why,
-                    "ours": ledger.get(slug, {}).get("dest") == str(dest)})
+                    "ours": prev_entry.get("dest") == str(dest) and not prev_entry.get("skipped")})
     return out
 
 

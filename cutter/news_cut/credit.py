@@ -18,18 +18,19 @@ LABEL_CROP = ("crop=520:90:1400:790,format=gray,lut=y='if(gt(val,205),0,255)',sc
 
 def read_labels(rows, segments: list[Segment], a: float, b: float, ocr: Ocr, ffmpeg: str = DEFAULT_FFMPEG) -> list[tuple[float, str]]:
     """(time, text with spaces removed) for each keyframe in [a, b] (recording seconds); times from the index rows."""
-    work = Path(tempfile.mkdtemp(prefix="newscut_"))
     while any(abs(r.t - a) < 0.1 for r in rows):    # a seek point on a keyframe may or may not include it
         a -= 0.2
-    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-skip_frame", "nokey",
-            *open_range_args(segments, a, b, work), "-map", "0:v:0", "-an", "-vf", LABEL_CROP,
-            "-fps_mode", "passthrough", "-q:v", "2", str(work / "l%05d.jpg")]
-    subprocess.run(args, check=True, creationflags=NO_WINDOW)
-    files = sorted(work.glob("l*.jpg"))
-    times = [r.t for r in rows if a <= r.t <= b]
-    if abs(len(files) - len(times)) > 1:
-        raise RuntimeError(f"keyframes {len(files)} != index rows {len(times)}")
-    return [(t, "".join(ocr.read(f).split())) for t, f in zip(times, files)]
+    with tempfile.TemporaryDirectory(prefix="newscut_") as td:
+        work = Path(td)
+        args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-skip_frame", "nokey",
+                *open_range_args(segments, a, b, work), "-map", "0:v:0", "-an", "-vf", LABEL_CROP,
+                "-fps_mode", "passthrough", "-q:v", "2", str(work / "l%05d.jpg")]
+        subprocess.run(args, check=True, creationflags=NO_WINDOW)
+        files = sorted(work.glob("l*.jpg"))
+        times = [r.t for r in rows if a <= r.t <= b]
+        if abs(len(files) - len(times)) > 1:
+            raise RuntimeError(f"keyframes {len(files)} != index rows {len(times)}")
+        return [(t, "".join(ocr.read(f).split())) for t, f in zip(times, files)]
 
 
 LABEL_END_AFTER = 0.0      # end at the last keyframe that shows the label (+1.0 gave +1.5 s on the one story that has a key; 0 gives +0.5; fitted on that one story)

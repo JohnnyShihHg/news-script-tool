@@ -1455,15 +1455,22 @@ pub fn plan_time_corrections(
     let mut plan = TimePlan::default();
     let mut inside = false;
     let mut found = false;
-    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut seen_show_divider = false;
+    let mut lines: Vec<(usize, &str, bool)> = Vec::new();
     for (n, line) in doc_text.lines().enumerate() {
         if let Some(d) = date_divider(line) {
             inside = d == today;
             found |= inside;
+            if inside {
+                seen_show_divider = false;
+            }
             continue;
         }
         if inside {
-            lines.push((n, line));
+            if is_show_divider(line) {
+                seen_show_divider = true;
+            }
+            lines.push((n, line, !seen_show_divider));
         }
     }
     if !found {
@@ -1492,18 +1499,23 @@ pub fn plan_time_corrections(
         let mut refresh_lines = 0;
         let mut out_of_range = Vec::new();
         let mut untimed = false;
-        for &(n, text) in &lines {
+        for &(n, text, in_prelist) in &lines {
             let folded: Vec<char> = text.chars().map(fold_char).collect();
             let Some(end) = slug_end(&folded, &needle) else { continue };
             let start = end - needle.len();
             let prefix: String = folded[..start].iter().collect();
-            if is_refresh_prefix(&normalize_for_match(&prefix), refresh_keywords) {
+            let norm_prefix = normalize_for_match(&prefix);
+            if is_refresh_prefix(&norm_prefix, refresh_keywords) {
                 refresh_lines += 1;
                 continue;
             }
             match find_time(&folded, end) {
                 Some(spot) if in_range(spot.secs) => candidates.push(Candidate { line: n, text, spot }),
                 Some(spot) => out_of_range.push(crate::inews::format_clock(spot.secs)),
+                None if in_prelist && norm_prefix.eq_ignore_ascii_case("(x)") => {
+                    // 今天段落最上方的無時間 `(X)` 預列行不算缺少時間，不阻擋下方播出行的時間校正。
+                    continue;
+                }
                 None => untimed = true,
             }
         }
@@ -2198,5 +2210,22 @@ mod prelist_tests {
         // 文件完全沒有日期分隔線：不放。
         let out = filter_write_parts_with_prelist(&parts, None, &prelist, "隨便的內容\n", "1113", "1112", &kw());
         assert!(!out.text.contains("女亂竄馬路"));
+    }
+
+    #[test]
+    fn prelist_x_line_does_not_block_time_correction() {
+        let doc = "==========1113\n(X)合成預列0700\t短sot\n==== 07 ====\n(X)合成預列0700 短sot 07:09:45\n標題\n";
+        let rows = vec![TimeRow {
+            show: "0700".into(),
+            slug: "合成預列0700".into(),
+            time: "07:10:30".into(),
+            nominal: 7 * 3600,
+            start: 7 * 3600 - 600,
+            end: 8 * 3600,
+        }];
+        let plan = plan_time_corrections(doc, "1113", &rows, &kw(), 10);
+        assert_eq!(plan.corrections.len(), 1, "skips={:?}", plan.skips);
+        assert_eq!(plan.corrections[0].old_time, "07:09:45");
+        assert_eq!(plan.corrections[0].new_time, "07:10:30");
     }
 }

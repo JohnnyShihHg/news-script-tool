@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FilterConfig {
     pub allowed_styles: Vec<String>,
     pub blocked_styles: Vec<String>,
@@ -154,6 +155,7 @@ impl Default for FilterConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CleanConfig {
     /// Strip iNews control runs at the start of a line (e.g. `.^_^`), `#` marks, and
     /// runs of two or more ASCII dots left behind by hand-typed notes.
@@ -177,6 +179,7 @@ impl Default for CleanConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MarkersConfig {
     pub refresh_keywords: Vec<String>,
 }
@@ -197,6 +200,7 @@ impl Default for MarkersConfig {
 /// do-not-publish. 註記 is deliberately not consulted — in practice it holds a
 /// camera operator's name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AnnotationsConfig {
     pub no_upload_terms: Vec<String>,
     pub no_upload_label: String,
@@ -249,6 +253,7 @@ impl Default for AnnotationsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PunctuationConfig {
     pub quotes_to_corner: bool,
     /// 內文的 `.` 轉頓號（數字間除外）。
@@ -284,6 +289,7 @@ impl Default for PunctuationConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OutputConfig {
     pub keyword_count: usize,
     pub keyword_separator: String,
@@ -301,6 +307,7 @@ impl Default for OutputConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GeminiSettingsConfig {
     pub model: String,
     /// How many entries one 產生關鍵字 run may send, so a half-hour batch of dozens of
@@ -325,12 +332,14 @@ impl Default for GeminiSettingsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ImportConfig {
     /// Empty string means "no default set" — the user must pick a folder each time.
     pub default_folder: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiConfig {
     /// Colour theme id, matching a `[data-theme]` block in styles.css. Persisted here
     /// (not in browser storage) so a chosen theme survives restarts and stays put
@@ -810,7 +819,10 @@ pub fn save_to_path(cfg: &Config, path: &std::path::Path) -> std::io::Result<()>
     }
     let s = toml::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, s)
+    // 原子寫檔：先寫同資料夾 .tmp 再 rename，避免寫到一半斷電／當機留下半截損毀的 config.toml。
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, s)?;
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]

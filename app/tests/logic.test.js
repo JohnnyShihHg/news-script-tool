@@ -2553,3 +2553,50 @@ test("otherWrittenSlugs：用「節次|slug」追蹤時，別台跨節次抓新�
   logged.add("2000|合成跨節1800");
   assert.deepEqual(L.otherWrittenSlugs([card("2000", "合成跨節1800")], written, logged, slugOf), []);
 });
+
+test("adoptWrittenPrints 取消勾選並標記已在文件，不浪費關鍵字額度（P0）", () => {
+  const c = {
+    kind: "Passed",
+    bucket: "passed",
+    dto: { Passed: { slug: "合成重開1800", slug_marker: "" } },
+    title: "合成標題",
+    body: "合成內文",
+    keywords: "",
+    included: true,
+    defaultIncluded: true,
+    alreadyInDoc: false,
+    matchStatus: "to_cut",
+    inews: { show: "1800", key: "K2", version: "V1" },
+  };
+  const prints = new Set([L.contentPrint(c)]);
+  const keys = new Set();
+  assert.deepEqual(L.adoptWrittenPrints([c], keys, prints), [c]);
+  assert.equal(c.included, false);
+  assert.equal(c.alreadyInDoc, true);
+  assert.deepEqual(L.selectKeywordTargets([c], "(勿上網)"), []);
+});
+
+test("freshForWrite 放行 keep_refresh，pendingShows 不因 writtenSlugs 擋稿而死鎖（P0）", () => {
+  const slugOf = (i) => i.dto.Passed.slug;
+  const keepCard = {
+    kind: "Passed",
+    bucket: "passed",
+    dto: { Passed: { slug: "合成抓新1800" } },
+    included: true,
+    matchStatus: "keep_refresh",
+    inews: { show: "1800", key: "K-NEW", version: "V1" },
+  };
+  const dupCard = {
+    kind: "Passed",
+    bucket: "passed",
+    dto: { Passed: { slug: "合成同版1800" } },
+    included: true,
+    matchStatus: "to_cut",
+    inews: { show: "1800", key: "K-MOVED", version: "V1" },
+  };
+  const writtenKeys = new Set();
+  const writtenSlugs = new Set(["合成抓新1800|V1", "合成同版1800|V1"]);
+  const fresh = L.freshForWrite([keepCard, dupCard], writtenKeys, writtenSlugs, slugOf);
+  assert.deepEqual(fresh, [keepCard]);
+  assert.deepEqual([...L.pendingShows([keepCard, dupCard], fresh, writtenKeys, writtenSlugs, slugOf)], []);
+});

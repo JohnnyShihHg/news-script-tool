@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -215,6 +216,7 @@ def load_config(root: Path) -> dict:
 
 # 文稿工具「設定 → 剪輯」帶進來的位址（12/09：剪輯程式跟著文稿工具發佈，程式碼公開，位址不能寫死）
 ENV_KEYS = {
+    "output_root": "NEWS_CUT_ROOT",
     "recording_root": "NEWS_CUT_RECORDINGS",
     "ffmpeg": "NEWS_CUT_FFMPEG",
     "bar_png": "NEWS_CUT_BAR",
@@ -251,6 +253,7 @@ class Record:
     finished: str = ""            # when the clip was written to E: (or when it was given up on)
     check: str = ""               # 2B tail frame check: "對上" / "對不上" / "" (not checked)
     hold: bool = False            # 前一天寫過又抓新：只算起訖不出片，剪輯頁按「對」才出片（12/11）
+    replace_old: str = ""         # 同節次抓新跨 WAIT 輪次保留的舊成品路徑，成功出片時歸檔進 舊版\ 並清空
 
 
 class Logger:
@@ -315,7 +318,7 @@ class Index:
     def __init__(self, cache: Path, ffmpeg: str, threads: int, log, ocr_workers: int = 6):
         self.cache, self.ffmpeg, self.threads, self.log = cache, ffmpeg, threads, log
         self.ocr_workers = max(1, ocr_workers)
-        self.rows: dict[Path, list[Row]] = {}
+        self.rows: dict[tuple[Path, float], list[Row]] = {}
         self.ocrs: list[Ocr] = []
         self.idle: queue.Queue[Ocr] = queue.Queue()
         self.lock = threading.Lock()
@@ -334,28 +337,30 @@ class Index:
             self.idle.put(o)
 
     def _one(self, seg: Segment, offset: float) -> None:
-        if seg.path in self.rows:
+        cache_key = (seg.path, offset)
+        if cache_key in self.rows:
             return
         cached = cache_path(self.cache, seg).exists()
         base = Segment(seg.path, seg.start - offset)          # index rows in the file's own day
         t0 = time.time()
         rows = index_segment(base, self.cache, self.read, self.ffmpeg, threads=self.ocr_workers)
-        self.rows[seg.path] = [Row(**{**asdict(r), "t": r.t + offset}) for r in rows]
+        self.rows[cache_key] = [Row(**{**asdict(r), "t": r.t + offset}) for r in rows]
         if not cached:
             self.log(f"索引 {seg.path.name}（{time.time() - t0:.0f} 秒）")
 
     def ensure(self, segs: list[Segment]) -> None:
-        todo = [s for s in segs if s.path not in self.rows]
-        if not todo:
+        jobs = [(s, (s.start // 86400) * 86400.0) for s in segs
+                if (s.path, (s.start // 86400) * 86400.0) not in self.rows]
+        if not jobs:
             return
-        jobs = [(s, (s.start // 86400) * 86400.0) for s in todo]
         with ThreadPoolExecutor(self.threads) as ex:
             list(ex.map(lambda j: self._one(*j), jobs))
 
     def rows_between(self, segs: list[Segment], a: float, b: float) -> list[Row]:
         out = []
         for s in covering(segs, a, b):
-            out += [r for r in self.rows.get(s.path, []) if a <= r.t <= b]
+            offset = (s.start // 86400) * 86400.0
+            out += [r for r in self.rows.get((s.path, offset), []) if a <= r.t <= b]
         return sorted(out, key=lambda r: r.t)
 
     def close(self) -> None:
@@ -551,50 +556,51 @@ def cut_by_head(rec: Record, rows: list[Row], segs: list[Segment], tape: sources
 
     `early`: only part of the search range is recorded yet; the match also needs this story's bar right
     after it (a headline teaser earlier in the show may use the same footage)."""
-    work = Path(tempfile.mkdtemp(prefix="autocut_"))
-    found = find_head(rows, segs, hint_a, hint_b, tape.head, tape.head2, work, cfg["ffmpeg"], cfg)
-    m, why = choose(found, tape.head2 is not None, lambda t: bar_support(rows, texts, t, cfg), cfg, rec.tape_seconds)
-    if m is None and cfg["head_bar_places"]:
-        # No keyframe looked like the first frames (a first shot shorter than the keyframe spacing): look
-        # every frame through in the 25 s after this story's bar comes up (the anchor reads the intro under it).
-        extra = [t + k for t in bar_starts(rows, texts, hint_a, hint_b, cfg) for k in (4.0, 12.0, 20.0)]
-        if extra:
-            found = found + find_head(rows, segs, hint_a, hint_b + 25.0, tape.head, tape.head2, work, cfg["ffmpeg"],
-                                      cfg, extra=extra)
-            found.sort(key=lambda m: -(max(m.score, m.score2) + min(m.score, m.score2) if m.score2 > -1 else 2 * m.score))
-            m2, why2 = choose(found, tape.head2 is not None, lambda t: bar_support(rows, texts, t, cfg), cfg,
-                              rec.tape_seconds)
-            if m2 is not None:
-                m, why = m2, ""
-                rec.notes.append("首幀在標題條出現後找到")
-    if m is not None and cfg["head_repeat"]:
-        # the same first shot shown earlier within the tape's length, under this story's bar: a looped tape
-        # whose first rounds no keyframe caught; the airing starts at the first round
-        lo = max(hint_a, m.t - max(cfg["head_cluster"], rec.tape_seconds - 5.0))
-        rep = earlier_repeat(segs, m.t, lo, tape.head, tape.head2, work, cfg["ffmpeg"], cfg)
-        if rep is not None and bar_support(rows, texts, rep.t, cfg) >= cfg["head_support_min"]:
-            rec.notes.append(f"帶子畫面重複播出，取第一次（原本 {format_clock(m.t)}）")
-            m = rep
-    if m is not None and early and bar_support(rows, texts, m.t, cfg) < cfg["head_support_min"]:
-        return False
-    if m is None:
-        rec.notes.append(f"帶子首幀在寫入時間附近的 ch04 {why}，改用標題條判斷")
-        return False
-    start = m.t - tape.head_offset
-    tail = cfg["tail_seconds"][0]
-    end = start + rec.tape_seconds - tail
-    rec.score = round(m.score, 3)
-    rec.notes.append(f"起點用帶子首幀比對（相似 {m.score:.2f}，1 秒後 {m.score2:.2f}）")
-    if cfg["end_snap"]:
-        # the story ends where the picture cuts back to the studio, a little after tape − safety seconds
-        lo, hi = end - cfg["end_snap_before"], end + cfg["end_snap_after"]
-        runs = change_runs(_changes(segs, lo - 1.2, hi + 0.2, work, cfg["ffmpeg"]), cfg)
-        cuts = [first - cfg["end_before_change"] for first, _, _ in runs if lo <= first - cfg["end_before_change"] <= hi]
-        if cuts:
-            snapped = min(cuts, key=lambda e: abs(e - end))
-            rec.picture_end = round(snapped, 3)
-            rec.notes.append(f"結尾對齊畫面切換（{snapped - end:+.1f} 秒）")
-            end = snapped
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+        found = find_head(rows, segs, hint_a, hint_b, tape.head, tape.head2, work, cfg["ffmpeg"], cfg)
+        m, why = choose(found, tape.head2 is not None, lambda t: bar_support(rows, texts, t, cfg), cfg, rec.tape_seconds)
+        if m is None and cfg["head_bar_places"]:
+            # No keyframe looked like the first frames (a first shot shorter than the keyframe spacing): look
+            # every frame through in the 25 s after this story's bar comes up (the anchor reads the intro under it).
+            extra = [t + k for t in bar_starts(rows, texts, hint_a, hint_b, cfg) for k in (4.0, 12.0, 20.0)]
+            if extra:
+                found = found + find_head(rows, segs, hint_a, hint_b + 25.0, tape.head, tape.head2, work, cfg["ffmpeg"],
+                                          cfg, extra=extra)
+                found.sort(key=lambda m: -(max(m.score, m.score2) + min(m.score, m.score2) if m.score2 > -1 else 2 * m.score))
+                m2, why2 = choose(found, tape.head2 is not None, lambda t: bar_support(rows, texts, t, cfg), cfg,
+                                  rec.tape_seconds)
+                if m2 is not None:
+                    m, why = m2, ""
+                    rec.notes.append("首幀在標題條出現後找到")
+        if m is not None and cfg["head_repeat"]:
+            # the same first shot shown earlier within the tape's length, under this story's bar: a looped tape
+            # whose first rounds no keyframe caught; the airing starts at the first round
+            lo = max(hint_a, m.t - max(cfg["head_cluster"], rec.tape_seconds - 5.0))
+            rep = earlier_repeat(segs, m.t, lo, tape.head, tape.head2, work, cfg["ffmpeg"], cfg)
+            if rep is not None and bar_support(rows, texts, rep.t, cfg) >= cfg["head_support_min"]:
+                rec.notes.append(f"帶子畫面重複播出，取第一次（原本 {format_clock(m.t)}）")
+                m = rep
+        if m is not None and early and bar_support(rows, texts, m.t, cfg) < cfg["head_support_min"]:
+            return False
+        if m is None:
+            rec.notes.append(f"帶子首幀在寫入時間附近的 ch04 {why}，改用標題條判斷")
+            return False
+        start = m.t - tape.head_offset
+        tail = cfg["tail_seconds"][0]
+        end = start + rec.tape_seconds - tail
+        rec.score = round(m.score, 3)
+        rec.notes.append(f"起點用帶子首幀比對（相似 {m.score:.2f}，1 秒後 {m.score2:.2f}）")
+        if cfg["end_snap"]:
+            # the story ends where the picture cuts back to the studio, a little after tape − safety seconds
+            lo, hi = end - cfg["end_snap_before"], end + cfg["end_snap_after"]
+            runs = change_runs(_changes(segs, lo - 1.2, hi + 0.2, work, cfg["ffmpeg"]), cfg)
+            cuts = [first - cfg["end_before_change"] for first, _, _ in runs if lo <= first - cfg["end_before_change"] <= hi]
+            if cuts:
+                snapped = min(cuts, key=lambda e: abs(e - end))
+                rec.picture_end = round(snapped, 3)
+                rec.notes.append(f"結尾對齊畫面切換（{snapped - end:+.1f} 秒）")
+                end = snapped
     key = round(start)
     if not cfg["length_min"] <= end - start <= cfg["length_max"]:
         rec.reason = f"長度 {end - start:.0f} 秒不在合理範圍"
@@ -623,7 +629,8 @@ def skip_dissolve_head(rec: Record, segs: list[Segment], cfg: dict) -> None:
     fps = 30000 / 1001
     n = int(cfg["head_clean_max_frames"])
     s = rec.start
-    frames = decode(segs, s - 5 / fps, s + (n + 6) / fps, Path(tempfile.mkdtemp(prefix="autocut_")), cfg["ffmpeg"])
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        frames = decode(segs, s - 5 / fps, s + (n + 6) / fps, Path(td), cfg["ffmpeg"])
     if not frames:
         return
     i0 = min(range(len(frames)), key=lambda i: abs(frames[i][0] - s))     # 成品第 0 格
@@ -663,7 +670,8 @@ def check_tail(rec: Record, segs: list[Segment], tape: sources.Tape, cfg: dict) 
     exp = rec.start + tape.tail_offset
     w = cfg["tail_check_window"]
     try:
-        frames = decode(segs, exp - w, exp + w, Path(tempfile.mkdtemp(prefix="autocut_")), cfg["ffmpeg"])
+        with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+            frames = decode(segs, exp - w, exp + w, Path(td), cfg["ffmpeg"])
     except Exception:
         frames = []
     if not frames:
@@ -698,27 +706,28 @@ def credit_spans(rows: list[Row], segs: list[Segment], tops: list[str], length: 
                 runs[-1].append(r.t)
             else:
                 runs.append([r.t])
-    work = Path(tempfile.mkdtemp(prefix="autocut_"))
     ffmpeg = cfg["ffmpeg"]
     out = []
-    for run in runs:
-        last = run[-1]
-        cuts = [first - cfg["end_before_change"]
-                for first, _, _ in change_runs(_changes(segs, last - 1.0, last + 3.5, work, ffmpeg), cfg)
-                if first >= last - 0.2]
-        end = cuts[0] if cuts else last + 0.3
-        start = end - length
-        if start < lo or any(min(b, end) - max(a, start) > 5.0 for a, b in taken):
-            continue
-        near = [abs(l + cfg["start_after_change"] - start)
-                for _, l, _ in change_runs(_changes(segs, start - 4.0, start + 4.0, work, ffmpeg), cfg)]
-        if not near or min(near) > cfg["credit_start_agree"]:
-            continue
-        inside = [r for r in rows if start + 3.0 <= r.t <= end - 3.0]
-        foreign = [r for r in inside if len(r.top) >= 3 and not (tops and bar_score(tops, r.top) >= cfg["top_match_min"])]
-        if not inside or len(foreign) > cfg["credit_foreign_top_max"] * len(inside):
-            continue
-        out.append((round(start, 3), round(end, 3)))
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+        for run in runs:
+            last = run[-1]
+            cuts = [first - cfg["end_before_change"]
+                    for first, _, _ in change_runs(_changes(segs, last - 1.0, last + 3.5, work, ffmpeg), cfg)
+                    if first >= last - 0.2]
+            end = cuts[0] if cuts else last + 0.3
+            start = end - length
+            if start < lo or any(min(b, end) - max(a, start) > 5.0 for a, b in taken):
+                continue
+            near = [abs(l + cfg["start_after_change"] - start)
+                    for _, l, _ in change_runs(_changes(segs, start - 4.0, start + 4.0, work, ffmpeg), cfg)]
+            if not near or min(near) > cfg["credit_start_agree"]:
+                continue
+            inside = [r for r in rows if start + 3.0 <= r.t <= end - 3.0]
+            foreign = [r for r in inside if len(r.top) >= 3 and not (tops and bar_score(tops, r.top) >= cfg["top_match_min"])]
+            if not inside or len(foreign) > cfg["credit_foreign_top_max"] * len(inside):
+                continue
+            out.append((round(start, 3), round(end, 3)))
     return out
 
 
@@ -775,57 +784,59 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
     span = by_bar if len(by_bar) >= 2 else chain
     b0, b1 = span[0].t, span[-1].t
     rec.score = round(max(row_score(texts, r, cfg) for r in chain), 2)
-    work = Path(tempfile.mkdtemp(prefix="autocut_"))
     ffmpeg = cfg["ffmpeg"]
     # The bar may come up during the studio lead-in, so the start is a change out of a still shot
     # from a little before the first bar to lead_max after it.
     rec.guess = b0                                 # 切不出來時草稿從這裡剪（12/10）
 
-    def try_lead(lead: float, slack: float = 0.0):
-        lo = b0 - cfg["start_before_bar"]
-        s_hi = min(b0 + lead, b1 + slack)
-        hi = s_hi + rec.tape_seconds + 3.0
-        runs = change_runs(_changes(segs, lo - 2.0, hi, work, ffmpeg), cfg)
-        starts = [(last + cfg["start_after_change"], quiet) for first, last, quiet in runs if lo <= last <= s_hi]
-        if cfg["start_quiet_only"]:
-            starts = [s for s in starts if s[1]]
-        # the big screen behind the anchor changing is not a cut: the edges of the picture must change too
-        starts = [(s, q) for s, q in starts if edge_change(rows, s, cfg) is None or edge_change(rows, s, cfg) >= cfg["edge_change_min"]]
-        # a change inside the story before: its bar is still up just after
-        starts = [(s, q) for s, q in starts if not others_bar_after(rows, s, texts, others, cfg)]
-        full_ends = [first - cfg["end_before_change"] for first, last, quiet in runs]
-        pairs = []
-        for tail in cfg["tail_seconds"]:
-            length = rec.tape_seconds - tail
-            for s, quiet in starts:
-                want = s + length
-                near = [e for e in full_ends if abs(e - want) <= cfg["end_agree"]]
-                if not near:
-                    near = [t - END_BEFORE_DISSOLVE for t, _ in
-                            scene_peaks(segs, want - cfg["end_agree"] - 0.2, want + cfg["end_agree"] + 0.2,
-                                        "crop=1920:96:0:867", cfg["bar_peak"], work, ffmpeg)
-                            if abs(t - END_BEFORE_DISSOLVE - want) <= cfg["end_agree"]]
-                if near:
-                    e = min(near, key=lambda e: abs(e - want))
-                    pairs.append((tail, s, e, quiet))
-            if pairs:
-                break                                  # the first tail that fits wins
-        return starts, pairs
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
 
-    starts, pairs = try_lead(cfg["lead_max"])
-    if (not pairs or pairs[0][0] != cfg["tail_seconds"][0]) and cfg["bar_last_slack"] > 0:
-        # 畫面每 1.5 秒取一格，最後看到標題條那格之後標題條可能還在（12/10 專海爾新品秀：先秀 12 秒標題才進帶，
-        # 起點晚最後一格 0.25 秒被排除，改用尾端 0 秒湊成早 14 秒）。只在原本切不出或要退到備用尾端時才放寬，
-        # 而且放寬後要用正常尾端對上才採用：原本切得好的不受影響
-        slack_starts, slack_pairs = try_lead(cfg["lead_max"], cfg["bar_last_slack"])
-        if slack_pairs and slack_pairs[0][0] == cfg["tail_seconds"][0]:
-            starts, pairs = slack_starts, slack_pairs
-    wide = False
-    if not pairs and cfg["draft_lead_max"] > cfg["lead_max"]:
-        # 主播導言很長（「主播嚴選」講 90 秒才進帶，12/10 北捷送樂高）：放寬再找一次，找到的當草稿
-        wide_starts, wide_pairs = try_lead(cfg["draft_lead_max"])
-        if wide_pairs:
-            starts, pairs, wide = wide_starts, wide_pairs, True
+        def try_lead(lead: float, slack: float = 0.0):
+            lo = b0 - cfg["start_before_bar"]
+            s_hi = min(b0 + lead, b1 + slack)
+            hi = s_hi + rec.tape_seconds + 3.0
+            runs = change_runs(_changes(segs, lo - 2.0, hi, work, ffmpeg), cfg)
+            starts = [(last + cfg["start_after_change"], quiet) for first, last, quiet in runs if lo <= last <= s_hi]
+            if cfg["start_quiet_only"]:
+                starts = [s for s in starts if s[1]]
+            # the big screen behind the anchor changing is not a cut: the edges of the picture must change too
+            starts = [(s, q) for s, q in starts if edge_change(rows, s, cfg) is None or edge_change(rows, s, cfg) >= cfg["edge_change_min"]]
+            # a change inside the story before: its bar is still up just after
+            starts = [(s, q) for s, q in starts if not others_bar_after(rows, s, texts, others, cfg)]
+            full_ends = [first - cfg["end_before_change"] for first, last, quiet in runs]
+            pairs = []
+            for tail in cfg["tail_seconds"]:
+                length = rec.tape_seconds - tail
+                for s, quiet in starts:
+                    want = s + length
+                    near = [e for e in full_ends if abs(e - want) <= cfg["end_agree"]]
+                    if not near:
+                        near = [t - END_BEFORE_DISSOLVE for t, _ in
+                                scene_peaks(segs, want - cfg["end_agree"] - 0.2, want + cfg["end_agree"] + 0.2,
+                                            "crop=1920:96:0:867", cfg["bar_peak"], work, ffmpeg)
+                                if abs(t - END_BEFORE_DISSOLVE - want) <= cfg["end_agree"]]
+                    if near:
+                        e = min(near, key=lambda e: abs(e - want))
+                        pairs.append((tail, s, e, quiet))
+                if pairs:
+                    break                                  # the first tail that fits wins
+            return starts, pairs
+
+        starts, pairs = try_lead(cfg["lead_max"])
+        if (not pairs or pairs[0][0] != cfg["tail_seconds"][0]) and cfg["bar_last_slack"] > 0:
+            # 畫面每 1.5 秒取一格，最後看到標題條那格之後標題條可能還在（12/10 專海爾新品秀：先秀 12 秒標題才進帶，
+            # 起點晚最後一格 0.25 秒被排除，改用尾端 0 秒湊成早 14 秒）。只在原本切不出或要退到備用尾端時才放寬，
+            # 而且放寬後要用正常尾端對上才採用：原本切得好的不受影響
+            slack_starts, slack_pairs = try_lead(cfg["lead_max"], cfg["bar_last_slack"])
+            if slack_pairs and slack_pairs[0][0] == cfg["tail_seconds"][0]:
+                starts, pairs = slack_starts, slack_pairs
+        wide = False
+        if not pairs and cfg["draft_lead_max"] > cfg["lead_max"]:
+            # 主播導言很長（「主播嚴選」講 90 秒才進帶，12/10 北捷送樂高）：放寬再找一次，找到的當草稿
+            wide_starts, wide_pairs = try_lead(cfg["draft_lead_max"])
+            if wide_pairs:
+                starts, pairs, wide = wide_starts, wide_pairs, True
     if starts:
         rec.guess = starts[0][0]
     if not starts:
@@ -921,14 +932,15 @@ def cut_bs(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, hint
     if not prev or not nxt:
         rec.reason = f"專題 BS：前後 {cfg['bs_search']:.0f} 秒內找不到{'上一則的結尾' if not prev else '下一則的標題條'}"
         return
-    work = Path(tempfile.mkdtemp(prefix="autocut_"))
-    lo = prev[-1].t
-    cuts = _transitions(segs, lo, first.t + 0.1, work, cfg)
-    start = cuts[0][1] + 1 / 29.97 if cuts else lo + 1.5
-    hi = nxt[0].t
-    before = max([r.t for r in rows if last.t <= r.t < hi] + [last.t])
-    cuts = _transitions(segs, before, hi + 0.1, work, cfg)
-    end = cuts[-1][0] - 1 / 29.97 if cuts else before
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+        lo = prev[-1].t
+        cuts = _transitions(segs, lo, first.t + 0.1, work, cfg)
+        start = cuts[0][1] + 1 / 29.97 if cuts else lo + 1.5
+        hi = nxt[0].t
+        before = max([r.t for r in rows if last.t <= r.t < hi] + [last.t])
+        cuts = _transitions(segs, before, hi + 0.1, work, cfg)
+        end = cuts[-1][0] - 1 / 29.97 if cuts else before
     if end - start < cfg["bs_min"]:
         rec.reason = f"專題 BS：算出來只有 {end - start:.0f} 秒"
         return
@@ -987,71 +999,72 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
     first, last = chain[0], chain[-1]
     rec.guess = first.t                            # 切不出來時草稿從這裡剪（12/10）
     rec.score = round(max(row_score(texts, r, cfg) for r in chain), 2)
-    work = Path(tempfile.mkdtemp(prefix="autocut_"))
-    # start: the cut into the story, after the last keyframe still showing the story before
-    before = [r for r in rows if first.t - cfg["live_lead_search"] <= r.t < first.t and _other_row(r, texts, cfg)]
-    lo = before[-1].t if before else first.t - cfg["live_lead_search"]
-    cuts = _transitions(segs, lo, first.t + 0.1, work, cfg)
-    cut = cuts[-1] if cuts else None
-    start = cut[1] + 1 / 29.97 if cut else first.t
-    if cut is None:
-        rec.notes.append("找不到切進這則的畫面切換，起點用標題條第一次出現")
-    if cfg["live_start"] == "full":
-        # Skip the anchor's lead-in. Field lives: the reporter's credit (記者…) coming up marks the full screen.
-        # Weather / push news (credit off the read area): in the two-box the credit row reads "BR…" (12/04-07),
-        # the full screen is the first cut after the last such keyframe.
-        new, why = None, ""
-        cred = next((r for r in rows if start <= r.t <= start + 60.0
-                     and any(w in r.credit for w in cfg["live_credit_words"])), None)
-        if cred is not None:
-            cuts = _transitions(segs, max(start + 1.0, cred.t - 4.6), cred.t + 0.1, work, cfg) if cred.t - start > 3.0 else []
-            new = cuts[-1][1] + 1 / 29.97 if cuts else start
-            why = f"記者署名在 {format_clock(cred.t)[:8]} 出現"
-        else:
-            o = [r.t for r in rows if first.t < r.t and _other_row(r, texts, cfg)]
-            lim = min([first.t + 60.0] + o)
-            lead = [r for r in rows if first.t - 40.0 <= r.t <= lim and (r.credit.startswith("BR") or r.dual)]
-            lead = [r for r in lead if not any(r.t < q < first.t for q in o)]
-            if lead:
-                cuts = _transitions(segs, lead[-1].t, lead[-1].t + 4.0, work, cfg)
-                if cuts:
-                    new = cuts[0][1] + 1 / 29.97
-                    why = f"雙框到 {format_clock(lead[-1].t)[:8]}"
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+        # start: the cut into the story, after the last keyframe still showing the story before
+        before = [r for r in rows if first.t - cfg["live_lead_search"] <= r.t < first.t and _other_row(r, texts, cfg)]
+        lo = before[-1].t if before else first.t - cfg["live_lead_search"]
+        cuts = _transitions(segs, lo, first.t + 0.1, work, cfg)
+        cut = cuts[-1] if cuts else None
+        start = cut[1] + 1 / 29.97 if cut else first.t
+        if cut is None:
+            rec.notes.append("找不到切進這則的畫面切換，起點用標題條第一次出現")
+        if cfg["live_start"] == "full":
+            # Skip the anchor's lead-in. Field lives: the reporter's credit (記者…) coming up marks the full screen.
+            # Weather / push news (credit off the read area): in the two-box the credit row reads "BR…" (12/04-07),
+            # the full screen is the first cut after the last such keyframe.
+            new, why = None, ""
+            cred = next((r for r in rows if start <= r.t <= start + 60.0
+                         and any(w in r.credit for w in cfg["live_credit_words"])), None)
+            if cred is not None:
+                cuts = _transitions(segs, max(start + 1.0, cred.t - 4.6), cred.t + 0.1, work, cfg) if cred.t - start > 3.0 else []
+                new = cuts[-1][1] + 1 / 29.97 if cuts else start
+                why = f"記者署名在 {format_clock(cred.t)[:8]} 出現"
             else:
-                # neither read: the two-box is still there (a 12/05 weather report), the first cut after it opens
-                cuts = _transitions(segs, start + 2.0, start + 30.0, work, cfg)
-                if cuts:
-                    new = cuts[0][1] + 1 / 29.97
-                    why = "沒讀到雙框或署名，用開頭後第一個轉場，請留意"
-        if new is None:
-            rec.reason = "開頭 60 秒內看不到雙框導言結束或記者署名，分不出導言和正文"
-            return
-        if new != start:
-            rec.notes.append(f"跳過主播導言（{why}），從 {format_clock(new)[:8]} 開始")
-        start = new
-    # end: the cut before the first keyframe showing another story's bar (or the studio) after the last bar
-    # (another story's bar, or the bar row and credit both empty: a bumper or the studio)
-    # "no headline" only when no yellow bar is seen either: a yellow bar the OCR could not read is still this
-    # story (a 12/08 weather report: 3 of its bars read as "1B、埶", ended 10 s early); the anchor's shot after it
-    # shows only the temperature box and a place name
-    after = [r for r in rows if last.t < r.t <= last.t + cfg["live_tail_search"]
-             and (_other_row(r, texts, cfg)
-                  or (not r.has_bar and not r.credit and row_score(texts, r, cfg) < cfg["match_min"]
-                      and all(len(WEATHER_RE.sub("", s)) < cfg["others_min_chars"] for s in (r.bar, r.bar2))))]
-    hi = after[0].t if after else last.t + 3.0
-    if early:
-        # 只錄到一部分：要看到別則的標題條，而且之後錄了 live_early_confirm 秒都沒再出現這則，才算播完。
-        # 沒到就照舊等（清掉原因，process_day 記成等待中）
-        nxt = next((r for r in after if _other_row(r, texts, cfg)), None)
-        if (nxt is None or rows[-1].t < nxt.t + cfg["live_early_confirm"]
-                or any(row_score(texts, r, cfg) >= cfg["match_min"] for r in rows if r.t > nxt.t)):
-            rec.reason = ""
-            return
-    # the last cut before the next story's bar: cuts inside the live (box to full screen) come earlier
-    # (12/04 外牆落險砸: the reporter's box going full screen at 58.4, the next story at 01.9)
-    # the bar may stay up a moment after the picture has cut away (a 12/04 weather report: 1.5 s), so from a
-    # keyframe before the last bar; a real cut changes the whole picture, a hand or camera moving less
-    cuts = _transitions(segs, last.t - 1.6, hi + 0.1, work, cfg)
+                o = [r.t for r in rows if first.t < r.t and _other_row(r, texts, cfg)]
+                lim = min([first.t + 60.0] + o)
+                lead = [r for r in rows if first.t - 40.0 <= r.t <= lim and (r.credit.startswith("BR") or r.dual)]
+                lead = [r for r in lead if not any(r.t < q < first.t for q in o)]
+                if lead:
+                    cuts = _transitions(segs, lead[-1].t, lead[-1].t + 4.0, work, cfg)
+                    if cuts:
+                        new = cuts[0][1] + 1 / 29.97
+                        why = f"雙框到 {format_clock(lead[-1].t)[:8]}"
+                else:
+                    # neither read: the two-box is still there (a 12/05 weather report), the first cut after it opens
+                    cuts = _transitions(segs, start + 2.0, start + 30.0, work, cfg)
+                    if cuts:
+                        new = cuts[0][1] + 1 / 29.97
+                        why = "沒讀到雙框或署名，用開頭後第一個轉場，請留意"
+            if new is None:
+                rec.reason = "開頭 60 秒內看不到雙框導言結束或記者署名，分不出導言和正文"
+                return
+            if new != start:
+                rec.notes.append(f"跳過主播導言（{why}），從 {format_clock(new)[:8]} 開始")
+            start = new
+        # end: the cut before the first keyframe showing another story's bar (or the studio) after the last bar
+        # (another story's bar, or the bar row and credit both empty: a bumper or the studio)
+        # "no headline" only when no yellow bar is seen either: a yellow bar the OCR could not read is still this
+        # story (a 12/08 weather report: 3 of its bars read as "1B、埶", ended 10 s early); the anchor's shot after it
+        # shows only the temperature box and a place name
+        after = [r for r in rows if last.t < r.t <= last.t + cfg["live_tail_search"]
+                 and (_other_row(r, texts, cfg)
+                      or (not r.has_bar and not r.credit and row_score(texts, r, cfg) < cfg["match_min"]
+                          and all(len(WEATHER_RE.sub("", s)) < cfg["others_min_chars"] for s in (r.bar, r.bar2))))]
+        hi = after[0].t if after else last.t + 3.0
+        if early:
+            # 只錄到一部分：要看到別則的標題條，而且之後錄了 live_early_confirm 秒都沒再出現這則，才算播完。
+            # 沒到就照舊等（清掉原因，process_day 記成等待中）
+            nxt = next((r for r in after if _other_row(r, texts, cfg)), None)
+            if (nxt is None or rows[-1].t < nxt.t + cfg["live_early_confirm"]
+                    or any(row_score(texts, r, cfg) >= cfg["match_min"] for r in rows if r.t > nxt.t)):
+                rec.reason = ""
+                return
+        # the last cut before the next story's bar: cuts inside the live (box to full screen) come earlier
+        # (12/04 外牆落險砸: the reporter's box going full screen at 58.4, the next story at 01.9)
+        # the bar may stay up a moment after the picture has cut away (a 12/04 weather report: 1.5 s), so from a
+        # keyframe before the last bar; a real cut changes the whole picture, a hand or camera moving less
+        cuts = _transitions(segs, last.t - 1.6, hi + 0.1, work, cfg)
     big = [c for c in cuts if c[2] >= cfg["live_cut_big"]]
     cut = (big or cuts)[-1] if cuts else None
     end = cut[0] if cut else last.t + 1.0
@@ -1093,11 +1106,12 @@ def cut_points_by_tag(rec: Record, rows: list[Row], segs: list[Segment], bars: l
     if key in claimed:
         rec.reason = f"這一段已經給了 {claimed[key]}"
         return
-    work = Path(tempfile.mkdtemp(prefix="autocut_"))
     ffmpeg = cfg["ffmpeg"]
-    changes = _changes(segs, p.t0 - 75.0, p.t0 + 1.2, work, ffmpeg)
-    start, why = package_start(changes, p.t0, cfg)
-    peaks = scene_peaks(segs, p.t1, p.t1 + 4.0, "crop=1920:96:0:867", END_PEAK, work, ffmpeg)
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+        changes = _changes(segs, p.t0 - 75.0, p.t0 + 1.2, work, ffmpeg)
+        start, why = package_start(changes, p.t0, cfg)
+        peaks = scene_peaks(segs, p.t1, p.t1 + 4.0, "crop=1920:96:0:867", END_PEAK, work, ffmpeg)
     pic_end = peaks[0][0] - END_BEFORE_DISSOLVE if peaks else None
     rec.picture_end = round(pic_end, 3) if pic_end is not None else None
     end = tail = None
@@ -1193,6 +1207,27 @@ def _same_show_refresh_reason(
     if _has_newer_tape(tp, prev_rec, day):
         reasons.append(f"2B 新帶 {tp.seconds:.1f} 秒")
     return "同節次抓新（" + "、".join(reasons) + "）" if reasons else ""
+
+
+def _invalidate_stale_review(root: Path, day: date, rec_key: str) -> bool:
+    """Remove any stale review verdict for `rec_key` after a same-show 抓新 replaces the clip,
+    so promote_confirmed / deliver.run never auto-publish an unreviewed or failed refreshed clip."""
+    folder = root / "review" / f"{day:%Y%m%d}"
+    if not folder.is_dir():
+        return False
+    removed = False
+    for p in folder.glob("*.json"):
+        try:
+            o = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if o.get("slug") == rec_key:
+            try:
+                p.unlink()
+                removed = True
+            except OSError:
+                pass
+    return removed
 
 
 def _archive_old_clip(root: Path, day: date, old_path: Path) -> Path | None:
@@ -1338,6 +1373,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     last_key: dict[str, str] = {}                  # slug → 這個 slug 最近一次播出的紀錄鍵
     quiet: dict[int, float] = {}                   # id(rec) → 寫入前文稿工具停擺的開始（當天秒數）
     replace_old: dict[str, str] = {}               # key → 同節次抓新要取代並歸檔進 舊版 的舊成品路徑
+    prev_done: dict[str, dict] = {}                # key → 同節次抓新前的舊 DONE 狀態（若新版失敗可安全還原）
     for ev in events:
         retry = False
         refresh_note = ""
@@ -1367,8 +1403,12 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                             and not (saved.get("status") == NOCLIP and redo):
                         recs[key] = Record(**saved)
                         continue
+                    if p2.status == DONE:
+                        prev_done[key] = asdict(p2)
                     if p2.output:
                         replace_old[key] = p2.output
+                    elif saved and saved.get("replace_old"):
+                        replace_old[key] = str(saved["replace_old"])
                     elif saved and saved.get("output"):
                         replace_old[key] = str(saved["output"])
                     refresh_note = f"{why}，重剪覆蓋舊版（原 {p2.written[:8]}）"
@@ -1387,8 +1427,12 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                         and not (saved.get("status") == NOCLIP and redo):
                     recs[key] = Record(**saved)
                     continue
+                if p.status == DONE:
+                    prev_done[key] = asdict(p)
                 if p.output:
                     replace_old[key] = p.output
+                elif saved and saved.get("replace_old"):
+                    replace_old[key] = str(saved["replace_old"])
                 elif saved and saved.get("output"):
                     replace_old[key] = str(saved["output"])
                 refresh_note = f"{why}，重剪覆蓋舊版（原 {p.written[:8]}）"
@@ -1407,11 +1451,15 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         # 存檔已推進到較晚的同節次抓新版本：跳過這個較早的舊寫入事件，避免重跑舊版（0.4.27）
         if o and str(o.get("written", "")) > ev_clock:
             continue
+        if o and o.get("status") == WAIT and o.get("replace_old") and key not in replace_old:
+            # 上一輪同節次抓新還在等 ch04 錄完：接續保留要取代歸檔的舊片路徑。
+            replace_old[key] = str(o["replace_old"])
         if o and o.get("status") == DONE and ev_clock > str(o.get("written", "")):
             prev_r = Record(**o)
             tp_now = sources.tape_for(tapes, ev.slug, ev.when)
             why = _same_show_refresh_reason(ev, prev_r, tp_now, refreshes, day)
             if why:
+                prev_done[key] = dict(o)
                 if prev_r.output:
                     replace_old[key] = prev_r.output
                 refresh_note = f"{why}，重剪覆蓋舊版（原 {prev_r.written[:8]}）"
@@ -1424,7 +1472,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         if o and o["status"] in (DONE, SKIP, NOCLIP) and not (o["status"] == NOCLIP and redo):
             recs[key] = Record(**o)
             continue
-        rec = Record(ev.slug, ev_clock, ev.manual, updated=f"{now:%Y-%m-%d %H:%M:%S}")
+        rec = Record(ev.slug, ev_clock, ev.manual, updated=f"{now:%Y-%m-%d %H:%M:%S}",
+                     replace_old=replace_old.get(key, ""))
         if refresh_note:
             rec.notes.append(refresh_note)
         recs[key] = rec
@@ -1707,7 +1756,9 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 os.replace(tmp_out, out)
                 if archived:
                     rec.notes.append(f"舊版已移至 舊版\\{'、'.join(archived)}")
-            rec.status, rec.output = DONE, str(out)
+                if old_out and _invalidate_stale_review(root, day, rec_key):
+                    rec.notes.append("同節次抓新已清除舊的人工確認，新片依檢查結果重新確認")
+            rec.status, rec.output, rec.replace_old = DONE, str(out), ""
             rec.finished = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
             tag = "（抓新覆蓋舊版）" if old_out else ""
             log(f"已剪輯{tag} {rec.slug} {rec.start_clock}-{rec.end_clock} → {out}")
@@ -1723,7 +1774,14 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     # several stories in one finished segment: render them side by side (one after another: 30-40 s each)
     with ThreadPoolExecutor(max(1, cfg["render_threads"])) as ex:
         list(ex.map(output, jobs))
-    for r in recs.values():
+    for k, r in list(recs.items()):
+        if r.status == NOCLIP and k in prev_done:
+            old_out_p = prev_done[k].get("output") or ""
+            if old_out_p and Path(old_out_p).exists():
+                restored = Record(**prev_done[k])
+                restored.notes.append(f"同節次抓新重剪失敗（{r.reason}），保留原版成品")
+                recs[k] = restored
+                continue
         if r.status in (SKIP, NOCLIP) and not r.finished:
             r.finished = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
     if only:

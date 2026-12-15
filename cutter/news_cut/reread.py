@@ -25,18 +25,19 @@ def reread(rows, segments: list[Segment], a: float, b: float, ocr: Ocr, ffmpeg: 
     """(keyframe time, three readings) for every STEP-th keyframe in [a, b]."""
     while any(abs(r.t - a) < 0.1 for r in rows):
         a -= 0.2
-    work = Path(tempfile.mkdtemp(prefix="newscut_"))
-    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-skip_frame", "nokey",
-            *open_range_args(segments, a, b, work), "-filter_complex", FILTER]
-    for k in range(3):
-        args += ["-map", f"[v{k}]", "-fps_mode", "passthrough", "-q:v", "2", str(work / f"v{k}_%05d.jpg")]
-    subprocess.run(args, check=True, creationflags=NO_WINDOW)
-    times = [r.t for r in rows if a <= r.t <= b]
-    out = []
-    for n, t in enumerate(times, start=1):
-        if n % STEP:
-            continue
-        files = [work / f"v{k}_{n:05d}.jpg" for k in range(3)]
-        if all(f.exists() for f in files):
-            out.append((t, ["".join(ocr.read(f).split()) for f in files]))
-    return out
+    with tempfile.TemporaryDirectory(prefix="newscut_") as td:
+        work = Path(td)
+        args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-threads", "2", "-skip_frame", "nokey",
+                *open_range_args(segments, a, b, work), "-filter_complex", FILTER]
+        for k in range(3):
+            args += ["-map", f"[v{k}]", "-fps_mode", "passthrough", "-q:v", "2", str(work / f"v{k}_%05d.jpg")]
+        subprocess.run(args, check=True, creationflags=NO_WINDOW)
+        times = [r.t for r in rows if a <= r.t <= b]
+        out = []
+        for n, t in enumerate(times, start=1):
+            if n % STEP:
+                continue
+            files = [work / f"v{k}_{n:05d}.jpg" for k in range(3)]
+            if all(f.exists() for f in files):
+                out.append((t, ["".join(ocr.read(f).split()) for f in files]))
+        return out
