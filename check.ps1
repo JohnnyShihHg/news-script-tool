@@ -211,7 +211,7 @@ function Open-Page($relPath, $query, $budgetMs) {
   New-Item -ItemType Directory -Path $profileDir | Out-Null
   $url = "file:///" + ((Join-Path $root $relPath) -replace "\\", "/") + $query
   $outFile = "$profileDir.out.html"
-  # msedge.exe 是 GUI 程式：用 & 呼叫的話 PowerShell 不等它、也拿不到輸出，所以用 Start-Process 等它跑完。
+  # msedge.exe 是 GUI 程式：用 & 呼叫的話 PowerShell 不等它、也拿不到輸出，所以用 Start-Process -Wait 等它跑完。
   # --virtual-time-budget 讓頁面的計時器快轉，守門員 40 秒的劇本幾秒就跑完。
   $browserArgs = @("--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--allow-file-access-from-files",
             "`"--user-data-dir=$profileDir`"", "--virtual-time-budget=$budgetMs", "--dump-dom", "`"$url`"")
@@ -223,6 +223,48 @@ function Open-Page($relPath, $query, $budgetMs) {
     try { Remove-Item -Recurse -Force $p -ErrorAction Stop } catch { Write-Host "（暫存檔刪不掉，略過：$p）" }
   }
   return $out
+}
+
+function Open-PagesBatch($specs, $concurrency = 4) {
+  # 用同程序 RunspacePool 並行跑 Start-Process -Wait（避免無 -Wait 時 Edge stdout 還沒關檔的競爭條件），結果照原順序回傳。
+  $pool = [runspacefactory]::CreateRunspacePool(1, $concurrency)
+  $pool.Open()
+  $script = {
+    param($browserPath, $rootPath, $relPath, $query, $budgetMs)
+    $profileDir = Join-Path ([System.IO.Path]::GetTempPath()) ("nst-check-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $profileDir | Out-Null
+    $url = "file:///" + ((Join-Path $rootPath $relPath) -replace "\\", "/") + $query
+    $outFile = "$profileDir.out.html"
+    $browserArgs = @("--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--allow-file-access-from-files",
+              "`"--user-data-dir=$profileDir`"", "--virtual-time-budget=$budgetMs", "--dump-dom", "`"$url`"")
+    Start-Process -FilePath $browserPath -ArgumentList $browserArgs -NoNewWindow -Wait `
+      -RedirectStandardOutput $outFile -RedirectStandardError "$profileDir.err.txt" | Out-Null
+    $out = ""
+    if (Test-Path $outFile) { $out = [System.IO.File]::ReadAllText($outFile, [System.Text.Encoding]::UTF8) }
+    foreach ($p in @($profileDir, $outFile, "$profileDir.err.txt")) {
+      try { Remove-Item -Recurse -Force $p -ErrorAction Stop } catch { $null = $p }
+    }
+    return $out
+  }
+  $jobs = @()
+  try {
+    foreach ($sp in $specs) {
+      $ps = [powershell]::Create()
+      $ps.RunspacePool = $pool
+      [void]$ps.AddScript($script).AddArgument($browser).AddArgument($root).AddArgument($sp.RelPath).AddArgument($sp.Query).AddArgument($sp.BudgetMs)
+      $jobs += [PSCustomObject]@{ Ps = $ps; Handle = $ps.BeginInvoke() }
+    }
+    $results = @()
+    foreach ($j in $jobs) {
+      $val = $j.Ps.EndInvoke($j.Handle)
+      $j.Ps.Dispose()
+      $results += ($val | Select-Object -First 1)
+    }
+    return $results
+  } finally {
+    $pool.Close()
+    $pool.Dispose()
+  }
 }
 
 function Check-Harness($name, $relPath) {
@@ -339,23 +381,32 @@ if (-not $browser) {
   Check-Harness "寫入／校正腳本 golden test（fake-quill.html）" "app\tests\fake-quill.html"
 
   Step "守門員 fake-stale.html 每個 mode"
-  foreach ($mode in @("ok", "stale", "gap", "gapok", "hard", "typing", "hidden", "echo", "cold", "coldhidden", "toolwrite", "coldhang", "nochange", "bigpush")) {
-    $dom = Open-Page "tools\collab-guard\tests\fake-stale.html" "?mode=$mode" 40000
-    $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($dom, '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
+  $staleModes = @("ok", "stale", "gap", "gapok", "hard", "typing", "hidden", "echo", "cold", "coldhidden", "toolwrite", "coldhang", "nochange", "bigpush")
+  $staleSpecs = @($staleModes | ForEach-Object { @{ RelPath = "tools\collab-guard\tests\fake-stale.html"; Query = "?mode=$_"; BudgetMs = 40000 } })
+  $staleDoms = Open-PagesBatch $staleSpecs 4
+  for ($i = 0; $i -lt $staleModes.Count; $i++) {
+    $mode = $staleModes[$i]
+    $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($staleDoms[$i], '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
     if ($v -like "PASS*") { Pass "守門員 $v" } else { Fail "守門員 mode=${mode}：$v" }
   }
 
   Step "守門員 fake-cold／fake-highlight／fake-pending／fake-autotxt"
   # fake-pending：1.5.0 卡在待同步自動重整（只有待同步才重整、App 寫入和使用者操作時不重整、
   # 重整前後的報告）。門檻在測試頁縮短成 3 秒，正式值不動。brief／connecting 也驗 1.6.0 的 syncedAt／pushedAt。
-  foreach ($page in @("fake-cold.html?mode=stuck", "fake-cold.html?mode=ok", "fake-cold.html?mode=stuck&nostorage=1", "fake-cold.html?mode=ok&nostorage=1",
-                      "fake-highlight.html?auto=1",
-                      "fake-pending.html?mode=pending", "fake-pending.html?mode=connecting", "fake-pending.html?mode=ignoredom",
-                      "fake-pending.html?mode=typing", "fake-pending.html?mode=brief",
-                      "fake-autotxt.html?mode=on", "fake-autotxt.html?mode=off", "fake-autotxt.html?mode=nofolder", "fake-autotxt.html?mode=fake")) {
-    $file, $query = $page.Split("?", 2)
-    $dom = Open-Page "tools\collab-guard\tests\$file" "?$query" 40000
-    $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($dom, '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
+  $otherPages = @("fake-cold.html?mode=stuck", "fake-cold.html?mode=ok", "fake-cold.html?mode=stuck&nostorage=1", "fake-cold.html?mode=ok&nostorage=1",
+                  "fake-highlight.html?auto=1",
+                  "fake-pending.html?mode=pending", "fake-pending.html?mode=connecting", "fake-pending.html?mode=ignoredom",
+                  "fake-pending.html?mode=typing", "fake-pending.html?mode=brief",
+                  "fake-autotxt.html?mode=on", "fake-autotxt.html?mode=off", "fake-autotxt.html?mode=nofolder", "fake-autotxt.html?mode=fake")
+  $otherSpecs = @($otherPages | ForEach-Object {
+    $file, $query = $_.Split("?", 2)
+    @{ RelPath = "tools\collab-guard\tests\$file"; Query = "?$query"; BudgetMs = 40000 }
+  })
+  $otherDoms = Open-PagesBatch $otherSpecs 4
+  for ($i = 0; $i -lt $otherPages.Count; $i++) {
+    $page = $otherPages[$i]
+    $file = $page.Split("?", 2)[0]
+    $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($otherDoms[$i], '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
     if ($v -like "PASS*") { Pass "守門員 $file $v" } else { Fail "守門員 ${page}：$v" }
   }
 }

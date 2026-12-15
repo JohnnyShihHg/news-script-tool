@@ -13,7 +13,7 @@ permissions:
   contents: write
 
 jobs:
-  test:
+  release:
     runs-on: windows-latest
     steps:
       # v4 targets Node 20, which runners now force onto Node 24 with a deprecation
@@ -24,28 +24,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      # 與 check.yml 共用 shared-key：直接讀取 main 上暖機好的 target/debug 與 target/release 快取，
+      # 並把 test 與 build 合併在同一台 VM，省掉第二台 VM 的啟動、重裝工具鏈與重載快取時間。
       - uses: Swatinem/rust-cache@v2
-      # 跟每次 push 跑的 check.yml 同一個入口：cargo test --workspace（含 app crate 的測試：
-      # inews.rs、weather.rs、main.rs 的寫入／校正腳本案例）、clippy 不能多過待清清單、
-      # 空 catch、JS 語法與 logic／collab-marker 測試（runner 內建 Node，check.ps1 自動用 node）、
-      # 需要 DOM 的瀏覽器測試頁（fake-quill golden、守門員）。
-      # 以前這裡只跑 core（理由是 app crate 沒有測試，已經不是事實），app crate 的測試從來
-      # 沒在 CI 跑過。--workspace 會多編 wry/tao/WebView2，約多 4 分鐘。
+        with:
+          shared-key: "windows-ci"
+
+      # 發版前必過 check.ps1；任何一項失敗就直接中止，不會建置或發布安裝檔。
       - name: check.ps1
         shell: powershell
         run: ./check.ps1
-
-  release:
-    needs: test
-    runs-on: windows-latest
-    steps:
-      # v4 targets Node 20, which runners now force onto Node 24 with a deprecation
-      # warning. v5+ targets Node 24 natively. The breaking change introduced in
-      # v5.1/v6/v7 only affects `pull_request_target` checkouts, which this workflow
-      # never performs -- it runs on tag pushes and manual dispatch only.
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
 
       # tauri build downloads its NSIS toolchain from GitHub Releases on every run
       # (tauri-apps/binary-releases). On 2026-11-09 that download returned 504 during

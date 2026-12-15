@@ -7,6 +7,10 @@ on:
     branches: ["**"]
   workflow_dispatch:
 
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -18,7 +22,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      # 與 release.yml 共用同一個 shared-key：GitHub Actions 只讓 tag 讀取 default branch（main）存的快取，
+      # 這裡在 main 順手暖機 --release 依賴，之後發版打 tag 時 release.yml 就能直接命中 target/release 快取。
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-ci"
       # cargo test --workspace、clippy（不能多過 tools/check/clippy-baseline.txt）、空 catch、
       # JS 語法和 logic／lookup 測試（runner 內建 Node，check.ps1 自動用 node --check／node --test）、
       # Edge headless 跑需要 DOM 的測試頁（fake-quill、守門員）。windows-latest 內建 Node 和 Edge。
@@ -27,3 +35,7 @@ jobs:
       - name: check.ps1
         shell: powershell
         run: ./check.ps1
+      - name: Warm release cache (main only)
+        if: github.ref == 'refs/heads/main'
+        shell: powershell
+        run: cargo build --release --manifest-path app/src-tauri/Cargo.toml
