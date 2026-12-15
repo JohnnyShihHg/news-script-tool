@@ -1198,7 +1198,7 @@ fn api_key_from_keyring() -> Option<String> {
     keyring_entry().ok()?.get_password().ok().filter(|k| !k.trim().is_empty())
 }
 
-fn resolve_api_key() -> Option<String> {
+pub(crate) fn resolve_api_key() -> Option<String> {
     api_key_from_keyring().or_else(gemini::api_key_from_env)
 }
 
@@ -2671,6 +2671,7 @@ fn main() {
             cut::cut_watch_start,
             cut::cut_watch_stop,
             cut::cut_check,
+            cut::cut_evening,
             cut::cut_marks,
             cutter::cut_runtime_status,
             cutter::cut_runtime_install

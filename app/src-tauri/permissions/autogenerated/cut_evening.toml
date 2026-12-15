@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cut-evening"
+description = "Enables the cut_evening command without any pre-configured scope."
+commands.allow = ["cut_evening"]
+
+[[permission]]
+identifier = "deny-cut-evening"
+description = "Denies the cut_evening command without any pre-configured scope."
+commands.deny = ["cut_evening"]

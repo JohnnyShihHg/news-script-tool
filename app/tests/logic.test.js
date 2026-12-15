@@ -720,6 +720,81 @@ test("evening hit needs a doc hit and no 勿上網 note of its own", () => {
   assert.equal(L.isEveningExcluded({ slug: "專颱風動態1800", group: "" }, []), false, "an empty list turns the check off");
 });
 
+test("evening excludes weather anywhere in slug/group while keeping 專 prefix-only", () => {
+  const terms = ["專", "氣象"];
+  // 氣象（多字詞）：出現在開頭、中間或組別都排除
+  for (const item of [
+    { slug: "氣象主播-合成主播-3分", style: "LIVE", group: "" },
+    { slug: "合成主播氣象1700", style: "SOT", group: "" },
+    { slug: "合成氣象播報2100", style: "SOT", group: "" },
+    { slug: "合成冷氣團動態1800", style: "SOT", group: "氣象" },
+  ]) {
+    assert.equal(L.isEveningExcluded(item, terms), true, JSON.stringify(item));
+  }
+  // 專（單字詞）：只比對 slug 開頭（可略過開頭括號標記）或組別，不誤殺專家／專訪
+  for (const item of [
+    { slug: "專合成專題1800", group: "生" },
+    { slug: "(寰)專合成專題1800", group: "生" },
+    { slug: "（寰）【二】專合成專題1800", group: "" },
+    { slug: "合成專題報導1800", group: "專" },
+  ]) {
+    assert.equal(L.isEveningExcluded(item, terms), true, JSON.stringify(item));
+  }
+  for (const item of [
+    { slug: "醫療專家1800", group: "生" },
+    { slug: "記者專訪1800", group: "政" },
+    { slug: "合成一般新聞1800", group: "生" },
+  ]) {
+    assert.equal(L.isEveningExcluded(item, terms), false, JSON.stringify(item));
+  }
+});
+
+test("evening blocks non-SOT studio styles and decideEveningMatch unchecks them like SL and 專", () => {
+  const blockedStyles = ["SL", "BS", "改BS", "SOBS", "SO", "DRY", "乾", "乾稿", "PRO", "PROMO", "片頭"];
+  const excludedTerms = ["專", "氣象"];
+  const opts = { noUploadLabel: "(勿上網)", blockedStyles, excludedTerms };
+
+  for (const style of ["SL", "BS", "ｂｓ", "改BS", " 改bs ", "SOBS", "SO", "DRY", "乾", "乾稿", "PRO", "PROMO", "片頭"]) {
+    assert.equal(L.isEveningStyle(style, blockedStyles), false, style);
+    assert.deepEqual(
+      L.decideEveningMatch("hit", { slug: "合成流星報導", style, group: "", marker: "" }, opts),
+      { status: "style_excluded", included: false },
+      style
+    );
+  }
+  // 氣象（即使是 LIVE 或 SOT）與專題都標 special_excluded 且不勾選
+  assert.deepEqual(
+    L.decideEveningMatch("hit", { slug: "氣象主播-合成主播-3分", style: "LIVE", group: "", marker: "" }, opts),
+    { status: "special_excluded", included: false }
+  );
+  assert.deepEqual(
+    L.decideEveningMatch("hit", { slug: "合成主播氣象1700", style: "SOT", group: "", marker: "" }, opts),
+    { status: "special_excluded", included: false }
+  );
+  assert.deepEqual(
+    L.decideEveningMatch("hit", { slug: "專合成專題1800", style: "SOT", group: "生", marker: "" }, opts),
+    { status: "special_excluded", included: false }
+  );
+  // 一般 SOT（含「專家」不誤殺）照常命中勾選
+  assert.deepEqual(
+    L.decideEveningMatch("hit", { slug: "醫療專家1800", style: "SOT", group: "生", marker: "" }, opts),
+    { status: "hit", included: true }
+  );
+  // 備註勿上網、文件沒上、當天沒找到
+  assert.deepEqual(
+    L.decideEveningMatch("hit", { slug: "合成新聞1800", style: "SOT", group: "生", marker: "(勿上網)" }, opts),
+    { status: "note_no_upload", included: false }
+  );
+  assert.deepEqual(
+    L.decideEveningMatch("no_online", { slug: "合成新聞1800", style: "SOT", group: "生", marker: "" }, opts),
+    { status: "no_online", included: false }
+  );
+  assert.deepEqual(
+    L.decideEveningMatch("not_found", { slug: "合成流星報導", style: "改BS", group: "", marker: "" }, opts),
+    { status: "not_found", included: false }
+  );
+});
+
 test("re-importing keeps edits by slug and takes fresh fields from the new import", () => {
   const prev = [ev(1, { title: "改過的標題", keywords: "#手打", status: "hit", included: true })];
   const fresh = [ev(1, { title: "原標題", time: "19:00:00", included: false }), ev(2)];
@@ -2424,4 +2499,17 @@ test("backdropClickCloses：按下和放開都在背景上才關設定頁", () =
   assert.equal(L.backdropClickCloses(false, true), false, "在設定頁裡按下、拖到背景放開（選字、拖滑桿）：不關");
   assert.equal(L.backdropClickCloses(true, false), false, "在背景按下、拖進設定頁放開：不關");
   assert.equal(L.backdropClickCloses(false, false), false);
+});
+
+test("formatEveningCutSummary：呈現各支晚報則數、時長、封面與輸出路徑", () => {
+  const s = L.formatEveningCutSummary({
+    output_dir: "D:\\自動剪輯\\1215\\晚報",
+    groups: [
+      { group: 1, located: 9, total: 9, seconds: 1243.1, thumb: "D:\\自動剪輯\\1215\\晚報\\1215_合成主播晚報_1.jpg" },
+      { group: 2, located: 9, total: 9, seconds: 1206.7, thumb: "" },
+    ],
+  });
+  assert.match(s, /第 1 支（9\/9 則，20:43＋封面）/);
+  assert.match(s, /第 2 支（9\/9 則，20:07）/);
+  assert.match(s, /D:\\自動剪輯\\1215\\晚報/);
 });

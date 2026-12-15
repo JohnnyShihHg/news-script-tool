@@ -425,13 +425,15 @@ pub struct EveningConfig {
     /// story that *is* online. Only these markers keep a story off the list.
     #[serde(default = "default_no_online_markers")]
     pub no_online_markers: Vec<String>,
-    /// Rundown styles (樣式) that never run in the 晚報 even though they went online.
-    /// Evening rundowns are nearly all SOT/短sot, so only SL needs naming.
+    /// Rundown styles (樣式) that never run in the 晚報 even though they went online
+    /// or appeared in the evening rundown (`SL` + non-SOT styles such as `BS` / `改BS`
+    /// / `SOBS` / `SO` / `DRY` / `乾` / `乾稿` / `PRO` / `PROMO` / `片頭`).
     #[serde(default = "default_evening_blocked_styles")]
     pub blocked_styles: Vec<String>,
-    /// 專題 never runs in the 晚報 even when its style is SOT. It shows up as a slug
-    /// starting with 專 (`專ＯＯＯ`) or as 專 in the rundown's 組. Evening only: the
-    /// everyday compare is untouched.
+    /// Terms that exclude a story from the 晚報 even when its style is SOT/LIVE
+    /// (by default 專題 `專` and weather `氣象`). Single-character terms only match
+    /// the start of the slug (or anywhere in 組); multi-character terms match anywhere
+    /// in the slug or 組. Evening only: the everyday compare is untouched.
     #[serde(default = "default_evening_excluded_terms")]
     pub excluded_terms: Vec<String>,
     /// 「從紀錄抓」的播出時段（v0.3.30，`HH:MM`，兩端都算）：從 App 的本地紀錄挑這段時間
@@ -471,11 +473,16 @@ fn default_no_online_markers() -> Vec<String> {
 }
 
 fn default_evening_blocked_styles() -> Vec<String> {
-    vec!["SL".into()]
+    [
+        "SL", "BS", "改BS", "SOBS", "SO", "DRY", "乾", "乾稿", "PRO", "PROMO", "片頭",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 fn default_evening_excluded_terms() -> Vec<String> {
-    vec!["專".into()]
+    vec!["專".into(), "氣象".into()]
 }
 
 impl Default for EveningConfig {
@@ -663,7 +670,7 @@ impl Default for InewsConfig {
 
 /// Bump whenever new entries are added to a list field that users already have on
 /// disk. See `migrate`.
-pub const CURRENT_CONFIG_VERSION: u32 = 17;
+pub const CURRENT_CONFIG_VERSION: u32 = 18;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -731,6 +738,8 @@ pub fn migrate(cfg: &mut Config) -> bool {
     union(&mut cfg.filter.blank_style_body_pass_terms, &defaults.filter.blank_style_body_pass_terms);
     union(&mut cfg.filter.no_body_pass_terms, &defaults.filter.no_body_pass_terms);
     union(&mut cfg.evening.no_online_markers, &defaults.evening.no_online_markers);
+    union(&mut cfg.evening.blocked_styles, &defaults.evening.blocked_styles);
+    union(&mut cfg.evening.excluded_terms, &defaults.evening.excluded_terms);
 
     // v0.1.9 switched the slug-line markers from 【】 to half-width (). These are
     // scalar fields, so `union` cannot reach them: rewrite only a label still holding
@@ -777,6 +786,8 @@ pub fn migrate(cfg: &mut Config) -> bool {
 
     // v16 (v0.3.15): [inews] 加 unknown_review / unknown_review_sound，serde 預設補上。
     // v17 (v0.3.19): refresh_keywords 加 BS（上面 union 補進去）。
+    // v18: evening.blocked_styles 加 BS／改BS／SOBS／SO／DRY／乾／乾稿／PRO／PROMO／片頭，
+    // evening.excluded_terms 加「氣象」（上面 union 補進去）。
     // v0.3.22: [inews] 加 unknown_review_sound_kind / unknown_review_volume，serde 預設補上
     // （純新欄位，不用升版）。
 
@@ -1180,5 +1191,26 @@ theme = "warm"
         assert_eq!(cfg.inews.anomaly_max_cooldown_minutes, 15);
         assert_eq!(cfg.inews.recheck_interval_minutes, 30);
         assert!(cfg.inews.unknown_review && cfg.inews.unknown_review_sound);
+    }
+
+    #[test]
+    fn a_version_17_config_gains_evening_weather_and_non_sot_exclusions() {
+        let mut old = Config { config_version: 17, ..Default::default() };
+        old.evening.blocked_styles = vec!["SL".into(), "自訂樣式".into()];
+        old.evening.excluded_terms = vec!["專".into(), "自訂詞".into()];
+        let s = toml::to_string_pretty(&old).unwrap();
+
+        let mut cfg = load_from_str(&s).unwrap();
+        assert!(migrate(&mut cfg));
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
+        for style in ["SL", "BS", "改BS", "SOBS", "SO", "DRY", "乾", "乾稿", "PRO", "PROMO", "片頭", "自訂樣式"] {
+            assert!(cfg.evening.blocked_styles.iter().any(|x| x == style), "missing blocked style {style}");
+        }
+        assert_eq!(cfg.evening.blocked_styles.iter().filter(|x| *x == "SL").count(), 1);
+        for term in ["專", "氣象", "自訂詞"] {
+            assert!(cfg.evening.excluded_terms.iter().any(|x| x == term), "missing excluded term {term}");
+        }
+        assert_eq!(cfg.evening.excluded_terms.iter().filter(|x| *x == "專").count(), 1);
+        assert!(!migrate(&mut cfg), "migration is idempotent");
     }
 }

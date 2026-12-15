@@ -1,0 +1,149 @@
+"""Unit tests for news_cut.evening (filtering, grouping, anchor detection helpers, span merging)."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from news_cut.auto import DEFAULTS, Texts
+from news_cut.evening import (
+    DEFAULT_BLOCKED_STYLES,
+    DEFAULT_EXCLUDED_TERMS,
+    EveningClip,
+    RenderSpan,
+    _is_my_anchor_lead,
+    clip_offset_in_rendered,
+    evening_filename,
+    evening_group_sizes,
+    evening_output_dir,
+    evening_thumb_filename,
+    is_evening_excluded,
+    is_evening_style_allowed,
+    load_evening_items,
+    merge_spans,
+    parse_gemini_frame_pick,
+    pick_headline_clip,
+)
+from news_cut.index import Row
+
+
+class EveningLogicTests(unittest.TestCase):
+    def test_weather_and_special_exclusions(self) -> None:
+        terms = list(DEFAULT_EXCLUDED_TERMS)
+        self.assertTrue(is_evening_excluded("氣象主播-測試-3分", "", terms))
+        self.assertTrue(is_evening_excluded("測試氣象1700", "", terms))
+        self.assertTrue(is_evening_excluded("專題測試1800", "", terms))
+        self.assertTrue(is_evening_excluded("一般測試1800", "專", terms))
+        # Single-char '專' must not exclude mid-slug words like 專家
+        self.assertFalse(is_evening_excluded("醫療專家談1800", "生", terms))
+        self.assertFalse(is_evening_excluded("一般新聞1800", "社", terms))
+
+    def test_blocked_styles(self) -> None:
+        blocked = list(DEFAULT_BLOCKED_STYLES)
+        for bad in ("SL", "sl", "BS", "改BS", "SOBS", "DRY", "乾", "乾稿"):
+            self.assertFalse(is_evening_style_allowed(bad, blocked), bad)
+        for good in ("SOT", "sot", "短SOT", "短sot", ""):
+            self.assertTrue(is_evening_style_allowed(good, blocked), good)
+
+    def test_group_sizes_match_frontend_rule(self) -> None:
+        self.assertEqual(evening_group_sizes(0), [])
+        self.assertEqual(evening_group_sizes(8), [8])
+        self.assertEqual(evening_group_sizes(13), [6, 7])
+        self.assertEqual(evening_group_sizes(18), [9, 9])
+        self.assertEqual(evening_group_sizes(19), [9, 10])
+        self.assertEqual(evening_group_sizes(20), [10, 10])
+
+    def test_load_evening_items_filters_weather_and_bs(self) -> None:
+        sample = {
+            "date": "2026-12-15",
+            "anchor": "合成主播",
+            "items": [
+                {"slug": "合成新聞甲1800", "style": "SOT", "time": "18:32:00", "group": "社", "included": True},
+                {"slug": "氣象主播-合成-3分", "style": "LIVE", "time": "18:42:00", "group": "", "included": True},
+                {"slug": "合成新聞乙", "style": "改BS", "time": "19:23:00", "group": "", "included": True},
+                {"slug": "合成新聞丙1800", "style": "sot", "time": "18:45:00", "group": "生", "included": True},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "evening.json"
+            p.write_text(json.dumps(sample, ensure_ascii=False), encoding="utf-8")
+            day, anchor, kept, dropped = load_evening_items(
+                p,
+                rules={"blocked_styles": list(DEFAULT_BLOCKED_STYLES), "excluded_terms": list(DEFAULT_EXCLUDED_TERMS)},
+            )
+            self.assertEqual(day, date(2026, 12, 15))
+            self.assertEqual(anchor, "合成主播")
+            self.assertEqual([x["slug"] for x in kept], ["合成新聞甲1800", "合成新聞丙1800"])
+            self.assertEqual(len(dropped), 2)
+
+    def test_exclusive_blue_badge_recognized_as_own_anchor_lead(self) -> None:
+        texts = Texts(bars=["合成標題甲！網夯「合成窗簾」增溫10度"], tops=[])
+        row = Row(
+            t=69600.0,
+            bar="合成標題甲!網夯合成窗簾增溫10度",
+            blue_tag=True,
+            left_tag=False,
+            has_bar=False,
+            dual=False,
+            credit="EXC",
+        )
+        self.assertTrue(_is_my_anchor_lead(row, texts, DEFAULTS))
+        signoff = Row(
+            t=69597.0,
+            bar="合成記者南投報導",
+            blue_tag=True,
+            left_tag=False,
+            has_bar=False,
+            dual=False,
+        )
+        self.assertFalse(_is_my_anchor_lead(signoff, texts, DEFAULTS))
+
+    def test_merge_spans_joins_back_to_back_and_splits_on_gap(self) -> None:
+        clips = [
+            EveningClip("s1", "t1", "SOT", "18:32:00", 1, anchor_start=100.0, sot_start=110.0, sot_end=200.0),
+            EveningClip("s2", "t2", "SOT", "18:34:00", 1, anchor_start=200.3, sot_start=215.0, sot_end=310.0),
+            EveningClip("s3", "t3", "SOT", "18:46:00", 1, anchor_start=500.0, sot_start=520.0, sot_end=620.0),
+        ]
+        spans = merge_spans(clips)
+        self.assertEqual(len(spans), 2)
+        self.assertEqual((spans[0].start, spans[0].end, spans[0].slugs), (100.0, 310.0, ["s1", "s2"]))
+        self.assertEqual((spans[1].start, spans[1].end, spans[1].slugs), (500.0, 620.0, ["s3"]))
+
+    def test_output_path_and_filename_hardcoded_folder(self) -> None:
+        out_dir = evening_output_dir(Path(r"D:\自動剪輯"), date(2026, 12, 15))
+        self.assertEqual(out_dir, Path(r"D:\自動剪輯\1215\晚報"))
+        self.assertEqual(evening_filename(date(2026, 12, 15), "合成主播", 1), "1215_合成主播晚報_1.mp4")
+        self.assertEqual(evening_filename(date(2026, 12, 15), "", 2), "1215晚報_2.mp4")
+        self.assertEqual(evening_thumb_filename(date(2026, 12, 15), "合成主播", 1), "1215_合成主播晚報_1.jpg")
+
+    def test_pick_headline_clip_and_offset(self) -> None:
+        c1 = EveningClip("s1", "一般標題甲", "SOT", "18:32:00", 1, anchor_start=100.0, sot_start=110.0, sot_end=200.0)
+        c2 = EveningClip("s2", "最新》標題乙", "SOT", "18:34:00", 1, anchor_start=200.2, sot_start=215.0, sot_end=310.0)
+        c3 = EveningClip("s3", "獨家》標題丙", "SOT", "18:46:00", 1, anchor_start=500.0, sot_start=520.0, sot_end=620.0)
+        self.assertEqual(pick_headline_clip([c1, c2, c3]).slug, "s3")
+        self.assertEqual(pick_headline_clip([c1, c2]).slug, "s2")
+        self.assertEqual(pick_headline_clip([c1]).slug, "s1")
+        spans = [
+            RenderSpan(100.0, 310.0, "", "", ["s1", "s2"]),
+            RenderSpan(500.0, 620.0, "", "", ["s3"]),
+        ]
+        off2 = clip_offset_in_rendered(spans, c2)
+        self.assertAlmostEqual(off2[0], 100.2, places=6)
+        self.assertAlmostEqual(off2[1], 115.0, places=6)
+        off3 = clip_offset_in_rendered(spans, c3)
+        self.assertAlmostEqual(off3[0], 210.0, places=6)
+        self.assertAlmostEqual(off3[1], 230.0, places=6)
+
+    def test_parse_gemini_frame_pick(self) -> None:
+        self.assertEqual(parse_gemini_frame_pick('{"pick": 10, "reason": "雙眼睜開微笑自然"}', 12), (9, "雙眼睜開微笑自然"))
+        self.assertEqual(parse_gemini_frame_pick('```json\n{"pick": 6, "reason": "清晰"}\n```', 12), (5, "清晰"))
+        self.assertEqual(parse_gemini_frame_pick("選 #4 最好", 12)[0], 3)
+        self.assertIsNone(parse_gemini_frame_pick('{"pick": 99}', 12)[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

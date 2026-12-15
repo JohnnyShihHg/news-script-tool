@@ -481,8 +481,8 @@
 
   /**
    * Whether a story's rundown style may run in the 晚報 at all. Online is not enough:
-   * SL goes online but never runs in the 晚報. Evening rundowns are nearly all
-   * SOT/短sot, so `blocked` only names the exceptions.
+   * SL goes online but never runs in the 晚報, and non-SOT studio styles (BS / 改BS /
+   * SOBS / SO / DRY / 乾 / 乾稿 / PRO / PROMO / 片頭) never belong on the list either.
    */
   function isEveningStyle(style, blocked) {
     const s = foldStyle(style);
@@ -490,17 +490,70 @@
   }
 
   /**
-   * Whether a story is a 專題 package, which never runs in the 晚報: its slug starts
-   * with one of `terms` (`專ＯＯＯ`) or its 組 contains one. Only the slug's start
-   * counts, so an ordinary 專家/專櫃 story in the middle of a slug is not caught.
+   * Strip leading bracketed tags such as `(寰)` / `（寰）` / `[二]` / `【二】` from a
+   * folded slug (matching core/src/clean.rs `strip_leading_tags`), so `(寰)專颱風1800`
+   * still reads as starting with `專`.
+   */
+  function stripLeadingSlugTags(slug) {
+    let s = String(slug ?? "").trimStart();
+    while (s.length > 0) {
+      const open = s[0];
+      const close = open === "(" ? ")" : open === "（" ? "）" : open === "[" ? "]" : open === "【" ? "】" : null;
+      if (!close) break;
+      const end = s.indexOf(close);
+      if (end < 0) break;
+      s = s.slice(end + 1).trimStart();
+    }
+    return s;
+  }
+
+  /**
+   * Whether a story should be excluded from the 晚報 by `evening.excluded_terms`
+   * (by default 專題 `專` and weather `氣象`).
+   *
+   * - Single-character terms (such as `專`): only match at the start of the slug
+   *   (ignoring leading bracketed tags) or anywhere in 組, so an ordinary 專家/專訪
+   *   story in the middle of a slug is not caught.
+   * - Multi-character terms (such as `氣象`): match anywhere in the slug or 組,
+   *   catching both `氣象主播-合成主播-3分` and `合成主播氣象1700`.
    */
   function isEveningExcluded(item, terms) {
     const slug = foldStyle(item?.slug);
+    const slugHead = stripLeadingSlugTags(slug);
     const group = foldStyle(item?.group);
     return (terms ?? [])
       .map(foldStyle)
       .filter(Boolean)
-      .some((t) => slug.startsWith(t) || group.includes(t));
+      .some((t) => {
+        if (group.includes(t)) return true;
+        return [...t].length <= 1 ? slugHead.startsWith(t) : slug.includes(t);
+      });
+  }
+
+  /**
+   * Decide one evening card's post-compare status and tick state from the doc match
+   * result, the card itself, and the evening config rules.
+   *
+   * A doc hit vetoed by the story's own 勿上網 note, by an excluded term (專題／氣象),
+   * or by a blocked style (SL／BS／改BS／DRY…) gets its own status label and stays
+   * unticked, while remaining visible so a human can still tick it on manually.
+   */
+  function decideEveningMatch(docStatus, item, { noUploadLabel = "", blockedStyles = [], excludedTerms = [] } = {}) {
+    const online = isEveningHit(docStatus, item, noUploadLabel);
+    const styleOk = isEveningStyle(item?.style, blockedStyles);
+    const excluded = isEveningExcluded(item, excludedTerms);
+    const included = online && styleOk && !excluded;
+    const status =
+      docStatus !== "hit"
+        ? docStatus
+        : !online
+          ? "note_no_upload"
+          : excluded
+            ? "special_excluded"
+            : !styleOk
+              ? "style_excluded"
+              : "hit";
+    return { status, included };
   }
 
   /**
@@ -612,6 +665,20 @@
     return splitIntoGroups(eveningOutgoing(items))
       .map((group) => group.map((i) => i.slug).join("\n"))
       .join("\n\n");
+  }
+
+  /** Summary text for evening cut result returned by `cut_evening`. */
+  function formatEveningCutSummary(res) {
+    const groups = Array.isArray(res?.groups) ? res.groups : [];
+    const parts = groups.map((g) => {
+      const sec = Math.max(0, Math.round(Number(g?.seconds) || 0));
+      const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+      const ss = String(sec % 60).padStart(2, "0");
+      const thumb = g?.thumb ? "＋封面" : "";
+      return `第 ${g.group} 支（${g.located}/${g.total} 則，${mm}:${ss}${thumb}）`;
+    });
+    const dir = res?.output_dir ? `，輸出：${res.output_dir}` : "";
+    return `✅ 晚報剪輯完成：${parts.join("、")}${dir}`;
   }
 
   /** The saved txt: the list as copied, then the slugs at the bottom. */
@@ -2193,6 +2260,7 @@
     isEveningHit,
     isEveningStyle,
     isEveningExcluded,
+    decideEveningMatch,
     eveningGroupSizes,
     splitIntoGroups,
     pickHeadline,
@@ -2207,6 +2275,7 @@
     buildEveningGroupText,
     buildEveningSlugList,
     buildEveningExport,
+    formatEveningCutSummary,
     mergeEveningEdits,
     kindOf,
     bucketOf,

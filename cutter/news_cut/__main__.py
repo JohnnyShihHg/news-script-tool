@@ -128,6 +128,13 @@ def main() -> int:
         q.add_argument("--no-marks", action="store_true", help="preview：先回片段，鏡頭切點和波形另外用 marks 做")
     m = sub.add_parser("marks", help="剪輯頁：預覽片段的鏡頭切點和聲音波形（12/09 從 preview 拆出來，片段先播）")
     m.add_argument("--clip", required=True)
+    ev = sub.add_parser("evening", help="晚報含主播自動串剪：依 evening.json 定位每則主播導讀＋SOT，輸出至當天\\晚報")
+    ev.add_argument("date", nargs="?", default="", help="YYYY-MM-DD（省略則用 evening.json 的日期）")
+    ev.add_argument("--no-render", action="store_true", help="只定位不輸出影片")
+    ev.add_argument("--no-thumb", action="store_true", help="不產出 YouTube 主播封面截圖")
+    ev.add_argument("--evening", default="", help="自訂 evening.json 路徑")
+    ev.add_argument("--groups", type=int, default=0, help="強制分組數（0＝依預設規則）")
+    ev.add_argument("--group", type=int, default=0, help="只輸出第幾支（1 起算；0＝全部）")
     a = p.parse_args()
     if a.cmd == "marks":
         from .auto import DEFAULTS, load_config
@@ -173,6 +180,27 @@ def main() -> int:
                       "items": review.thumbs(src, lo, hi, a.count, Path(a.out), cfg["ffmpeg"])})
             return 0
         except Exception as e:  # noqa: BLE001 — the page shows it
+            emit({"ok": False, "error": str(e)})
+            return 1
+    if a.cmd == "evening":
+        from datetime import date
+        from .evening import run_evening
+        try:
+            rep = run_evening(
+                day=date.fromisoformat(a.date) if a.date else None,
+                do_render=not a.no_render,
+                do_thumb=not a.no_thumb,
+                evening_path=Path(a.evening) if a.evening else None,
+                forced_groups=a.groups or None,
+                only_group=a.group or None,
+            )
+            emit({"ok": True, "date": rep["date"], "output_dir": rep["output_dir"],
+                  "groups": [{"group": g["group"], "output": g["output"], "rendered": g["rendered"],
+                              "thumb": (g.get("thumbnail") or {}).get("output", ""),
+                              "located": g["located_count"], "total": g["story_count"],
+                              "seconds": g["total_seconds"]} for g in rep["groups"]]})
+            return 0
+        except Exception as e:  # noqa: BLE001 — the evening page shows it
             emit({"ok": False, "error": str(e)})
             return 1
     if a.cmd == "days":

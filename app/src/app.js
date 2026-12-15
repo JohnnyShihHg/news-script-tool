@@ -23,9 +23,7 @@ const {
   outgoingItems: outgoingOf,
   buildOutputText,
   eveningItemFromDto,
-  isEveningHit,
-  isEveningStyle,
-  isEveningExcluded,
+  decideEveningMatch,
   sortByTime: sortEvening,
   groupKey,
   groupTagLine,
@@ -36,6 +34,7 @@ const {
   buildEveningGroupText,
   buildEveningSlugList,
   buildEveningExport,
+  formatEveningCutSummary,
   mergeEveningEdits,
   inewsItemsFromSummary,
   holdLabel,
@@ -2732,7 +2731,7 @@ ${sec("evening", "晚報", `
             ${styleField("主播名單", "evening.anchors", config.evening.anchors)}
             ${styleField("代表「不上網」的標記", "evening.no_online_markers", config.evening.no_online_markers)}
             ${styleField("不上晚報的樣式", "evening.blocked_styles", config.evening.blocked_styles)}
-            ${styleField("不上晚報的專題標記", "evening.excluded_terms", config.evening.excluded_terms)}
+            ${styleField("不上晚報的標記（專題／氣象）", "evening.excluded_terms", config.evening.excluded_terms)}
             <div class="muted">只收今天段落裡有上網的稿；只影響晚報。</div>
             ${text("晚報時段：開始（HH:MM）", "evening.window_start", config.evening.window_start)}
             ${text("晚報時段：結束（HH:MM，兩端都算）", "evening.window_end", config.evening.window_end)}
@@ -3106,12 +3105,14 @@ let evGroupTags = {};
  *  between imports of the same day. */
 let evItemsDate = "";
 let eveningOpts = { exclusivePrefix: "獨家》", latestPrefix: "最新》" };
-let eveningBlockedStyles = ["SL"];
-let eveningExcluded = ["專"];
+let eveningBlockedStyles = ["SL", "BS", "改BS", "SOBS", "SO", "DRY", "乾", "乾稿", "PRO", "PROMO", "片頭"];
+let eveningExcluded = ["專", "氣象"];
 let evSaveTimer = null;
 let evStateLoaded = false;
 /** True while a 產生關鍵字 run over the groups is in flight. */
 let evGroupRun = false;
+let evCutRun = false;
+let evCutOutDir = "";
 
 function todayIso() {
   const d = new Date();
@@ -3288,15 +3289,14 @@ async function compareEvening({ silent = false } = {}) {
     for (const item of evItems) {
       const r = bySlug.get(item.slug);
       if (!r) continue;
-      const online = isEveningHit(r.status, item, noUploadLabel);
-      const styleOk = isEveningStyle(item.style, eveningBlockedStyles);
-      const special = isEveningExcluded(item, eveningExcluded);
-      const hit = online && styleOk && !special;
-      // A doc hit vetoed by the story's own 勿上網 note or by its style gets its own
-      // label, or it would read as a hit that mysteriously stayed unticked.
-      item.status = r.status !== "hit" ? r.status : !online ? "note_no_upload" : special ? "special_excluded" : !styleOk ? "style_excluded" : "hit";
+      const { status, included } = decideEveningMatch(r.status, item, {
+        noUploadLabel,
+        blockedStyles: eveningBlockedStyles,
+        excludedTerms: eveningExcluded,
+      });
+      item.status = status;
       item.matchedLine = r.matched_line;
-      item.included = hit;
+      item.included = included;
     }
     evItemsDate = date;
     const hits = evItems.filter((i) => i.included).length;
@@ -3363,7 +3363,7 @@ const EV_STATUS_LABEL = {
   not_found: "當天區塊沒有",
   note_no_upload: "備註勿上網",
   style_excluded: "樣式不上晚報",
-  special_excluded: "專題不上晚報",
+  special_excluded: "排除不上晚報",
 };
 
 /// 晚報 產生關鍵字: one Gemini request per group, sending the group exactly as it
@@ -3409,6 +3409,58 @@ async function generateEveningGroupKeywords() {
   evGroupRun = false;
   renderEveningOutput();
   saveEveningSoon();
+}
+
+async function runEveningCut() {
+  const groups = eveningGroups(evItems);
+  if (groups.length === 0 || evCutRun) return;
+  const date = el("evDate").value;
+  if (!date) {
+    evStatus("⚠ 請先選擇晚報日期。", true);
+    return;
+  }
+  evCutRun = true;
+  renderEveningOutput();
+  let stopProgress = null;
+  try {
+    await saveEveningNow();
+    const step = cutRuntimeStep(await invoke("cut_runtime_status"));
+    if (step === "unavailable") {
+      evStatus("⚠ 這台還沒有剪輯元件，請到設定 → 剪輯指定 Python 和 ffmpeg。", true);
+      return;
+    }
+    if (step === "download") {
+      if (!window.confirm("這台第一次使用剪輯功能，要先下載剪輯元件（Python、ffmpeg，約 80 MB，只要一次）。現在下載？")) return;
+      const stopDl = await listen("cut-runtime-progress", (e) => {
+        evStatus(cutRuntimeProgressText(e.payload));
+      });
+      try {
+        logDecision("[晚報剪輯] 下載剪輯元件");
+        await invoke("cut_runtime_install");
+        logDecision("[晚報剪輯] 剪輯元件下載完成");
+      } finally {
+        stopDl();
+      }
+    }
+    evStatus(`晚報剪輯中（${date}，共 ${groups.length} 支）：正在定位主播與 SOT…`);
+    logDecision(`[晚報剪輯] 開始 ${date}（${groups.length} 支）`);
+    stopProgress = await listen("evening-cut-progress", (e) => {
+      if (e.payload) evStatus(`晚報剪輯中：${e.payload}`);
+    });
+    const res = await invoke("cut_evening", { date });
+    evCutOutDir = res.output_dir || "";
+    const msg = formatEveningCutSummary(res);
+    evStatus(msg);
+    logDecision(`[晚報剪輯] ${msg}`);
+  } catch (err) {
+    const msg = `⚠ 晚報剪輯失敗：${err}`;
+    evStatus(msg, true);
+    logDecision(`[晚報剪輯] 失敗：${err}`);
+  } finally {
+    if (stopProgress) stopProgress();
+    evCutRun = false;
+    renderEveningOutput();
+  }
 }
 
 function eveningCardHtml(item) {
@@ -3497,6 +3549,10 @@ function renderEveningOutput() {
   btn.title = hasApiKey
     ? "替清單每一組產生關鍵字：一組送一次請求，整組的標題一起送"
     : "尚未設定 Gemini API key，請到設定頁輸入";
+  const cutBtn = el("evCutBtn");
+  cutBtn.disabled = evCutRun || groups.length === 0;
+  cutBtn.textContent = evCutRun ? "剪輯中…" : groups.length > 1 ? `剪輯晚報（${groups.length} 支）` : "剪輯晚報";
+  el("evOpenCutDirBtn").classList.toggle("hidden", !evCutOutDir);
   el("evSlugs").textContent = buildEveningSlugList(evItems);
   el("evOutput").classList.toggle("hidden", !text);
   el("evCopyBtn").disabled = !text;
@@ -3558,6 +3614,15 @@ el("evRecordsBtn").addEventListener("click", importEveningFromRecords);
 el("evOpenCollabBtn").addEventListener("click", () => openCollab(el("evStatus")));
 el("evCompareBtn").addEventListener("click", () => compareEvening());
 el("evGenKeywordsBtn").addEventListener("click", generateEveningGroupKeywords);
+el("evCutBtn").addEventListener("click", runEveningCut);
+el("evOpenCutDirBtn").addEventListener("click", async () => {
+  if (!evCutOutDir) return;
+  try {
+    await invoke("cut_reveal", { path: evCutOutDir });
+  } catch (err) {
+    evStatus(`⚠ 開啟晚報資料夾失敗：${err}`, true);
+  }
+});
 el("evClearBtn").addEventListener("click", () => {
   evItems = [];
   evGroupTags = {};

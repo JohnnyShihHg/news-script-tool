@@ -7,7 +7,7 @@
 
 use super::{lock_or_recover, require_main_window, AppState};
 use std::path::{Path, PathBuf};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 fn cut_root(state: &AppState) -> PathBuf {
     PathBuf::from(lock_or_recover(&state.config).cut.root.trim())
@@ -504,13 +504,103 @@ pub async fn cut_check(
         .map_err(|e| old_cutter_hint(&e, &dir))
 }
 
-/// 設定指到舊版剪輯程式（沒有 check 指令，0.4.3 以前的桌面版）：argparse 的英文錯誤看不懂，換成要怎麼做（0.4.4 實際遇到）。
+/// 設定指到舊版剪輯程式（沒有 check／evening 指令）：argparse 的英文錯誤看不懂，換成要怎麼做（0.4.4 實際遇到）。
 fn old_cutter_hint(err: &str, dir: &str) -> String {
-    if err.contains("invalid choice: 'check'") {
+    if err.contains("invalid choice: 'check'") || err.contains("invalid choice: 'evening'") {
         format!("剪輯程式資料夾是舊版（{dir}）：請到設定 → 剪輯，把「剪輯程式資料夾」清空，改用 App 內附的剪輯程式")
     } else {
         err.to_string()
     }
+}
+
+fn valid_iso_day(day: &str) -> Result<String, String> {
+    let s = day.trim();
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .map_err(|_| format!("日期格式不對：{day}"))
+}
+
+/// 晚報含主播自動串剪 + Gemini 挑封面（0.4.26）：把 App 的設定與 Gemini API key 帶給 `news_cut evening`，
+/// 進度逐行透過 `evening-cut-progress` 事件送回主視窗，最後回傳 `{ok, date, output_dir, groups}`。
+#[tauri::command]
+pub async fn cut_evening(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    date: String,
+) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    require_main_window(&window)?;
+    let iso = valid_iso_day(&date)?;
+    let cfg = cut_config(&state);
+    let mut cutter = crate::cutter::resolve(&app, &cfg)?;
+    if let Some(key) = super::resolve_api_key() {
+        cutter.env.push(("NEWS_CUT_GEMINI_KEY", key));
+    }
+    let dir = cutter.dir.display().to_string();
+    let args = vec!["evening".to_string(), iso];
+    let win = window.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut child = cutter
+            .command(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("跑不動剪輯程式（{}）：{e}", cutter.python.display()))?;
+        let stdout = child.stdout.take().ok_or("讀不到剪輯程式的標準輸出")?;
+        let stderr = child.stderr.take().ok_or("讀不到剪輯程式的錯誤輸出")?;
+        let err_handle = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut s);
+            s
+        });
+        let mut last_json: Option<serde_json::Value> = None;
+        let mut tail_lines: Vec<String> = Vec::new();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    last_json = Some(v);
+                    continue;
+                }
+            }
+            if let Err(e) = win.emit("evening-cut-progress", trimmed.to_string()) {
+                eprintln!("[晚報剪輯] 進度送不出去：{e}");
+            }
+            tail_lines.push(trimmed.to_string());
+            if tail_lines.len() > 5 {
+                tail_lines.remove(0);
+            }
+        }
+        let status = child.wait().map_err(|e| format!("等待剪輯程式失敗：{e}"))?;
+        let stderr_text = err_handle.join().unwrap_or_default();
+        if let Some(v) = last_json {
+            if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+                return Ok(v);
+            }
+            let msg = v
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("晚報剪輯回報失敗");
+            return Err(msg.to_string());
+        }
+        let detail = if !stderr_text.trim().is_empty() {
+            stderr_text.trim().to_string()
+        } else if !tail_lines.is_empty() {
+            tail_lines.join(" / ")
+        } else {
+            format!("結束碼 {:?}", status.code())
+        };
+        Err(format!("晚報剪輯沒有回結果：{detail}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| old_cutter_hint(&e, &dir))
 }
 
 fn cut_config(state: &AppState) -> news_script_core::config::CutConfig {
@@ -1318,5 +1408,14 @@ mod tests {
             (Some(false), Some(false))
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn valid_iso_day_and_evening_old_cutter_hint() {
+        assert_eq!(valid_iso_day(" 2026-12-15 ").unwrap(), "2026-12-15");
+        assert!(valid_iso_day("20261215").is_err());
+        assert!(valid_iso_day("../2026-12-15").is_err());
+        let hint = old_cutter_hint("error: invalid choice: 'evening'", r"C:\old");
+        assert!(hint.contains("舊版") && hint.contains(r"C:\old"));
     }
 }

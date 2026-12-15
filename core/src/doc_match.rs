@@ -552,6 +552,17 @@ fn has_bracket_tag(prefix: &str) -> bool {
     RE.is_match(prefix)
 }
 
+/// Find `needle` in a normalized evening doc line, ignoring false prefix collisions
+/// where the slug is immediately followed by an ASCII digit (e.g. a stray `合成新聞`
+/// row must not match `合成新聞1800 SOT`).
+fn find_evening_slug(hay: &str, needle: &str) -> Option<usize> {
+    hay.match_indices(needle).find_map(|(idx, _)| {
+        let after = &hay[idx + needle.len()..];
+        let followed_by_digit = after.chars().next().is_some_and(|c| c.is_ascii_digit());
+        (!followed_by_digit).then_some(idx)
+    })
+}
+
 /// Classify one evening-rundown slug against one day's section of the doc.
 ///
 /// Last matching line wins, for the same reason as `match_slug`: a later line is
@@ -571,7 +582,7 @@ pub fn match_evening(slug: &str, section_text: &str, no_online_markers: &[String
     let mut result = None;
     for line in section_text.lines() {
         let hay = normalize_for_match(line);
-        if let Some(idx) = hay.find(&needle) {
+        if let Some(idx) = find_evening_slug(&hay, &needle) {
             let prefix = &hay[..idx];
             let status = if has_bracket_tag(prefix) || markers.iter().any(|m| prefix.contains(m.as_str())) {
                 EveningStatus::NoOnline
@@ -703,6 +714,24 @@ YH 合成已上傳新聞1200 SOT 12:20:00
         assert_eq!(match_evening("合成跨日新聞1800", &section(), &markers()).status, EveningStatus::Hit);
         let other = date_section(DOC, "1018").unwrap();
         assert_eq!(match_evening("合成跨日新聞1800", &other, &markers()).status, EveningStatus::NotFound);
+    }
+
+    #[test]
+    fn a_shorter_slug_does_not_match_a_longer_timecoded_slug_as_a_prefix() {
+        // 沒有時間標的列（如改BS）不應因為前綴重疊就命中同名加 1800 的 SOT 稿。
+        let line = "YH 合成流星報導1800 SOT 18:12:00 生活";
+        let r = match_evening("合成流星報導", line, &markers());
+        assert_eq!(r.status, EveningStatus::NotFound);
+        assert_eq!(r.matched_line, None);
+        // 時間標片段也不應誤中。
+        assert_eq!(match_evening("合成流星報導18", line, &markers()).status, EveningStatus::NotFound);
+        // 完整 slug 照常命中。
+        assert_eq!(match_evening("合成流星報導1800", line, &markers()).status, EveningStatus::Hit);
+        // 真的獨立出現（後面不是數字）仍會命中。
+        assert_eq!(
+            match_evening("合成流星報導", "YH 合成流星報導 改BS 18:13:00", &markers()).status,
+            EveningStatus::Hit
+        );
     }
 }
 
