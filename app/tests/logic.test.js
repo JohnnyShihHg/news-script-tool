@@ -2622,3 +2622,19 @@ test("buildOutputText 遵守 entryBlankLines 設定（P1）", () => {
   assert.ok(t2.includes("#A #B\n\n\n乙"));
   assert.ok(t0.includes("#A #B\n乙") && !t0.includes("#A #B\n\n乙"));
 });
+
+test("selectKeywordTargets 跳過正在產生關鍵字（loading）的卡片，避免重複送 Gemini（P2）", () => {
+  const card = (status) => ({
+    bucket: "passed",
+    included: true,
+    body: "有內文",
+    keywords: "",
+    keywordStatus: status,
+    matchStatus: "to_cut",
+    alreadyInDoc: false,
+    dto: { Passed: { slug: "合成關鍵字", slug_marker: "", style: "SOT" } },
+  });
+  const loading = card("loading");
+  const idle = card("idle");
+  assert.deepEqual(L.selectKeywordTargets([loading, idle], "(勿上網)"), [idle]);
+});

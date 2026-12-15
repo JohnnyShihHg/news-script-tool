@@ -1089,7 +1089,10 @@ async fn pick_folder(window: tauri::Window, app: tauri::AppHandle, start_dir: Op
     dialog.pick_folder(move |path| {
         let _ = tx.send(path);
     });
-    Ok(rx.recv().ok().flatten().map(|p| p.to_string()))
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(picked.map(|p| p.to_string()))
 }
 
 /// Permanently deletes every top-level `.txt` file in `folder` (not subfolders, and
@@ -1107,7 +1110,7 @@ fn clear_folder(window: tauri::Window, folder: String) -> Result<usize, String> 
     for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let p = entry.path();
-        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("txt") {
+        if p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
             std::fs::remove_file(&p).map_err(|e| e.to_string())?;
             deleted += 1;
         }
@@ -1131,7 +1134,9 @@ async fn save_text_file(
         .save_file(move |path| {
             let _ = tx.send(path);
         });
-    let path = rx.recv().map_err(|e| e.to_string())?;
+    let path = tauri::async_runtime::spawn_blocking(move || rx.recv().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??;
     match path {
         Some(p) => {
             let path_buf = p.into_path().map_err(|e| e.to_string())?;

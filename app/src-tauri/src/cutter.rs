@@ -172,6 +172,15 @@ pub fn cut_runtime_status(
     }))
 }
 
+static RUNTIME_INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct ResetInstallFlag;
+impl Drop for ResetInstallFlag {
+    fn drop(&mut self) {
+        RUNTIME_INSTALLING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// 下載剪輯元件：下載 → 檢查 SHA-256 → 解壓到暫存資料夾 → 改名成正式資料夾。
 /// 進度用 `cut-runtime-progress` 事件 `{done, total}`（位元組）送給主視窗。
 #[tauri::command]
@@ -184,6 +193,18 @@ pub async fn cut_runtime_install(window: tauri::Window, app: tauri::AppHandle) -
     if runtime_python(&rt).is_file() {
         return Ok(());
     }
+    if RUNTIME_INSTALLING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Err("剪輯元件正在下載安裝中，請稍候完成".into());
+    }
+    let _guard = ResetInstallFlag;
     let base = rt.parent().ok_or("剪輯元件資料夾不對")?.to_path_buf();
     std::fs::create_dir_all(&base).map_err(|e| format!("建立 {} 失敗：{e}", base.display()))?;
     let zip = base.join(format!("cutter-runtime-{RUNTIME_VERSION}.zip.part"));

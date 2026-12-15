@@ -218,6 +218,8 @@ function setCurrentFolder(folder) {
 function clearCards() {
   clearCooldown();
   items = [];
+  selectedId = null;
+  selectedByUser = false;
   // The next iNEWS poll then sees every story as new again; writtenKeys stays, so
   // nothing already written goes in twice.
   inewsVersions = new Map();
@@ -227,6 +229,7 @@ function clearCards() {
   el("listHead").classList.add("hidden");
   el("emptyState").classList.remove("hidden");
   el("listRows").innerHTML = "";
+  el("editor").innerHTML = `<div class="editor-empty">還沒有稿件。</div>`;
   placeGlide();
   el("compareBtn").disabled = true;
   el("copyBtn").disabled = true;
@@ -235,6 +238,7 @@ function clearCards() {
   el("clearCardsBtn").disabled = true;
   el("compareStatus").classList.add("hidden");
   el("funnel").classList.add("hidden");
+  updateKeywordButton();
   hideProgress();
 }
 
@@ -1084,9 +1088,10 @@ async function writeBackToCollab() {
   btn.disabled = true;
   try {
     const prelist = await prelistForWrite(outgoing);
+    const writeAt = Date.now();
     const res = await invoke("append_to_collab_doc_checked", {
       parts: outgoing
-        .map((i) => ({ slug: slugOf(i), text: buildOutputText([outputFieldsOf(i)]) }))
+        .map((i) => ({ slug: slugOf(i), text: buildOutputText([outputFieldsOf(i)], entryBlankLines) }))
         .filter((p) => p.text.trim() !== ""),
       header: dateHeaderOwed || null,
       prelist,
@@ -1099,8 +1104,8 @@ async function writeBackToCollab() {
     // 寫過了：跟自動寫入記一樣的東西（v0.3.44），卡片改成「已在文件、不勾選」。
     // 「上一則寫到哪一節」不動：手動可以任意勾不同節次的稿，拿來推進會讓中間節次的分隔線被跳過。
     recordAutoWrite(outgoing, { writtenKeys, writtenSlugs, writtenStories, writtenPrints }, slugOf);
-    // 手動補寫被刪除的稿：「被刪除」作廢，重新確認同步（v0.3.55）。
-    noteWriteTimes(outgoing, Date.now(), writeSync, slugOf);
+    // 手動補寫被刪除的稿：「被刪除」作廢，重新確認同步（v0.3.55）；時間在送寫入前取，避免 nudgePush 早完成。
+    noteWriteTimes(outgoing, writeAt, writeSync, slugOf);
     saveWriteSession();
     if (res.message) noteWriteForStatusBar(outgoing.length);
     status.textContent = `✅ ${msg}`;
@@ -1110,7 +1115,7 @@ async function writeBackToCollab() {
     status.className = "compare-status error";
     status.textContent = `⚠ 寫入失敗：${err}`;
   } finally {
-    btn.disabled = false;
+    updateOutputButtons();
   }
 }
 // --- 從 iNEWS 匯入 / 自動刷新 ---
@@ -1746,8 +1751,9 @@ async function writeInewsItems(ready) {
     // 這邊看不到 —— 把確認挪到動手前一刻，重複寫入的窗口就從幾十秒縮到零點幾秒。
     // 每則稿分開傳（v0.3.14）：後端逐則判斷，不再從整串文字反推哪幾行是同一則。
     const prelist = await prelistForWrite(written);
+    const writeAt = Date.now();
     const res = await invoke("append_to_collab_doc_checked", {
-      parts: writeParts(pieces, slugOf, (list) => buildOutputText(list.map(outputFieldsOf))),
+      parts: writeParts(pieces, slugOf, (list) => buildOutputText(list.map(outputFieldsOf), entryBlankLines)),
       header: dateHeaderOwed || null,
       prelist,
       logNote: writeLogNote(written, dividers),
@@ -1760,7 +1766,7 @@ async function writeInewsItems(ready) {
     prelistDoneFor = prelistDoneAfterWrite(prelistDoneFor, prelistAttemptFor, true);
     // 記下寫過的，卡片改成「已在文件、不勾選」：下一輪比對也會得到同樣的結果。
     recordAutoWrite(written, { writtenKeys, writtenSlugs, writtenStories, writtenPrints }, slugOf);
-    noteWriteTimes(written, Date.now(), writeSync, slugOf);
+    noteWriteTimes(written, writeAt, writeSync, slugOf);
     lastWrittenShow = lastShow;
     saveWriteSession();
     noteWriteForStatusBar(written.length);
@@ -2543,7 +2549,7 @@ async function checkForUpdate({ silent }) {
 // settings modal is open or mid-typing in a field.
 document.addEventListener("keydown", (e) => {
   if (!e.ctrlKey || e.altKey || e.shiftKey) return;
-  if (el("settingsBackdrop")) return;
+  if (el("settingsBackdrop") || modalShown()) return;
   // Both shortcuts drive the 文稿 screen; firing them from 晚報 would write into the
   // shared doc from a screen that is meant to be read-only.
   if (viewMode !== "script") return;

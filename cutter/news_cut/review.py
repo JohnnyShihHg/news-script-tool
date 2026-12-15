@@ -353,12 +353,17 @@ def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3) -> dict:
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
         creationflags=NO_WINDOW,
     )
-    p_wave = subprocess.Popen(
-        [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip), "-filter_complex",
-         "aformat=channel_layouts=mono,showwavespic=s=4000x120:colors=0x6fd6c8:scale=sqrt", "-frames:v", "1",
-         str(wave)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW,
-    )
+    try:
+        p_wave = subprocess.Popen(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip), "-filter_complex",
+             "aformat=channel_layouts=mono,showwavespic=s=4000x120:colors=0x6fd6c8:scale=sqrt", "-frames:v", "1",
+             str(wave)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW,
+        )
+    except Exception:
+        p_scene.kill()
+        p_scene.wait()
+        raise
     _, scene_err = p_scene.communicate()
     _, wave_err = p_wave.communicate()
     if p_wave.returncode != 0:

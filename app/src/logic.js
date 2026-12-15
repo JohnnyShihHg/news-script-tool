@@ -108,6 +108,7 @@
         i.included &&
         (i.body ?? "").trim() !== "" &&
         (i.keywords ?? "").trim() === "" &&
+        i.keywordStatus !== "loading" &&
         i.matchStatus !== "removed" &&
         !i.alreadyInDoc &&
         !isNoUpload(i, noUploadLabel) &&

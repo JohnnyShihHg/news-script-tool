@@ -106,7 +106,10 @@ pub fn stories_in_window(day: &SearchDay, from: &str, to: &str) -> Vec<(String, 
                 continue;
             }
             let key = fold_for_search(&s.slug);
-            let newer = stories.iter().any(|o| fold_for_search(&o.slug) == key && o.updated > s.updated);
+            // 只在同一個時段窗內比最新版本，避免窗外重存（例如 19:45）把窗內已播（18:45）的版本吃掉。
+            let newer = stories
+                .iter()
+                .any(|o| air_time_in_window(&o.air_time, from, to) && fold_for_search(&o.slug) == key && o.updated > s.updated);
             let dup = out.iter().any(|(sh, o)| sh == show && fold_for_search(&o.slug) == key);
             if !newer && !dup {
                 out.push((show.clone(), s.clone()));

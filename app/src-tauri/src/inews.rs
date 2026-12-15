@@ -88,11 +88,26 @@ pub struct FtpSession {
 
 impl FtpSession {
     pub fn connect(host: &str, port: u16) -> FtpResult<Self> {
-        let addr = (host, port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| FtpError::Protocol(format!("找不到主機 {host}")))?;
-        let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)?;
+        let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(FtpError::Protocol(format!("找不到主機 {host}")));
+        }
+        // 多組 A 紀錄（如公司 HA 10.3.125.1/.2）依序嘗試，第一台連不上自動切下一台。
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, IO_TIMEOUT) {
+                Ok(stream) => {
+                    connected = Some((addr, stream));
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let (addr, stream) = match connected {
+            Some(pair) => pair,
+            None => return Err(FtpError::Io(last_err.unwrap_or_else(|| std::io::Error::other("連線失敗")))),
+        };
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let writer = stream.try_clone()?;

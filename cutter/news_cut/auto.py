@@ -1832,8 +1832,8 @@ def write_report(root: Path, day: date, recs: dict[str, Record]) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     reviews = load_reviews(root, day)
     rows = []
-    for r in sorted(recs.values(), key=lambda r: r.written):
-        v = reviews.get(r.slug, {})
+    for k, r in sorted(recs.items(), key=lambda kv: kv[1].written):
+        v = reviews.get(k) or reviews.get(r.slug) or {}
         rows.append({"寫入時間": r.written, "slug": r.slug, "手動": "是" if r.manual else "", "節次": r.show, "類型": r.style,
                      "狀態": r.status, "完成時間": r.finished[11:], "理由": r.reason, "標題": r.title, "帶子": r.tape_file,
                      "帶子秒": r.tape_seconds or "", "尾端安全秒": "" if r.tail is None else r.tail,
@@ -1878,7 +1878,7 @@ def run_days(days: list[date], redo: bool, render_override: bool | None = None, 
     if render_override is not None:
         cfg["render"] = render_override
     log = Logger(root)
-    index = Index(root / "cache", cfg["ffmpeg"], cfg["index_threads"], log)
+    index = Index(root / "cache", cfg["ffmpeg"], cfg["index_threads"], log, cfg["ocr_workers"])
     try:
         for d in days:
             log(f"處理 {d}")

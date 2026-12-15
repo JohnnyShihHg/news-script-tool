@@ -163,9 +163,10 @@ pub fn title_prefix(editor_note: &str, style: &str, title: &str, cfg: &Annotatio
     };
 
     let trimmed = title.trim_start();
-    if trimmed.starts_with(chosen.as_str())
-        || trimmed.starts_with(cfg.exclusive_prefix.as_str())
-        || trimmed.starts_with(cfg.latest_prefix.as_str())
+    if chosen.is_empty()
+        || trimmed.starts_with(chosen.as_str())
+        || (!cfg.exclusive_prefix.is_empty() && trimmed.starts_with(cfg.exclusive_prefix.as_str()))
+        || (!cfg.latest_prefix.is_empty() && trimmed.starts_with(cfg.latest_prefix.as_str()))
     {
         return String::new();
     }
@@ -396,6 +397,14 @@ mod slug_style_tests {
         assert_eq!(slug_marker("不PO網", &cfg), "(勿上網)");
         assert_eq!(slug_marker("勿上ＹＴ", &cfg), "(勿上網)");
         assert_eq!(slug_marker("可上yt", &cfg), "(可上網)");
+    }
+
+    #[test]
+    fn empty_prefix_does_not_disable_the_other_prefix() {
+        let cfg = AnnotationsConfig { latest_prefix: String::new(), ..AnnotationsConfig::default() };
+        assert_eq!(title_prefix("獨", "SOT", "新聞標題", &cfg), "獨家》");
+        let cfg2 = AnnotationsConfig { exclusive_prefix: String::new(), ..AnnotationsConfig::default() };
+        assert_eq!(title_prefix("", "LIVE", "新聞標題", &cfg2), "最新》");
     }
 
     fn f() -> FilterConfig {
