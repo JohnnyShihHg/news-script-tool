@@ -2312,7 +2312,7 @@ async function checkCollabHealth(step) {
   scheduleCollabHealth(step + 1);
 }
 
-/** 今天已經記過 `[別台寫入]` 的 slug（換播出日清掉）。只在記憶體：重開 App 後再記一次也無害，剪輯程式同一個 slug 只取第一筆。 */
+/** 今天已經記過 `[別台寫入]` 的「節次|slug」（換播出日清掉）。不同節次別台抓新重寫時才會再記一次，剪輯程式才不漏剪。 */
 const otherWrittenLogged = { day: "", slugs: new Set() };
 
 /**
@@ -2324,9 +2324,14 @@ function noteOtherWritten(targets) {
     otherWrittenLogged.day = compareDay;
     otherWrittenLogged.slugs.clear();
   }
-  const slugs = otherWrittenSlugs(targets, writtenSlugs, otherWrittenLogged.slugs, slugOf, writtenPrints);
+  const slugs = otherWrittenSlugs(targets, writtenStories, otherWrittenLogged.slugs, slugOf, writtenPrints);
   if (!slugs.length) return;
-  slugs.forEach((s) => otherWrittenLogged.slugs.add(s));
+  for (const t of targets) {
+    const s = slugOf(t);
+    if (slugs.includes(s)) {
+      otherWrittenLogged.slugs.add(t.inews?.show ? `${t.inews.show}|${s}` : s);
+    }
+  }
   logDecision(`[別台寫入] 已在文件、不是這台寫的：${slugs.length} 則（${slugs.join("、")}）`);
 }
 

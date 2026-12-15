@@ -20,7 +20,11 @@ PRELIST_RE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[預列\] 讀 [^：]*
 # 12/09: also the tool's "[別台寫入]" line -- another PC wrote the story first, this PC only found it in the doc.
 # Without it a story written from the other PC was never cut here.
 WRITE_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(?:寫入\] 成功|別台寫入\] 已在文件、不是這台寫的)："
-                      r"(手動寫入 )?\d+ 則（([^）]*)）(?:.*?｜播出 ([^｜]*))?")
+                      r"(手動寫入 )?\d+ 則（([^）]*)）(?:.*?｜播出 ([^｜]*))?(?:.*?｜抓新 ([^｜]*))?")
+REFRESH_LOG_RE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (?:\[重播抓新\] ([^：]+)：|\[校正略過\] ([^：]+)：[^\n]*抓新)"
+)
+OTHER_REPEAT_WINDOW_MINUTES = 15   # 同一節次內重開 App 造成的重複 [別台寫入]（12/09 21:37→21:51）仍略過；跨節次或超過此間隔保留給 auto.py 判斷
 
 
 @dataclass
@@ -30,6 +34,8 @@ class WriteEvent:
     manual: bool
     aired: datetime | None = None   # 文稿工具寫入紀錄附的 rundown 播出時間（0.4.25 起，「｜播出 …」）
     quiet_since: datetime | None = None   # 寫入前 3 分鐘內剛結束一段 5 分鐘以上沒紀錄的空白：空白從這時開始
+    refresh: bool = False                 # 文稿工具寫入紀錄標明「｜抓新 …」（0.4.27 起）
+    other: bool = False                   # 來自 [別台寫入]
 
 
 @dataclass
@@ -102,7 +108,8 @@ def _aired_at(text: str, when: datetime) -> datetime | None:
 def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> list[WriteEvent]:
     """Every slug written on broadcast day `day`, in log order (one entry per write, repeats kept)."""
     out = []
-    seen: set[str] = set()
+    last_seen: dict[str, tuple[datetime, str]] = {}
+    cur_show = ""
     last = gap_start = gap_end = None
     for line in log_lines(day, log_dir, start):
         st = FULL_STAMP_RE.match(line)
@@ -113,23 +120,69 @@ def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -
                 # 寫入紀錄又沒有播出時間時，剪輯程式從空白開始找
                 gap_start, gap_end = last, t
             last = t
+        sm = SECTION_RE.match(line)
+        if sm:
+            cur_show = sm[2]
         m = WRITE_RE.match(line)
         if not m:
             continue
         other = "[別台寫入]" in line
         when = datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S")
         times = [t.strip() for t in m[4].split("、")] if m[4] else []
+        refreshed = {s.strip() for s in m[5].split("、") if s.strip()} if m[5] else set()
         for n, slug in enumerate(m[3].split("、")):
             slug = slug.strip()
+            if not slug:
+                continue
             aired = _aired_at(times[n] if n < len(times) else "", when)
-            # "[別台寫入]" only stands in for a write this log lacks. A slug already written (here or seen
-            # before) is not new: 12/09 21:51, right after the tool was reinstalled and restarted, it listed
-            # three stories it had written itself at 21:37/21:49 and the cutter waited on them a second time.
             quiet = gap_start if gap_end is not None and (when - gap_end).total_seconds() <= QUIET_AFTER_SECONDS else None
-            if slug and not (other and slug in seen):
-                out.append(WriteEvent(when, slug, bool(m[2]), aired, quiet))
-            seen.add(slug)
+            is_ref = slug in refreshed
+            if other and slug in last_seen:
+                prev_when, prev_show = last_seen[slug]
+                # 12/09 21:51 重裝重開後同節短時間內重複記成 [別台寫入] 的仍擋掉；
+                # 跨節次（例 1200→1800）或間隔較久的別台抓新保留給 auto.py 判斷（0.4.27）。
+                same_show = (not cur_show) or (not prev_show) or (cur_show == prev_show)
+                if not is_ref and same_show and (when - prev_when) < timedelta(minutes=OTHER_REPEAT_WINDOW_MINUTES):
+                    continue
+            out.append(WriteEvent(when, slug, bool(m[2]), aired, quiet, refresh=is_ref, other=other))
+            last_seen[slug] = (when, cur_show)
     return out
+
+
+def refresh_signals(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> dict[str, list[datetime]]:
+    """slug -> timestamps where the script tool logged a 抓新 signal ([重播抓新]、[校正略過]…抓新、｜抓新)."""
+    out: dict[str, list[datetime]] = {}
+    for line in log_lines(day, log_dir, start):
+        m = REFRESH_LOG_RE.match(line)
+        if m:
+            when = datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S")
+            slug = (m[2] or m[3] or "").strip()
+            if slug:
+                out.setdefault(slug, []).append(when)
+            continue
+        wm = WRITE_RE.match(line)
+        if wm and wm[5]:
+            when = datetime.strptime(wm[1], "%Y-%m-%d %H:%M:%S")
+            for slug in (s.strip() for s in wm[5].split("、") if s.strip()):
+                out.setdefault(slug, []).append(when)
+    return out
+
+
+def has_refresh_near(
+    signals: dict[str, list[datetime]],
+    slug: str,
+    when: datetime,
+    after: datetime | None = None,
+    before_minutes: int = 15,
+    after_minutes: int = 5,
+) -> bool:
+    """True when `slug` has a logged 抓新 signal near `when` (and strictly after `after` if given)."""
+    lo = when - timedelta(minutes=before_minutes)
+    hi = when + timedelta(minutes=after_minutes)
+    for t in signals.get(slug, []):
+        if lo <= t <= hi and (after is None or t > after):
+            return True
+    return False
 
 
 def extra_writes(day: date, root: Path) -> list[WriteEvent]:

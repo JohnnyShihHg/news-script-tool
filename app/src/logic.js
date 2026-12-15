@@ -1070,12 +1070,14 @@
     const slugs = (written ?? []).map(slugOf);
     const times = timeOf ? (written ?? []).map((i) => String(timeOf(i) ?? "").trim()) : [];
     const aired = times.map((t) => (/^\d{1,2}:\d{2}:\d{2}$/.test(t) ? t : "-"));
+    const refreshed = (written ?? []).filter((i) => i?.matchStatus === "keep_refresh").map(slugOf).filter(Boolean);
     return (
       `${slugs.length} 則` +
       (slugs.length ? `（${slugs.join("、")}）` : "") +
       ((dividers ?? []).length ? `｜分隔線 ${dividers.join("、")}` : "") +
       (dateHeader ? `｜日期分隔線 ${dateHeader}` : "") +
-      (aired.some((t) => t !== "-") ? `｜播出 ${aired.join("、")}` : "")
+      (aired.some((t) => t !== "-") ? `｜播出 ${aired.join("、")}` : "") +
+      (refreshed.length ? `｜抓新 ${refreshed.join("、")}` : "")
     );
   }
 
@@ -2114,7 +2116,8 @@
     for (const i of items) {
       const slug = slugOf(i);
       if (!slug || !i.alreadyInDoc || i.crossDay || i.prelisted || !isOutputBucket(i.bucket)) continue;
-      if (written.has(slug) || logged.has(slug) || out.includes(slug)) continue;
+      const showKey = i.inews?.show ? `${i.inews.show}|${slug}` : slug;
+      if (written.has(slug) || written.has(showKey) || logged.has(slug) || logged.has(showKey) || out.includes(slug)) continue;
       const print = contentPrint(i);
       if (print && prints.has(print)) continue;
       out.push(slug);

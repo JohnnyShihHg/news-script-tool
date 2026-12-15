@@ -2513,3 +2513,43 @@ test("formatEveningCutSummary：呈現各支晚報則數、時長、封面與輸
   assert.match(s, /第 2 支（9\/9 則，20:07）/);
   assert.match(s, /D:\\自動剪輯\\1215\\晚報/);
 });
+
+test("writeLogNote：抓新稿（keep_refresh）在寫入紀錄後標註「｜抓新」，一般稿不變", () => {
+  const slugOf = (i) => i.slug;
+  const timeOf = (i) => i.time;
+  const normal = L.writeLogNote([{ slug: "合成一般1800", time: "18:10:00", matchStatus: "to_cut" }], [], "", slugOf, timeOf);
+  assert.equal(normal, "1 則（合成一般1800）｜播出 18:10:00");
+  const refresh = L.writeLogNote(
+    [
+      { slug: "合成抓新1800", time: "19:04:28", matchStatus: "keep_refresh" },
+      { slug: "合成一般1800", time: "19:05:00", matchStatus: "to_cut" },
+    ],
+    [],
+    "",
+    slugOf,
+    timeOf
+  );
+  assert.equal(refresh, "2 則（合成抓新1800、合成一般1800）｜播出 19:04:28、19:05:00｜抓新 合成抓新1800");
+});
+
+test("otherWrittenSlugs：用「節次|slug」追蹤時，別台跨節次抓新仍會記進 [別台寫入]", () => {
+  const slugOf = (i) => i.dto.Passed.slug;
+  const card = (show, slug) => ({
+    kind: "Passed",
+    dto: { Passed: { slug } },
+    title: `${slug}標題`,
+    body: `${show}內文`,
+    inews: { show, key: `${show}-${slug}` },
+    bucket: "passed",
+    alreadyInDoc: true,
+  });
+  // 本台在 1800 寫過，2000 節別台抓新寫入：written 用「節次|slug」所以 2000 不會被 1800 擋掉
+  const written = new Set(["1800|合成跨節1800"]);
+  const logged = new Set();
+  assert.deepEqual(L.otherWrittenSlugs([card("1800", "合成跨節1800"), card("2000", "合成跨節1800")], written, logged, slugOf), [
+    "合成跨節1800",
+  ]);
+  // 同一節已記過就不再重複記
+  logged.add("2000|合成跨節1800");
+  assert.deepEqual(L.otherWrittenSlugs([card("2000", "合成跨節1800")], written, logged, slugOf), []);
+});

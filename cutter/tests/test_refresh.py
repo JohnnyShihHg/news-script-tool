@@ -1,0 +1,185 @@
+"""Unit tests for refresh (抓新) handling in news_cut.sources and news_cut.auto:
+1. [別台寫入] cross-show / later refresh events are preserved while quick reinstall duplicates are still dropped.
+2. Same-show 抓新 (marked in log or newer 2B tape) re-cuts, archives old mp4 to 舊版/, overwrites output, and is idempotent.
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from news_cut import auto, sources
+from news_cut.recording import Segment
+from news_cut.rundown import RundownStory
+
+
+class RefreshSourcesTests(unittest.TestCase):
+    def test_other_pc_write_cross_show_kept_but_quick_same_show_repeat_dropped(self) -> None:
+        day = date(2026, 12, 15)
+        log_text = "\n".join([
+            "2026-12-15 12:05:00 [自動] 節次 1200",
+            "2026-12-15 12:10:00 [寫入] 成功：1 則（合成新聞甲1200）｜播出 12:09:30",
+            # 14 分鐘後同節重開 App 記的 [別台寫入]（12/09 案例）：仍略過
+            "2026-12-15 12:24:00 [別台寫入] 已在文件、不是這台寫的：1 則（合成新聞甲1200）",
+            # 跨到 1800 節別台抓新寫入：保留！
+            "2026-12-15 18:00:00 [自動] 節次 1800",
+            "2026-12-15 18:20:00 [別台寫入] 已在文件、不是這台寫的：1 則（合成新聞甲1200）",
+            # 同節 30 分鐘後別台抓新寫入：保留給 auto.py 判斷（有抓新/新帶才重剪）
+            "2026-12-15 18:55:00 [別台寫入] 已在文件、不是這台寫的：1 則（合成新聞甲1200）",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "inews-20261215.log"
+            p.write_text(log_text, encoding="utf-8")
+            evs = sources.write_events(day, Path(td), start="02:00")
+            self.assertEqual([f"{e.when:%H:%M}" for e in evs], ["12:10", "18:20", "18:55"])
+            self.assertEqual([e.other for e in evs], [False, True, True])
+
+    def test_refresh_signals_and_write_event_flag(self) -> None:
+        day = date(2026, 12, 15)
+        log_text = "\n".join([
+            "2026-12-15 18:00:00 [自動] 節次 1800",
+            "2026-12-15 18:13:00 [寫入] 成功：1 則（合成抓新甲1800）｜播出 18:12:40",
+            "2026-12-15 19:04:00 [校正略過] 合成抓新甲1800：只有抓新行，不改（抓新要用它的時間判斷）",
+            "2026-12-15 19:04:28 [寫入] 成功：1 則（合成抓新甲1800）｜播出 19:04:10｜抓新 合成抓新甲1800",
+            "2026-12-15 19:10:00 [重播抓新] 合成重播乙1800：文件是抓新行「抓新 合成重播乙1800」，照抓新寫入",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "inews-20261215.log").write_text(log_text, encoding="utf-8")
+            evs = sources.write_events(day, Path(td), start="02:00")
+            self.assertEqual(len(evs), 2)
+            self.assertFalse(evs[0].refresh)
+            self.assertTrue(evs[1].refresh)
+            sigs = sources.refresh_signals(day, Path(td), start="02:00")
+            self.assertTrue(sources.has_refresh_near(sigs, "合成抓新甲1800", datetime(2026, 12, 15, 19, 4, 28)))
+            self.assertTrue(sources.has_refresh_near(sigs, "合成重播乙1800", datetime(2026, 12, 15, 19, 10, 5)))
+            self.assertFalse(sources.has_refresh_near(sigs, "合成抓新甲1800", datetime(2026, 12, 15, 18, 13, 0)))
+
+
+class SameShowRefreshAutoTests(unittest.TestCase):
+    def test_same_show_refresh_reason_distinguishes_repaste_vs_refresh(self) -> None:
+        day = date(2026, 12, 15)
+        prev = auto.Record(
+            slug="合成新聞1800",
+            written="18:13:00",
+            status=auto.DONE,
+            show="1800",
+            tape_file="t1.mxf",
+            tape_seconds=120.0,
+            tape_modified="2026-12-15 18:00:00",
+        )
+        same_tp = sources.Tape("t1.mxf", 120.0, datetime(2026, 12, 15, 18, 0, 0))
+        newer_tp = sources.Tape("t1.mxf", 123.1, datetime(2026, 12, 15, 18, 44, 0))
+        ev_plain = sources.WriteEvent(datetime(2026, 12, 15, 19, 4, 28), "合成新聞1800", False)
+        ev_flag = sources.WriteEvent(datetime(2026, 12, 15, 19, 4, 28), "合成新聞1800", False, refresh=True)
+
+        # Plain re-paste with identical tape and no refresh signal -> skip
+        self.assertEqual(auto._same_show_refresh_reason(ev_plain, prev, same_tp, {}, day), "")
+        # Triggered by log refresh flag alone
+        self.assertIn("文稿標記抓新", auto._same_show_refresh_reason(ev_flag, prev, same_tp, {}, day))
+        # Triggered by newer 2B tape alone
+        self.assertIn("2B 新帶", auto._same_show_refresh_reason(ev_plain, prev, newer_tp, {}, day))
+        # Triggered by both
+        both = auto._same_show_refresh_reason(ev_flag, prev, newer_tp, {}, day)
+        self.assertIn("文稿標記抓新", both)
+        self.assertIn("2B 新帶", both)
+
+    def test_process_day_same_show_refresh_overwrites_old_and_archives_to_old_dir(self) -> None:
+        day = date(2026, 12, 15)
+        slug = "合成抓新新聞1800"
+        title = "合成抓新標題"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = dict(auto.DEFAULTS)
+            cfg.update({"output_root": str(root), "render": True, "bar_png": "bar.png", "ffmpeg": "ffmpeg", "start_trim_frames": 0})
+            old_mp4 = root / "1215" / "1800" / f"{title}.mp4"
+            old_mp4.parent.mkdir(parents=True, exist_ok=True)
+            old_mp4.write_bytes(b"OLD_MP4_BYTES")
+
+            # Seed state from earlier 18:13 cut
+            old_rec = auto.Record(
+                slug=slug,
+                written="18:13:00",
+                status=auto.DONE,
+                show="1800",
+                style="SOT",
+                title=title,
+                tape_file="v1.mxf",
+                tape_seconds=115.0,
+                tape_modified="2026-12-15 18:00:00",
+                start=65600.0,
+                end=65710.0,
+                start_clock="18:13:20.000",
+                end_clock="18:15:10.000",
+                output=str(old_mp4),
+            )
+            auto.save_state(root, day, {slug: old_rec})
+
+            ev1 = sources.WriteEvent(datetime(2026, 12, 15, 18, 13, 0), slug, False)
+            ev2 = sources.WriteEvent(datetime(2026, 12, 15, 19, 4, 28), slug, False, refresh=True)
+            tp1 = sources.Tape("v1.mxf", 115.0, datetime(2026, 12, 15, 18, 0, 0))
+            tp2 = sources.Tape("v1.mxf", 123.1, datetime(2026, 12, 15, 18, 44, 0))
+            story = RundownStory(slug=slug, style="SOT", tape_seconds=118, bars=[title], show="1800")
+
+            render_calls: list[Path] = []
+
+            def fake_render(_segs, _s, _e, _bar, out_path, _ff):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"NEW_MP4_BYTES")
+                render_calls.append(out_path)
+                return out_path
+
+            def fake_cut_points(rec, *_a, **_kw):
+                rec.start, rec.end = 68773.253, 68891.538
+                rec.start_clock, rec.end_clock = "19:06:13.253", "19:08:11.538"
+                rec.check = "對上"
+
+            dummy_index = mock.MagicMock()
+            dummy_index.rows_between.return_value = []
+
+            patches = [
+                mock.patch.object(sources, "write_events", side_effect=lambda d: [ev1, ev2] if d == day else []),
+                mock.patch.object(sources, "extra_writes", return_value=[]),
+                mock.patch.object(sources, "renewed", return_value=set()),
+                mock.patch.object(sources, "prelisted", return_value=set()),
+                mock.patch.object(sources, "stories", return_value={slug: ("", title)}),
+                mock.patch.object(sources, "blocked_by_note", return_value={}),
+                mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 15, 18, 0, 0), "1800")]),
+                mock.patch.object(sources, "aired", return_value={}),
+                mock.patch.object(sources, "refresh_signals", return_value={slug: [datetime(2026, 12, 15, 19, 4, 28)]}),
+                mock.patch.object(sources, "load_tapes", return_value={slug: [tp1, tp2]}),
+                mock.patch.object(auto, "load_rundowns", return_value={day: {"1800": [story]}}),
+                mock.patch.object(auto, "load_tops", return_value={}),
+                mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 68400.0)]),
+                mock.patch.object(auto, "recording_ready", return_value=True),
+                mock.patch.object(auto, "cut_points", side_effect=fake_cut_points),
+                mock.patch.object(auto, "skip_dissolve_head"),
+                mock.patch.object(auto, "check_tail"),
+                mock.patch.object(auto, "render", side_effect=fake_render),
+            ]
+            import contextlib
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                recs = auto.process_day(day, cfg, dummy_index, lambda _m: None, datetime(2026, 12, 15, 19, 20, 0))
+                self.assertEqual(len(render_calls), 1)
+                self.assertEqual(recs[slug].written, "19:04:28")
+                self.assertEqual(recs[slug].status, auto.DONE)
+                self.assertEqual(recs[slug].tape_modified, "2026-12-15 18:44:00")
+                # New mp4 replaced old_mp4, and old bytes were archived under 1215/舊版/
+                self.assertEqual(old_mp4.read_bytes(), b"NEW_MP4_BYTES")
+                archived = list((root / "1215" / "舊版").glob(f"{title}_*.mp4"))
+                self.assertEqual(len(archived), 1)
+                self.assertEqual(archived[0].read_bytes(), b"OLD_MP4_BYTES")
+
+                # Next poll round must be idempotent (no second render)
+                recs2 = auto.process_day(day, cfg, dummy_index, lambda _m: None, datetime(2026, 12, 15, 19, 21, 0))
+                self.assertEqual(len(render_calls), 1)
+                self.assertEqual(recs2[slug].written, "19:04:28")
+
+
+if __name__ == "__main__":
+    unittest.main()

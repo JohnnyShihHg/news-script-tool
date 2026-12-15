@@ -235,6 +235,7 @@ class Record:
     title: str = ""
     tape_file: str = ""
     tape_seconds: float = 0.0
+    tape_modified: str = ""          # 2B 帶子修改時間（YYYY-MM-DD HH:MM:SS），判斷同節次抓新有沒有新帶子（0.4.27）
     start: float | None = None      # seconds from the day's midnight
     end: float | None = None
     start_clock: str = ""
@@ -1150,6 +1151,66 @@ def show_start(show: str) -> float | None:
     return int(show[:2]) * 3600 + int(show[2:]) * 60
 
 
+def _clock_to_dt(day: date, clock: str) -> datetime | None:
+    """Broadcast-day clock string ('HH:MM:SS', HH may be >= 24) -> datetime."""
+    m = re.match(r"^(\d{1,2}):(\d{2}):(\d{2})", str(clock or "").strip())
+    if not m:
+        return None
+    return datetime.combine(day, datetime.min.time()) + timedelta(
+        hours=int(m[1]), minutes=int(m[2]), seconds=int(m[3])
+    )
+
+
+def _has_newer_tape(tp: sources.Tape | None, prev_rec: Record, day: date) -> bool:
+    """True when `tp` is a real 2B tape that is newer or a different length/file than what `prev_rec` used."""
+    if tp is None or not tp.file:
+        return False
+    if prev_rec.tape_file and tp.file != prev_rec.tape_file:
+        return True
+    if prev_rec.tape_seconds > 0 and abs(tp.seconds - prev_rec.tape_seconds) >= 1.0:
+        return True
+    tp_mod = f"{tp.modified:%Y-%m-%d %H:%M:%S}"
+    if prev_rec.tape_modified:
+        return tp_mod > prev_rec.tape_modified
+    prev_dt = _clock_to_dt(day, prev_rec.written)
+    return prev_dt is not None and tp.modified > prev_dt + timedelta(seconds=30)
+
+
+def _same_show_refresh_reason(
+    ev: sources.WriteEvent,
+    prev_rec: Record,
+    tp: sources.Tape | None,
+    refreshes: dict[str, list[datetime]],
+    day: date,
+) -> str:
+    """Why a second write of the same slug in the same show is a real 抓新 (empty = treat as re-paste)."""
+    if prev_rec.status == SKIP or day_clock(ev.when, day) <= prev_rec.written:
+        return ""
+    prev_dt = _clock_to_dt(day, prev_rec.written)
+    reasons: list[str] = []
+    if ev.refresh or sources.has_refresh_near(refreshes, ev.slug, ev.when, after=prev_dt):
+        reasons.append("文稿標記抓新")
+    if _has_newer_tape(tp, prev_rec, day):
+        reasons.append(f"2B 新帶 {tp.seconds:.1f} 秒")
+    return "同節次抓新（" + "、".join(reasons) + "）" if reasons else ""
+
+
+def _archive_old_clip(root: Path, day: date, old_path: Path) -> Path | None:
+    """Move an existing clip into `<root>/<MMDD>/舊版/` before overwriting it."""
+    if not old_path.exists():
+        return None
+    keep = root / f"{day:%m%d}" / "舊版"
+    keep.mkdir(parents=True, exist_ok=True)
+    stamp = f"{datetime.now():%H%M%S}"
+    dest = keep / f"{old_path.stem}_{stamp}{old_path.suffix}"
+    n = 1
+    while dest.exists():
+        dest = keep / f"{old_path.stem}_{stamp}_{n}{old_path.suffix}"
+        n += 1
+    os.replace(old_path, dest)
+    return dest
+
+
 def day_clock(when: datetime, day: date) -> str:
     """"HH:MM:SS" counted from `day`'s midnight: the small hours of the next day are 24:00–25:59."""
     s = int((when - datetime.combine(day, datetime.min.time())).total_seconds())
@@ -1273,15 +1334,19 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     noted = sources.blocked_by_note(day, found)
     secs = sources.sections(day)
     airs = sources.aired(day)
+    refreshes = sources.refresh_signals(day)
     last_key: dict[str, str] = {}                  # slug → 這個 slug 最近一次播出的紀錄鍵
     quiet: dict[int, float] = {}                   # id(rec) → 寫入前文稿工具停擺的開始（當天秒數）
+    replace_old: dict[str, str] = {}               # key → 同節次抓新要取代並歸檔進 舊版 的舊成品路徑
     for ev in events:
         retry = False
+        refresh_note = ""
+        ev_clock = day_clock(ev.when, day)
         key = ev.slug
         if ev.slug in last_key:
             p = recs[last_key[ev.slug]]
             sec = sources.section_at(secs, ev.when)
-            if p.status == NOCLIP and p.reason.startswith(NOT_SEEN) and day_clock(ev.when, day) > p.written:
+            if p.status == NOCLIP and p.reason.startswith(NOT_SEEN) and ev_clock > p.written:
                 # 第一次寫入時畫面上根本沒這則（沒播的備用稿），後來又寫一次＝真的播了，改看這次（12/10 興宇遭掏空
                 # 21:58 寫入沒播、00:13 在 24 節播出又寫一次，以前被當重播跳過）
                 key = last_key[ev.slug]
@@ -1289,31 +1354,79 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 retry = True
             elif cfg["cut_reairs"] and sec and p.show and sec != p.show and p.status != SKIP:
                 # 文稿怎貼怎剪（12/11 使用者）：文稿工具在別節又寫一次（抓新）＝又播了一次，另剪一支，
-                # 鍵是「slug｜節次」（12/11 表舅外甥毆 1800 播、2000 抓新）。同一節再寫是重貼，不另剪
+                # 鍵是「slug｜節次」（12/11 表舅外甥毆 1800 播、2000 抓新）。
                 key = f"{ev.slug}｜{sec}"
                 if key in recs:
-                    continue
+                    p2 = recs[key]
+                    tp_now = sources.tape_for(tapes, ev.slug, ev.when)
+                    why = _same_show_refresh_reason(ev, p2, tp_now, refreshes, day)
+                    if not why:
+                        continue
+                    saved = old.get(key)
+                    if saved and str(saved.get("written", "")) >= ev_clock and saved.get("status") in (DONE, SKIP, NOCLIP) \
+                            and not (saved.get("status") == NOCLIP and redo):
+                        recs[key] = Record(**saved)
+                        continue
+                    if p2.output:
+                        replace_old[key] = p2.output
+                    elif saved and saved.get("output"):
+                        replace_old[key] = str(saved["output"])
+                    refresh_note = f"{why}，重剪覆蓋舊版（原 {p2.written[:8]}）"
+                    del recs[key]
+                    retry = True
             else:
-                continue
+                # 同一節次再次寫入（含併節，例 1900 併入 1800）：有抓新標記或 2B 出現新帶時重剪覆蓋舊片（0.4.27），
+                # 否則仍當成重貼跳過。
+                tp_now = sources.tape_for(tapes, ev.slug, ev.when)
+                why = _same_show_refresh_reason(ev, p, tp_now, refreshes, day)
+                if not why:
+                    continue
+                key = last_key[ev.slug]
+                saved = old.get(key)
+                if saved and str(saved.get("written", "")) >= ev_clock and saved.get("status") in (DONE, SKIP, NOCLIP) \
+                        and not (saved.get("status") == NOCLIP and redo):
+                    recs[key] = Record(**saved)
+                    continue
+                if p.output:
+                    replace_old[key] = p.output
+                elif saved and saved.get("output"):
+                    replace_old[key] = str(saved["output"])
+                refresh_note = f"{why}，重剪覆蓋舊版（原 {p.written[:8]}）"
+                del recs[key]
+                retry = True
         elif cfg["cut_reairs"]:
             # 監看從 since 開始補：較早那次寫入不在 events 裡，看存檔（12/11 表舅外甥毆 1800 已剪、20:10 在 2000 抓新）
             q, sec = old.get(ev.slug), sources.section_at(secs, ev.when)
             if q and q.get("show") and sec and q["show"] != sec and q.get("status") != SKIP \
-                    and str(q.get("written", "")) < day_clock(ev.when, day) \
+                    and str(q.get("written", "")) < ev_clock \
                     and not (q.get("status") == NOCLIP and str(q.get("reason", "")).startswith(NOT_SEEN)):
                 key = f"{ev.slug}｜{sec}"
         if only and ev.slug not in only:
             continue
-        last_key[ev.slug] = key
         o = None if retry else old.get(key)
-        if o and o["status"] == NOCLIP and str(o.get("reason", "")).startswith(NOT_SEEN) and o.get("written", "") < day_clock(ev.when, day):
+        # 存檔已推進到較晚的同節次抓新版本：跳過這個較早的舊寫入事件，避免重跑舊版（0.4.27）
+        if o and str(o.get("written", "")) > ev_clock:
+            continue
+        if o and o.get("status") == DONE and ev_clock > str(o.get("written", "")):
+            prev_r = Record(**o)
+            tp_now = sources.tape_for(tapes, ev.slug, ev.when)
+            why = _same_show_refresh_reason(ev, prev_r, tp_now, refreshes, day)
+            if why:
+                if prev_r.output:
+                    replace_old[key] = prev_r.output
+                refresh_note = f"{why}，重剪覆蓋舊版（原 {prev_r.written[:8]}）"
+                o = None
+        last_key[ev.slug] = key
+        if o and o["status"] == NOCLIP and str(o.get("reason", "")).startswith(NOT_SEEN) and o.get("written", "") < ev_clock:
             o = None                                  # 存檔裡是較早那次沒播的寫入：這次是後來的寫入，重新判斷
         if o and o["status"] == SKIP and str(o.get("reason", "")).startswith("類型「"):
             o = None                                  # 類型規則會改（12/11 專字頭一律剪）：每輪重看，很快
         if o and o["status"] in (DONE, SKIP, NOCLIP) and not (o["status"] == NOCLIP and redo):
             recs[key] = Record(**o)
             continue
-        rec = Record(ev.slug, day_clock(ev.when, day), ev.manual, updated=f"{now:%Y-%m-%d %H:%M:%S}")
+        rec = Record(ev.slug, ev_clock, ev.manual, updated=f"{now:%Y-%m-%d %H:%M:%S}")
+        if refresh_note:
+            rec.notes.append(refresh_note)
         recs[key] = rec
         if ev.quiet_since is not None and ev.aired is None:
             quiet[id(rec)] = (ev.quiet_since - midnight).total_seconds()
@@ -1386,6 +1499,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 rec.status, rec.reason = SKIP, "2B 掃描沒有這支帶子，iNEWS 也沒有帶長"
                 continue
         rec.tape_file, rec.tape_seconds = tp.file, (0.0 if live else tp.seconds)
+        rec.tape_modified = f"{tp.modified:%Y-%m-%d %H:%M:%S}" if (tp.file and not live) else ""
         texts = Texts(bars, tops.get(ev.slug, []))
         if not bars and not texts.tops:
             rec.status, rec.reason = NOCLIP, "rundown 沒有這則的標題字卡，無法比對畫面"
@@ -1418,6 +1532,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             rec.notes.append("手動寫入，寫入時間不是播出時間，搜尋範圍放大")
         plan.append((rec, texts, a, b, need_a, need_b, hint, None if live else tp, early))
 
+    active_recs = {id(v) for v in recs.values()}
+    plan = [p for p in plan if id(p[0]) in active_recs]
     if plan:
         # 還在錄的檔不索引（讀不到結尾會失敗、整輪出錯）；它的畫面等錄完下一輪再用
         need = {s.path: s for _, _, _, _, na, nb, _, _, _ in plan for s in covering(segs, na, nb)
@@ -1565,14 +1681,42 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                     (reviews.get(k) or {}).get("verdict") == "對":
                 jobs.append((v, root / f"{day:%m%d}" / (v.show or "未知節次") / (safe_name(v.title or v.slug) + ".mp4")))
 
+    key_of_rec = {id(v): k for k, v in recs.items()}
+
     def output(job) -> None:
         rec, out = job
+        rec_key = key_of_rec.get(id(rec), rec.slug)
+        old_out = replace_old.get(rec_key, "")
+        need_replace = bool(old_out) or out.exists()
+        tmp_out = out.with_name(out.stem + ".new.mp4") if need_replace else out
         try:
-            render(segs, rec.start, rec.end, cfg["bar_png"], out, cfg["ffmpeg"])
+            render(segs, rec.start, rec.end, cfg["bar_png"], tmp_out, cfg["ffmpeg"])
+            if need_replace:
+                archived = []
+                seen_paths: set[str] = set()
+                for cand in (Path(old_out) if old_out else None, out):
+                    if cand is None or not cand.exists():
+                        continue
+                    norm = str(cand.resolve())
+                    if norm in seen_paths:
+                        continue
+                    seen_paths.add(norm)
+                    moved = _archive_old_clip(root, day, cand)
+                    if moved is not None:
+                        archived.append(moved.name)
+                os.replace(tmp_out, out)
+                if archived:
+                    rec.notes.append(f"舊版已移至 舊版\\{'、'.join(archived)}")
             rec.status, rec.output = DONE, str(out)
             rec.finished = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
-            log(f"已剪輯 {rec.slug} {rec.start_clock}-{rec.end_clock} → {out}")
+            tag = "（抓新覆蓋舊版）" if old_out else ""
+            log(f"已剪輯{tag} {rec.slug} {rec.start_clock}-{rec.end_clock} → {out}")
         except Exception as e:
+            if need_replace and tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
             rec.status, rec.reason = NOCLIP, f"輸出失敗：{e}"
             log(f"輸出失敗 {rec.slug}\n{traceback.format_exc()}")
 
