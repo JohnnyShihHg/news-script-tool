@@ -2600,3 +2600,25 @@ test("freshForWrite 放行 keep_refresh，pendingShows 不因 writtenSlugs 擋�
   assert.deepEqual(fresh, [keepCard]);
   assert.deepEqual([...L.pendingShows([keepCard, dupCard], fresh, writtenKeys, writtenSlugs, slugOf)], []);
 });
+
+test("buildOutputText 遵守 entryBlankLines 設定（P1）", () => {
+  const mk = (slug) => ({
+    bucket: "passed",
+    included: true,
+    slug,
+    slug_marker: "",
+    style: "SOT",
+    time: "18:00:00",
+    group: "",
+    title: `${slug}標題`,
+    body: "內文",
+    keywords: "#A #B",
+    keywords_csv: false,
+  });
+  const t1 = L.buildOutputText([mk("甲"), mk("乙")], 1);
+  const t2 = L.buildOutputText([mk("甲"), mk("乙")], 2);
+  const t0 = L.buildOutputText([mk("甲"), mk("乙")], 0);
+  assert.ok(t1.includes("#A #B\n\n乙"));
+  assert.ok(t2.includes("#A #B\n\n\n乙"));
+  assert.ok(t0.includes("#A #B\n乙") && !t0.includes("#A #B\n\n乙"));
+});

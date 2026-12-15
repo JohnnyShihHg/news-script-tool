@@ -221,7 +221,9 @@
    * there is no body yet. Header fields are slug / style / time / group; blank
    * fields are dropped.
    */
-  function buildOutputText(items) {
+  function buildOutputText(items, entryBlankLines = 1) {
+    const blanks = Number.isFinite(Number(entryBlankLines)) ? Math.max(0, Math.floor(Number(entryBlankLines))) : 1;
+    const sep = "\n".repeat(1 + blanks);
     return items
       .filter((i) => canOutputBucket(i.bucket) && i.included)
       .map((i) => {
@@ -238,7 +240,7 @@
         const csv = i.keywords_csv ? keywordCsv(i.keywords) : "";
         return [head.join(" "), i.title, ...body, i.keywords, ...(csv ? ["", csv] : [])].join("\n");
       })
-      .join("\n\n");
+      .join(sep);
   }
 
   /** `#中和 #忠孝街 #瓦斯槍` → `中和,忠孝街,瓦斯槍`（v0.3.34）。不管原本用什麼分隔。 */

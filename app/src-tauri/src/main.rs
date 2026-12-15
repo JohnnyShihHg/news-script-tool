@@ -1186,7 +1186,9 @@ fn save_config(window: tauri::Window, state: tauri::State<AppState>, config: Con
 #[tauri::command]
 fn reset_config(window: tauri::Window, state: tauri::State<AppState>) -> Result<Config, String> {
     require_main_window(&window)?;
-    let default = Config::default();
+    let mut default = Config::default();
+    // 寫入目前版本號（非 0），避免下次開機重跑 migrate 把使用者還原後刪掉的預設項又補回來。
+    news_script_core::config::migrate(&mut default);
     save_config_inner(&state, default.clone())?;
     Ok(default)
 }
@@ -2149,7 +2151,7 @@ fn build_append_script(text: &str) -> String {
         var separatorPattern = /(?:[=＝]\s*){{3,}}/;
         var headingCount = 0;
         try {{
-          var lines = q.getLines(insertIndex, textToInsert.length);
+          var lines = q.getLines(insertIndex + separator.length, importedText.length);
           lines.forEach(function (line) {{
             var lineStart = q.getIndex(line);
             var lineText = q.getText(lineStart, line.length()).replace(/\n$/, '');

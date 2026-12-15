@@ -471,10 +471,10 @@
       //
       // 冷卻是必要的：伺服器真的掛掉時狀態會一直是「連線中」，沒有冷卻就會每兩分鐘
       // 重載一次、無限輪迴，而且每次都把文件重新載一遍。
-      const lastReload = Number(sessionStorage.getItem(RELOAD_MARK_KEY) || 0);
+      const lastReload = readReloadMark(RELOAD_MARK_KEY);
       if (Date.now() - lastReload > CONFIG.reloadCooldownMinutes * 60_000) {
+        writeReloadMark(RELOAD_MARK_KEY, Date.now());
         try {
-          sessionStorage.setItem(RELOAD_MARK_KEY, String(Date.now()));
           if (scroller) sessionStorage.setItem(SCROLL_MARK_KEY, String(scroller.scrollTop));
           const report = {
             at: new Date().toISOString(),
@@ -645,6 +645,7 @@
       stale.lastDomAt = Date.now();
       stale.count = 0;
       stale.since = 0;
+      backfill.uselessLast = false;
     });
     for (const t of targets) {
       if (t) observer.observe(t, { childList: true, subtree: true, characterData: true, attributes: t.id === "frozenTextPanel" });
@@ -762,6 +763,7 @@
     const canReload =
       CONFIG.staleReload &&
       pageStatus.startsWith("已同步") && // 有待上傳的東西時不重整，免得掉資料
+      Date.now() > (window.__collabGuardIgnoreDomUntil || 0) + 5000 &&
       Date.now() - state.lastUserInputAt > 30_000 &&
       Date.now() - readReloadMark(STALE_RELOAD_KEY) > CONFIG.staleReloadCooldownMinutes * 60_000;
     if (!canReload) {
@@ -1149,7 +1151,7 @@
     const tick = () => {
       const target = Number(saved);
       if (scroller && scroller.scrollHeight > target) {
-        state.lastUserScrollAt = Date.now(); // 這次捲動是「還原」，不要被防跳攔下來
+        allowProgrammaticScrollBriefly(); // 這次捲動是「還原」，不要被防跳攔下來
         scroller.scrollTop = target;
         return;
       }

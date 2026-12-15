@@ -195,9 +195,14 @@ CONFIG_VERSION = 1      # 12/14：版本 1 起（含 start_trim_frames）
 
 
 def load_config(root: Path) -> dict:
+    # 寫進 config.json 的預設值不要把本次啟動的環境變數（如 NEWS_CUT_FFMPEG）固化進去；
+    # 環境變數只在記憶體中覆蓋，且不回寫 os.environ["NEWS_CUT_FFMPEG"] 避免破壞 config.json 熱重載。
     cfg = dict(DEFAULTS)
     path = root / "config.json"
-    saved = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    except (OSError, ValueError):
+        saved = {}
     stale = saved.get("config_version", 0) < CONFIG_VERSION
     if stale:
         saved = {k: v for k, v in saved.items() if k in LOCAL_KEYS}
@@ -205,12 +210,12 @@ def load_config(root: Path) -> dict:
     cfg["config_version"] = CONFIG_VERSION
     if stale or set(DEFAULTS) - set(saved):        # new settings show up in the file with their defaults
         root.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
     for key, env in ENV_KEYS.items():              # 文稿工具設定填了就以它為準（不寫回 config.json）
         if os.environ.get(env, "").strip():
             cfg[key] = os.environ[env].strip()
-    # recording.keyframe_before probes with the ffprobe beside this ffmpeg (12/09: joined reads skip ahead)
-    os.environ["NEWS_CUT_FFMPEG"] = cfg["ffmpeg"]
     return cfg
 
 
@@ -331,10 +336,23 @@ class Index:
                 self.ocrs.append(o)
                 self.idle.put(o)
         o = self.idle.get()
+        alive = True
         try:
             return o.read(path)
+        except Exception:
+            # OCR worker 崩潰或退出時移出池子並關閉，下次請求自然重開新的 worker，避免壞 worker 永久卡池。
+            alive = False
+            with self.lock:
+                if o in self.ocrs:
+                    self.ocrs.remove(o)
+            try:
+                o.close()
+            except Exception:
+                pass
+            raise
         finally:
-            self.idle.put(o)
+            if alive:
+                self.idle.put(o)
 
     def _one(self, seg: Segment, offset: float) -> None:
         cache_key = (seg.path, offset)
@@ -1348,7 +1366,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     if until:
         events = [ev for ev in events if day_clock(ev.when, day)[:5] < until]
     rundowns = load_rundowns(day)
-    tapes = sources.load_tapes([day - timedelta(days=1), day], cfg["tape_dir"])
+    # 含 day + 1：24 節跨午夜播出的帶子在 2B 掃描會記在隔天日曆日的 txt。
+    tapes = sources.load_tapes([day - timedelta(days=1), day, day + timedelta(days=1)], cfg["tape_dir"])
     segs = day_segments(day, cfg["recording_root"])
     midnight = datetime.combine(day, datetime.min.time())
     styles = {s.lower() for s in cfg["sot_styles"]}
@@ -2029,19 +2048,27 @@ def watch() -> None:
                 except Exception:
                     log(f"預先索引 {d} 失敗\n{traceback.format_exc()}")
                 try:
-                    # 結束時間跨到隔天凌晨（例 01:00）：開始那天 07:00 之後寫的全部都算
+                    # 結束時間跨到隔天凌晨（例 01:00）：轉成 25:00 與 day_clock 對齊，寬限期不再多剪 01:00 之後的新稿
                     crosses = watch_crosses_midnight(cfg["watch_from"], cfg["watch_until"])
+                    if crosses and ":" in cfg["watch_until"]:
+                        uh, um = cfg["watch_until"].split(":")[:2]
+                        eff_until = f"{int(uh) + 24:02d}:{um}"
+                    else:
+                        eff_until = cfg["watch_until"]
                     recs = process_day(d, cfg, index, log, now, since=max(since, cfg["watch_from"]),
-                                       until="" if crosses else cfg["watch_until"])
+                                       until=eff_until)
                 except Exception:
                     log(f"處理 {d} 失敗\n{traceback.format_exc()}")
                 try:
-                    # 審查按「對」或人工重剪過的，複製一份到上傳資料夾（12/10）
+                    # 審查按「對」或人工重剪過的，複製一份到上傳資料夾（12/10）；一併看前一天，避免隔早補審 24 節漏送
                     from . import deliver
-                    st, rv = load_state(root, d), load_reviews(root, d)
-                    if promote_confirmed(root, st, rv, log):      # 按「對」的待確認片搬到節次資料夾（12/10）
-                        write_json(state_path(root, d), st)
-                    deliver.run(root, d, st, rv, cfg["deliver_root"], log)
+                    for d_chk in (d - timedelta(days=1), d):
+                        if d_chk != d and not state_path(root, d_chk).exists():
+                            continue
+                        st, rv = load_state(root, d_chk), load_reviews(root, d_chk)
+                        if promote_confirmed(root, st, rv, log):      # 按「對」的待確認片搬到節次資料夾（12/10）
+                            write_json(state_path(root, d_chk), st)
+                        deliver.run(root, d_chk, st, rv, cfg["deliver_root"], log)
                 except Exception:
                     log(f"複製到上傳資料夾失敗\n{traceback.format_exc()}")
             status.write(round=f"{datetime.now():%H:%M:%S}", **{"from": cfg["watch_from"], "until": cfg["watch_until"]})

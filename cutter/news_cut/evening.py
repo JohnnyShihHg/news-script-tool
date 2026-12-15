@@ -52,8 +52,9 @@ from .render import OUTPUT_FPS, cuda_input_args, resolve_accel, safe_name, video
 
 EVENING_FOLDER = "晚報"
 EVENING_RENDER_THREADS = 2     # 晚報兩支並行壓縮：P5000 雙 NVENC 接近 2 倍速，P2000 單 NVENC 仍填滿 I/O 空檔且 VRAM < 1.2 GB
-DEFAULT_BLOCKED_STYLES = ("SL", "BS", "改BS", "SOBS", "DRY", "乾", "乾稿")
+DEFAULT_BLOCKED_STYLES = ("SL", "BS", "改BS", "SOBS", "SO", "DRY", "乾", "乾稿", "PRO", "PROMO", "片頭")
 DEFAULT_EXCLUDED_TERMS = ("專", "氣象")
+LEADING_TAG_RE = re.compile(r"^(?:[（(][^）)\s]{1,6}[）)]|【[^】\s]{1,6}】|\[[^\]\s]{1,6}\])+\s*")
 
 ANCHOR_SEARCH_MAX = 75.0       # 往前找主播導讀最多這麼遠（秒）
 ANCHOR_MIN_LEAD = 1.5          # 主播導讀短於這個視為無導讀或需檢查
@@ -74,27 +75,25 @@ def fold_style(text: str) -> str:
 
 
 def load_evening_rules(config_path: Path | None = None) -> dict:
-    """Read `[evening]` rules from the script tool's config.toml, always enforcing weather & BS exclusions."""
+    """Read `[evening]` and `[annotations]` prefix rules from the script tool's config.toml."""
     path = config_path or (sources.TOOL_DIR / "config" / "config.toml")
-    ev: dict = {}
+    raw: dict = {}
     try:
-        ev = tomllib.loads(path.read_text(encoding="utf-8")).get("evening", {})
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
-    blocked = list(ev.get("blocked_styles") or [])
-    for s in DEFAULT_BLOCKED_STYLES:
-        if all(fold_style(x) != fold_style(s) for x in blocked):
-            blocked.append(s)
-    excluded = list(ev.get("excluded_terms") or [])
-    for t in DEFAULT_EXCLUDED_TERMS:
-        if all(fold_style(x) != fold_style(t) for x in excluded):
-            excluded.append(t)
+    ev = raw.get("evening", {}) if isinstance(raw, dict) else {}
+    ann = raw.get("annotations", {}) if isinstance(raw, dict) else {}
+    blocked = list(ev["blocked_styles"]) if "blocked_styles" in ev and isinstance(ev["blocked_styles"], list) else list(DEFAULT_BLOCKED_STYLES)
+    excluded = list(ev["excluded_terms"]) if "excluded_terms" in ev and isinstance(ev["excluded_terms"], list) else list(DEFAULT_EXCLUDED_TERMS)
     return {
         "blocked_styles": blocked,
         "excluded_terms": excluded,
         "window_start": str(ev.get("window_start") or "18:30"),
         "window_end": str(ev.get("window_end") or "19:30"),
         "inews_show": str(ev.get("inews_show") or "1800"),
+        "exclusive_prefix": str(ann.get("exclusive_prefix") if "exclusive_prefix" in ann else "獨家》"),
+        "latest_prefix": str(ann.get("latest_prefix") if "latest_prefix" in ann else "最新》"),
     }
 
 
@@ -106,16 +105,17 @@ def is_evening_style_allowed(style: str, blocked_styles: list[str]) -> bool:
 
 
 def is_evening_excluded(slug: str, group: str, excluded_terms: list[str]) -> bool:
-    """Single-char terms (e.g. '專') match slug prefix or group substring; multi-char terms (e.g. '氣象')
-    match anywhere in slug or group."""
+    """Single-char terms (e.g. '專') match slug prefix (ignoring leading (寰)/【二】 tags) or group substring;
+    multi-char terms (e.g. '氣象') match anywhere in slug or group."""
     s = fold_style(slug)
+    s_stripped = LEADING_TAG_RE.sub("", s)
     g = fold_style(group)
     for raw in excluded_terms:
         t = fold_style(raw)
         if not t:
             continue
         if len(t) == 1:
-            if s.startswith(t) or t in g:
+            if s.startswith(t) or s_stripped.startswith(t) or t in g:
                 return True
         else:
             if t in s or t in g:
@@ -175,7 +175,16 @@ def load_evening_items(
             dropped.append({**item, "drop_reason": "關鍵詞排除（氣象/專題）"})
             continue
         kept.append(item)
-    kept.sort(key=lambda x: str(x.get("time") or ""))
+    def _time_sort_key(item: dict) -> tuple[int, str]:
+        raw = str(item.get("time") or "").strip()
+        if not raw:
+            return (1, "")
+        m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?", raw.replace("：", ":"))
+        if m:
+            return (0, f"{int(m[1]):02d}:{m[2]}:{m[3] or '00'}")
+        return (0, raw)
+
+    kept.sort(key=_time_sort_key)
     return ev_day, anchor, kept, dropped
 
 
@@ -350,8 +359,8 @@ def find_anchor_start(
     """
     notes: list[str] = []
     search_lo = sot_start - ANCHOR_SEARCH_MAX
-    if prev_sot_end is not None and prev_sot_end > search_lo:
-        # Never cross into the already-located previous evening story's SOT
+    if prev_sot_end is not None and search_lo < prev_sot_end < sot_start - 0.5:
+        # Never cross into the already-located previous evening story's SOT (only when it aired before this one)
         search_lo = prev_sot_end - 1.5
 
     pre = [r for r in rows if search_lo <= r.t < sot_start - 0.15]
@@ -495,7 +504,7 @@ def merge_spans(clips: list[EveningClip], gap_max: float = MERGE_GAP_MAX) -> lis
     spans: list[RenderSpan] = []
     for c in valid:
         a, b = c.anchor_start, c.sot_end
-        if spans and a - spans[-1].end <= gap_max and a >= spans[-1].end - 1.5:
+        if spans and a - spans[-1].end <= gap_max:
             spans[-1].end = max(spans[-1].end, b)
             spans[-1].end_clock = format_clock(spans[-1].end)
             spans[-1].slugs.append(c.slug)
@@ -714,16 +723,19 @@ def pick_best_frame_gemini(
             "responseMimeType": "application/json",
         },
     }
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    cands = data.get("candidates")
+    if not isinstance(cands, list) or not cands:
+        raise ValueError("Gemini 未回傳候選結果（可能被安全過濾）")
+    parts = (cands[0] or {}).get("content", {}).get("parts", [])
     text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
     idx, reason = parse_gemini_frame_pick(text, count)
     if idx is None:
@@ -740,10 +752,12 @@ def generate_evening_thumbnail(
     api_key: str = "",
     model: str = "gemini-3.5-flash-lite",
     count: int = 12,
+    exclusive_prefix: str = "獨家》",
+    latest_prefix: str = "最新》",
     log=lambda m: print(m, flush=True),
 ) -> dict | None:
     """Extract BAR-overlaid anchor frames from the group's headline clip and pick the best cover via Gemini."""
-    head = pick_headline_clip(clips)
+    head = pick_headline_clip(clips, exclusive_prefix=exclusive_prefix, latest_prefix=latest_prefix)
     if head is None:
         return None
     offsets = clip_offset_in_rendered(spans, head)
@@ -990,7 +1004,10 @@ def run_evening(
             if do_thumb:
                 rep["thumbnail"] = generate_evening_thumbnail(
                     out_path, spans, g_clips, thumb_path, cfg["ffmpeg"],
-                    api_key=api_key, model=gemini_model, log=log,
+                    api_key=api_key, model=gemini_model,
+                    exclusive_prefix=rules["exclusive_prefix"],
+                    latest_prefix=rules["latest_prefix"],
+                    log=log,
                 )
 
         workers = min(EVENING_RENDER_THREADS, len(jobs))
@@ -1012,5 +1029,7 @@ def run_evening(
         "groups": group_reports,
     }
     plan_path = out_dir / "evening_plan.json"
-    plan_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_plan = plan_path.with_name(f"{plan_path.name}.{os.getpid()}.tmp")
+    tmp_plan.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_plan, plan_path)
     return report

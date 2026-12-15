@@ -151,7 +151,10 @@ function dateHeaderWritten() {
   if (dateHeaderOwed) dateHeaderWrittenFor = compareDay;
   dateHeaderOwed = "";
 }
-const KEYWORD_COUNT = 4;
+/** Output formatting settings; overwritten from config.output on startup/save/reset. */
+let keywordCount = 4;
+let keywordSeparator = " ";
+let entryBlankLines = 1;
 /** Max entries one keyword run may send; overwritten from config on startup.
  *  Matches the free tier's per-minute request cap. 0 = no cap. */
 let keywordMaxPerRun = 15;
@@ -788,8 +791,8 @@ async function generateKeywordsForOne(id) {
   item.keywordStatus = "loading";
   render();
   try {
-    const words = await invoke("generate_keywords", { title: item.title, body: item.body, count: KEYWORD_COUNT });
-    item.keywords = words.join(" ");
+    const words = await invoke("generate_keywords", { title: item.title, body: item.body, count: keywordCount });
+    item.keywords = words.join(keywordSeparator);
     item.keywordStatus = "idle";
     item.keywordError = "";
   } catch (err) {
@@ -886,12 +889,12 @@ async function generateKeywordsFor(targets) {
   const requests = targets.map((i) => ({ id: i.id, title: i.title, body: i.body }));
   let rateLimited = false;
   try {
-    const results = await invoke("generate_keywords_batch", { items: requests, count: KEYWORD_COUNT });
+    const results = await invoke("generate_keywords_batch", { items: requests, count: keywordCount });
     for (const r of results) {
       const item = items.find((i) => i.id === r.id);
       if (!item) continue;
       if (r.keywords) {
-        item.keywords = r.keywords.join(" ");
+        item.keywords = r.keywords.join(keywordSeparator);
         item.keywordStatus = "idle";
         item.keywordError = "";
       } else {
@@ -990,7 +993,7 @@ async function prelistForWrite(outgoing) {
 }
 
 function buildOutput() {
-  return buildOutputText(items.map(outputFieldsOf));
+  return buildOutputText(items.map(outputFieldsOf), entryBlankLines);
 }
 
 async function copyAll() {
@@ -1232,6 +1235,15 @@ let keywordCooldownUntil = 0;
 function applyInewsConfig(config) {
   inewsCfg = { ...inewsCfg, ...(config.inews ?? {}) };
   keywordCsvLine = config.output?.keyword_csv_line !== false;
+  if (Number.isFinite(config.output?.keyword_count) && config.output.keyword_count >= 1) {
+    keywordCount = Math.floor(config.output.keyword_count);
+  }
+  if (typeof config.output?.keyword_separator === "string") {
+    keywordSeparator = config.output.keyword_separator;
+  }
+  if (Number.isFinite(config.output?.entry_blank_lines) && config.output.entry_blank_lines >= 0) {
+    entryBlankLines = Math.floor(config.output.entry_blank_lines);
+  }
 }
 /** 寫入時關鍵字下面多一行逗號分隔的版本（v0.3.34，output.keyword_csv_line）。 */
 let keywordCsvLine = true;
@@ -1619,7 +1631,7 @@ function inewsWriteText(ready) {
     ready,
     { lastShow: lastWrittenShow, closed: closedShows, pending: pendingShowsOutside(ready), programs: programDividers },
     { format: inewsCfg.divider_format, position: inewsCfg.divider_position },
-    (group) => buildOutputText(group.map(outputFieldsOf))
+    (group) => buildOutputText(group.map(outputFieldsOf), entryBlankLines)
   );
 }
 
@@ -1630,7 +1642,7 @@ function dividerOwed() {
     writtenKeys,
     { lastShow: lastWrittenShow, closed: closedShows, programs: programDividers },
     { format: inewsCfg.divider_format, position: inewsCfg.divider_position },
-    (group) => buildOutputText(group.map(outputFieldsOf))
+    (group) => buildOutputText(group.map(outputFieldsOf), entryBlankLines)
   );
 }
 
@@ -2386,9 +2398,15 @@ async function compareWithCollabDoc({ silent = false } = {}) {
   try {
     const { results, day } = await invoke("compare_with_collab_doc", { entries });
     compareDay = day.today;
-    if (day.today_found && !collabDocReady) {
+    if ((day.today_found || day.header_to_add) && !collabDocReady) {
       collabDocReady = true;
-      if (collabWaitLogged) logDecision(`[等待文件] 已讀到今天 ${day.today} 的日期分隔線，開始寫入`);
+      if (collabWaitLogged) {
+        logDecision(
+          day.today_found
+            ? `[等待文件] 已讀到今天 ${day.today} 的日期分隔線，開始寫入`
+            : `[等待文件] 協作文件可讀且將自動補上 ${day.today} 日期分隔線，開始寫入`
+        );
+      }
     }
     compareHoldsAutoWrite = !!day.hold_auto_write;
     dateHeaderOwed = day.header_to_add && dateHeaderWrittenFor !== day.today ? day.header_to_add : "";
@@ -2748,7 +2766,6 @@ ${sec("text", "文字處理", `
             ${check("punctuation.title_dot_to_enumeration", config.punctuation.title_dot_to_enumeration, "標題 . 轉頓號")}
             ${check("punctuation.dot_to_enumeration", config.punctuation.dot_to_enumeration, "內文 . 轉頓號（數字間除外）")}
             ${check("punctuation.protect_urls", config.punctuation.protect_urls, "網址不轉換")}
-            ${check("punctuation.preserve_halfwidth_space", config.punctuation.preserve_halfwidth_space, "保留半形空格")}
             <div class="field">
               <label>半形 → 全形</label>
               ${punctRows}
@@ -3077,9 +3094,27 @@ async function openSettings() {
   });
 
   el("resetConfigBtn").addEventListener("click", async () => {
-    await invoke("reset_config");
-    close();
-    openSettings();
+    const status = el("settingsStatus");
+    try {
+      const reset = await invoke("reset_config");
+      config.ui.theme = reset.ui.theme;
+      applyTheme(reset.ui.theme);
+      if (Number.isFinite(reset.gemini?.max_per_run)) {
+        keywordMaxPerRun = reset.gemini.max_per_run;
+      }
+      if (reset.annotations?.no_upload_label !== undefined) {
+        noUploadLabel = reset.annotations.no_upload_label;
+      }
+      applyEveningConfig(reset);
+      applyCutConfig(reset);
+      applyInewsConfig(reset);
+      updateKeywordButton();
+      close();
+      openSettings();
+    } catch (err) {
+      status.textContent = `還原失敗：${err}`;
+      status.style.color = "var(--danger)";
+    }
   });
 
   el("saveConfigBtn").addEventListener("click", async () => {
@@ -3109,7 +3144,7 @@ async function openSettings() {
       applyCutConfig(updated);
       // 新的間隔、寫入模式、分隔線馬上生效，不用重開自動刷新。
       applyInewsConfig(updated);
-      if (!currentFolder) await initFromConfig();
+      if (!currentFolder && newFolder) await initFromConfig();
       else if (newFolder !== currentFolder) setCurrentFolder(newFolder);
       status.textContent = "已儲存";
       status.style.color = "var(--ok)";
@@ -3359,13 +3394,13 @@ async function generateEveningKeywords(targets) {
   try {
     const results = await invoke("generate_keywords_batch", {
       items: batch.map((i) => ({ id: i.id, title: i.title, body: i.body })),
-      count: KEYWORD_COUNT,
+      count: keywordCount,
     });
     for (const r of results) {
       const item = evItems.find((i) => i.id === r.id);
       if (!item) continue;
       if (r.keywords) {
-        item.keywords = r.keywords.join(" ");
+        item.keywords = r.keywords.join(keywordSeparator);
         item.keywordStatus = "idle";
         item.keywordError = "";
       } else {
@@ -3415,7 +3450,7 @@ async function generateEveningGroupKeywords() {
     titles: group.map((i) => i.title),
   }));
   try {
-    const results = await invoke("generate_group_keywords", { groups: requests, count: KEYWORD_COUNT });
+    const results = await invoke("generate_group_keywords", { groups: requests, count: keywordCount });
     const failed = [];
     results.forEach((r, g) => {
       const group = groups[g];
@@ -3715,6 +3750,7 @@ let cutSelected = "";
 let cutShownSig = "";
 let cutTimer = null;
 let cutLoading = false;
+let cutReloadQueued = false;
 
 function applyCutConfig(config) {
   const on = Boolean(config.cut?.enabled);
@@ -3754,8 +3790,12 @@ function cutScheduleReload() {
 }
 
 async function loadCutDay() {
-  if (cutLoading) return;
+  if (cutLoading) {
+    cutReloadQueued = true;
+    return;
+  }
   cutLoading = true;
+  cutReloadQueued = false;
   const day = cutDayKey(el("cutDate").value);
   const before = cutDay.results;
   try {
@@ -3776,6 +3816,10 @@ async function loadCutDay() {
     cutMsg(`⚠ 讀不到自動剪輯資料：${err}（設定 → 剪輯 可以改資料夾）`, "error");
   } finally {
     cutLoading = false;
+  }
+  if (cutReloadQueued) {
+    loadCutDay();
+    return;
   }
   renderCut();
   await loadCutWatch();
@@ -4073,7 +4117,7 @@ function cutLoadMedia() {
     });
   invoke("cut_preview", { day, from, to })
     .then((r) => {
-      if (cutPv?.token !== token) return;
+      if (cutPv?.token !== token || !cutEdit) return;
       const map = cutPreviewMap(cutEdit, r);
       cutPv = {
         token,
@@ -4342,10 +4386,11 @@ function renderCutTimeline() {
     placeByData(ruler);
   }
 
-  // 縮圖膠捲：每張從自己那一格排到下一張，放大時跟著拉寬
+  // 縮圖膠捲：每張從自己那一格排到下一張，放大時跟著拉寬（簽名掛在 DOM 上，詳情重繪後自動補畫）
   const strip = el("cutTlStrip");
   const thumbSig = `${cutThumbs?.items ? cutThumbs.token : cutThumbs?.error ? "err" : "wait"}|${winSig}`;
-  if (cutThumbsDrawn !== thumbSig) {
+  if (strip.dataset.sig !== thumbSig) {
+    strip.dataset.sig = thumbSig;
     cutThumbsDrawn = thumbSig;
     if (cutThumbs?.items?.length) {
       const items = cutThumbs.items;
@@ -4487,7 +4532,7 @@ document.addEventListener("keydown", (e) => {
 function cutFollowPlayback(video) {
   if (cutPlayer !== "preview" || typeof video.requestVideoFrameCallback !== "function") return;
   const step = (_now, meta) => {
-    if (cutPlayer !== "preview" || video.paused || !cutEdit) return;
+    if (cutPlayer !== "preview" || video.paused || !cutEdit || !cutPv?.map) return;
     cutEdit = cutSetHead(cutEdit, cutFrameOfMedia(cutPv.map, meta.mediaTime));
     cutShownFrame = { want: cutEdit.head, got: cutEdit.head };
     renderCutTimeline();
@@ -4539,6 +4584,9 @@ el("cutDate").addEventListener("change", () => {
   cutResultsSeen = null;
   cutEdit = null;
   cutEditKey = "";
+  cutMediaSeq += 1;
+  cutPv = null;
+  cutThumbs = null;
   loadCutDay();
 });
 el("cutReloadBtn").addEventListener("click", loadCutDay);

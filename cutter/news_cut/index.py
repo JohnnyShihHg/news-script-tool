@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -126,21 +127,30 @@ def cache_path(cache: Path, seg: Segment) -> Path:
     return cache / (seg.path.stem.replace(" ", "_").replace("#", "") + ".json")
 
 
+def _atomic_write_json(target: Path, obj) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, target)
+
+
 def index_segment(seg: Segment, cache: Path, ocr, ffmpeg: str = DEFAULT_FFMPEG, threads: int = 1) -> list[Row]:
     """`ocr`: an Ocr, or a thread-safe read(path) -> str; with `threads` > 1 the crops are read that many at
     a time (12/08: one 10-minute file was 115 s, 85 of it OCR one crop after another)."""
     target = cache_path(cache, seg)
     size = seg.path.stat().st_size
     if target.exists():
-        data = json.loads(target.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
         if data.get("version") == INDEX_VERSION and data.get("size") == size:
             return [Row(**r) for r in data["rows"]]
         if data.get("version") == 6 and data.get("size") == size:
             # same pictures and text, only the times assumed a fixed GOP: fix the times without reading again
             rows = [Row(**r) for r in data["rows"]]
             _retime(rows, seg, keyframe_times(seg.path, ffmpeg))
-            target.write_text(json.dumps({"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]},
-                                         ensure_ascii=False), encoding="utf-8")
+            _atomic_write_json(target, {"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]})
             return rows
     reader = ocr.read if hasattr(ocr, "read") else ocr
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
@@ -182,9 +192,7 @@ def index_segment(seg: Segment, cache: Path, ocr, ffmpeg: str = DEFAULT_FFMPEG, 
         finally:
             shutil.rmtree(work, ignore_errors=True)
         _retime(rows, seg, times.result())
-    cache.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps({"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]},
-                                 ensure_ascii=False), encoding="utf-8")
+    _atomic_write_json(target, {"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]})
     return rows
 
 

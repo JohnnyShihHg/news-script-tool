@@ -160,6 +160,15 @@ class EveningLogicTests(unittest.TestCase):
         self.assertTrue(_is_soft_blue((55, 65, 130)))
         self.assertFalse(_is_soft_blue((120, 120, 125)))
 
+    def test_excluded_strips_leading_tag_and_merge_spans_handles_overlap(self) -> None:
+        self.assertTrue(is_evening_excluded("(寰)專題報導1800", "", ["專", "氣象"]))
+        self.assertTrue(is_evening_excluded("【二】專訪1800", "", ["專", "氣象"]))
+        c1 = EveningClip("a", "A", "SOT", "18:30:00", 1, anchor_start=100.0, sot_start=110.0, sot_end=200.0)
+        c2 = EveningClip("b", "B", "SOT", "18:31:00", 1, anchor_start=195.0, sot_start=205.0, sot_end=300.0)
+        spans = merge_spans([c1, c2])
+        self.assertEqual(len(spans), 1)
+        self.assertEqual((spans[0].start, spans[0].end), (100.0, 300.0))
+
 
 if __name__ == "__main__":
     unittest.main()

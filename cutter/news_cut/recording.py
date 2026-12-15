@@ -89,7 +89,7 @@ def keyframe_before(path: Path, t: float, ffmpeg: str = "") -> float:
     r = subprocess.run([probe, "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
                         "-read_intervals", f"{max(t - 10, 0):.3f}%{t + 0.001:.3f}", "-show_entries", "frame=pts_time",
                         "-of", "csv=p=0", str(path)], capture_output=True, text=True, creationflags=NO_WINDOW)
-    keys = [float(x) for x in r.stdout.split() if x.replace(".", "", 1).isdigit() and float(x) <= t]
+    keys = [float(x) for raw in r.stdout.split() if (x := raw.strip(",")).replace(".", "", 1).isdigit() and float(x) <= t]
     return max(keys) if keys else 0.0
 
 

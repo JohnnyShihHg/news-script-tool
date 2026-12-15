@@ -104,7 +104,7 @@ fn pth_content(stem: &str, cutter_dir: &Path) -> String {
 /// 拿掉 `\\?\` 前綴（`\\?\C:\a` → `C:\a`）。Tauri 的 resource_dir 會帶這個前綴，cmd.exe 把它當 UNC 路徑：
 /// 「不支援 UNC 路徑…系統找不到指定的路徑」，run_watch.cmd 一跑就結束（0.4.4 剪輯頁啟動後馬上停）。
 /// `\\?\UNC\server\share` 是網路路徑，換回 `\\server\share`。
-fn plain_path(p: PathBuf) -> PathBuf {
+pub(crate) fn plain_path(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))

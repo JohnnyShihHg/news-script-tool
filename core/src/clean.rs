@@ -119,11 +119,16 @@ fn strip_line_markers(line: &str) -> String {
 /// Most restrictive wins when a note somehow hits more than one group: a story that
 /// reads as both blocked and cleared must be treated as blocked.
 pub fn slug_marker(editor_note: &str, cfg: &AnnotationsConfig) -> String {
-    let note = editor_note.trim();
+    let note = fold(editor_note);
     if note.is_empty() {
         return String::new();
     }
-    let hits = |terms: &[String]| terms.iter().any(|t| !t.is_empty() && note.contains(t.as_str()));
+    let hits = |terms: &[String]| {
+        terms.iter().any(|t| {
+            let f = fold(t);
+            !f.is_empty() && note.contains(&f)
+        })
+    };
 
     if hits(&cfg.no_upload_terms) {
         cfg.no_upload_label.clone()
@@ -383,6 +388,15 @@ pub fn is_excluded_slug(slug: &str, cfg: &FilterConfig) -> bool {
 #[cfg(test)]
 mod slug_style_tests {
     use super::*;
+
+    #[test]
+    fn slug_marker_matches_case_and_fullwidth_variants() {
+        let cfg = AnnotationsConfig::default();
+        assert_eq!(slug_marker("勿上yt", &cfg), "(勿上網)");
+        assert_eq!(slug_marker("不PO網", &cfg), "(勿上網)");
+        assert_eq!(slug_marker("勿上ＹＴ", &cfg), "(勿上網)");
+        assert_eq!(slug_marker("可上yt", &cfg), "(可上網)");
+    }
 
     fn f() -> FilterConfig {
         FilterConfig::default()

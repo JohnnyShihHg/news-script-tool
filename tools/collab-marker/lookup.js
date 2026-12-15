@@ -495,10 +495,10 @@
       var alreadyBlocked =
         groups.length > 0 && resultRank({ found: true, groups: groups }) === RANK["no-upload"];
       var warnings = alreadyBlocked ? [] : relatedNoUpload(docLines, wanted, 3);
-      // 已經在錯字建議裡出現過的就不重複講。
+      // 已經在錯字建議裡「同樣標示為勿上網」的就不重複講；若建議列的是乾淨同名行，絕不吞掉勿上網警示。
       warnings = warnings.filter(function (w) {
         for (var i = 0; i < suggestions.length; i++) {
-          if (suggestions[i].text === w.text) return false;
+          if (suggestions[i].text === w.text && suggestions[i].status === "no-upload") return false;
         }
         return true;
       });

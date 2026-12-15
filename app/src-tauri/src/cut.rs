@@ -179,12 +179,8 @@ pub fn cut_reveal(
         root.clone()
     };
     let p = inside_root(&root, &target)?;
-    // canonicalize 在 Windows 會加 \\?\ 前綴，explorer 不認得。
-    let shown = p
-        .display()
-        .to_string()
-        .trim_start_matches(r"\\?\")
-        .to_string();
+    // canonicalize 在 Windows 會加 \\?\ 或 \\?\UNC\ 前綴，explorer 不認得；沿用 cutter::plain_path 正確還原。
+    let shown = crate::cutter::plain_path(p.clone()).display().to_string();
     let mut cmd = std::process::Command::new("explorer");
     if p.is_file() {
         cmd.arg(format!("/select,{shown}"));

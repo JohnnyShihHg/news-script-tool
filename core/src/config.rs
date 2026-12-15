@@ -263,7 +263,6 @@ pub struct PunctuationConfig {
     #[serde(default)]
     pub title_dot_to_enumeration: bool,
     pub protect_urls: bool,
-    pub preserve_halfwidth_space: bool,
     pub map: BTreeMap<String, String>,
 }
 
@@ -282,7 +281,6 @@ impl Default for PunctuationConfig {
             dot_to_enumeration: true,
             title_dot_to_enumeration: false,
             protect_urls: true,
-            preserve_halfwidth_space: true,
             map,
         }
     }
