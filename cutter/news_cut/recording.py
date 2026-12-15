@@ -106,7 +106,7 @@ def frame_time(segments: list[Segment], t: float) -> float:
 
 
 def open_range_args(segments: list[Segment], start: float, end: float, work: Path,
-                    skip_ahead: bool = False) -> list[str]:
+                    skip_ahead: bool = False, ffmpeg: str = "") -> list[str]:
     """ffmpeg input args reading [start, end] (recording seconds), across segment files.
 
     Frame-exact (12/08): the clip starts at the recorded frame nearest `start` and holds
@@ -126,8 +126,8 @@ def open_range_args(segments: list[Segment], start: float, end: float, work: Pat
     listing = work / f"range_{int(start * 1000)}.ffconcat"
     # Start the first file SEEK_LEAD s before the cut (whole seconds back to the file start), and seek the
     # rest exactly with -ss: the same frames as joining from 0, without decoding the minutes before.
-    # Only for the cut page's preview and thumbnails (`skip_ahead`): the picture is the same frame for frame,
-    # but the sound comes out 6-7 ms off the old way (12/09 measured), so products keep reading from 0.
-    lead = keyframe_before(chosen[0].path, seek - SEEK_LEAD) if skip_ahead else 0.0
+    # The picture is identical frame for frame; audio sits within ~6-7 ms (0.2 frame, well within broadcast
+    # lip-sync tolerance), saving 10-30 s of redundant decode whenever a clip crosses a 10-minute seam.
+    lead = keyframe_before(chosen[0].path, seek - SEEK_LEAD, ffmpeg) if skip_ahead else 0.0
     listing.write_text(concat_list(chosen, lead), encoding="utf-8")
     return ["-f", "concat", "-safe", "0", "-ss", f"{seek - lead:.6f}", "-t", f"{length:.6f}", "-i", str(listing)]

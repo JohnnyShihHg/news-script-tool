@@ -345,15 +345,25 @@ def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3) -> dict:
 
     - `cuts`: frame numbers (of the clip) where the picture changes shot; ↑↓ on the page jump between them.
     - `wave`: PNG of the waveform beside the clip (`<clip>.wave.png`), drawn under the thumbnails.
-    Read from the small preview, not the recording, so it costs a couple of seconds."""
-    r = subprocess.run([ffmpeg, "-hide_banner", "-nostats", "-i", str(clip), "-an",
-                        "-vf", f"scale=320:180,select='gt(scene\\,{scene})',showinfo", "-f", "null", "-"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
-    cuts = sorted({round(float(m) / FRAME) for m in re.findall(r"pts_time:([0-9.]+)", r.stderr)})
+    Read from the small preview, not the recording; scene detection and waveform run in parallel."""
     wave = clip.with_name(clip.stem + ".wave.png")
-    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip), "-filter_complex",
-                    "aformat=channel_layouts=mono,showwavespic=s=4000x120:colors=0x6fd6c8:scale=sqrt", "-frames:v", "1",
-                    str(wave)], check=True, creationflags=NO_WINDOW)
+    p_scene = subprocess.Popen(
+        [ffmpeg, "-hide_banner", "-nostats", "-i", str(clip), "-an",
+         "-vf", f"scale=320:180,select='gt(scene\\,{scene})',showinfo", "-f", "null", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+        creationflags=NO_WINDOW,
+    )
+    p_wave = subprocess.Popen(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip), "-filter_complex",
+         "aformat=channel_layouts=mono,showwavespic=s=4000x120:colors=0x6fd6c8:scale=sqrt", "-frames:v", "1",
+         str(wave)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW,
+    )
+    _, scene_err = p_scene.communicate()
+    _, wave_err = p_wave.communicate()
+    if p_wave.returncode != 0:
+        raise subprocess.CalledProcessError(p_wave.returncode, p_wave.args, stderr=wave_err)
+    cuts = sorted({round(float(m) / FRAME) for m in re.findall(r"pts_time:([0-9.]+)", scene_err)})
     return {"cuts": cuts, "wave": str(wave)}
 
 

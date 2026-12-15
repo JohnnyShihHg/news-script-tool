@@ -18,6 +18,7 @@ import tempfile
 import tomllib
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
@@ -47,9 +48,10 @@ from .auto import (
 from .index import Row
 from .match import bar_score, story_bars
 from .recording import DEFAULT_FFMPEG, FRAME, NO_WINDOW, Segment, format_clock, open_range_args, parse_clock
-from .render import OUTPUT_FPS, has_nvenc, safe_name
+from .render import OUTPUT_FPS, cuda_input_args, resolve_accel, safe_name, video_codec_args
 
 EVENING_FOLDER = "晚報"
+EVENING_RENDER_THREADS = 2     # 晚報兩支並行壓縮：P5000 雙 NVENC 接近 2 倍速，P2000 單 NVENC 仍填滿 I/O 空檔且 VRAM < 1.2 GB
 DEFAULT_BLOCKED_STYLES = ("SL", "BS", "改BS", "SOBS", "DRY", "乾", "乾稿")
 DEFAULT_EXCLUDED_TERMS = ("專", "氣象")
 
@@ -439,6 +441,70 @@ def merge_spans(clips: list[EveningClip], gap_max: float = MERGE_GAP_MAX) -> lis
     return spans
 
 
+def _build_render_spans_cmd(
+    segs: list[Segment],
+    spans: list[RenderSpan],
+    bar_png: str,
+    out: Path,
+    work: Path,
+    ffmpeg: str,
+    audio_track: int,
+    use_nvenc: bool,
+    use_cuda: bool,
+) -> list[str]:
+    video = video_codec_args(use_nvenc)
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
+    v_filters = []
+    a_filters = []
+    concat_inputs = []
+    n = len(spans)
+    for i, sp in enumerate(spans):
+        in_args = open_range_args(segs, sp.start, sp.end, work, skip_ahead=True, ffmpeg=ffmpeg)
+        if use_cuda:
+            cmd += [*cuda_input_args(), *in_args]
+            v_filters.append(
+                f"[{i}:v:0]bwdif_cuda=mode=send_frame:parity=tff,scale_cuda=format=yuv420p,"
+                f"setpts=PTS-STARTPTS,fps={OUTPUT_FPS}[v{i}]"
+            )
+        else:
+            cmd += in_args
+            v_filters.append(f"[{i}:v:0]bwdif=mode=send_frame:parity=tff,setpts=PTS-STARTPTS,fps={OUTPUT_FPS}[v{i}]")
+        dur = max(round((sp.end - sp.start) / FRAME), 1) * FRAME
+        af = ["aresample=async=1:first_pts=0"]
+        if i > 0 and dur > 0.2:
+            af.append(f"afade=t=in:st=0:d={SPLICE_FADE_SEC:.3f}")
+        if i < n - 1 and dur > 0.2:
+            af.append(f"afade=t=out:st={max(0.0, dur - SPLICE_FADE_SEC - 0.005):.3f}:d={SPLICE_FADE_SEC:.3f}")
+        a_filters.append(f"[{i}:a:{audio_track}]{','.join(af)}[a{i}]")
+        concat_inputs.append(f"[v{i}][a{i}]")
+    cmd += ["-i", bar_png]
+    bar_idx = n
+    parts = v_filters + a_filters
+    if n > 1:
+        parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vc][ac]")
+        v_out, a_out = "[vc]", "[ac]"
+    else:
+        v_out, a_out = "[v0]", "[a0]"
+    if use_cuda:
+        parts.append(f"[{bar_idx}:v]scale=1920:1080,format=yuva420p,hwupload_cuda[b]")
+        parts.append(f"{v_out}[b]overlay_cuda=eof_action=repeat[o]")
+        pix_args: list[str] = []
+    else:
+        parts.append(f"[{bar_idx}:v]scale=1920:1080,format=yuva420p[b]")
+        parts.append(f"{v_out}[b]overlay=eof_action=repeat:format=yuv420[o]")
+        pix_args = ["-pix_fmt", "yuv420p"]
+    graph = ";".join(parts)
+    cmd += [
+        "-filter_complex", graph,
+        "-map", "[o]", "-map", a_out,
+        *video, *pix_args,
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        str(out),
+    ]
+    return cmd
+
+
 def render_spans(
     segs: list[Segment],
     spans: list[RenderSpan],
@@ -447,6 +513,7 @@ def render_spans(
     ffmpeg: str = DEFAULT_FFMPEG,
     audio_track: int = 0,
     nvenc: bool | None = None,
+    cuda: bool | None = None,
 ) -> Path:
     """Render one or more continuous spans into a single BAR-overlaid mp4 with direct splice concat."""
     if not spans:
@@ -454,48 +521,20 @@ def render_spans(
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="evrender_"))
     try:
-        use_nvenc = has_nvenc(ffmpeg) if nvenc is None else nvenc
-        video = (
-            ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"]
-            if use_nvenc
-            else ["-c:v", "libx264", "-preset", "medium", "-crf", "20"]
+        use_nvenc, use_cuda = resolve_accel(ffmpeg, nvenc=nvenc, cuda=cuda)
+        cmd = _build_render_spans_cmd(
+            segs, spans, bar_png, out, work, ffmpeg, audio_track, use_nvenc, use_cuda
         )
-        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
-        v_filters = []
-        a_filters = []
-        concat_inputs = []
-        n = len(spans)
-        for i, sp in enumerate(spans):
-            cmd += open_range_args(segs, sp.start, sp.end, work)
-            v_filters.append(f"[{i}:v:0]bwdif=mode=send_frame:parity=tff,setpts=PTS-STARTPTS,fps={OUTPUT_FPS}[v{i}]")
-            dur = max(round((sp.end - sp.start) / FRAME), 1) * FRAME
-            af = [f"aresample=async=1:first_pts=0"]
-            if i > 0 and dur > 0.2:
-                af.append(f"afade=t=in:st=0:d={SPLICE_FADE_SEC:.3f}")
-            if i < n - 1 and dur > 0.2:
-                af.append(f"afade=t=out:st={max(0.0, dur - SPLICE_FADE_SEC - 0.005):.3f}:d={SPLICE_FADE_SEC:.3f}")
-            a_filters.append(f"[{i}:a:{audio_track}]{','.join(af)}[a{i}]")
-            concat_inputs.append(f"[v{i}][a{i}]")
-        cmd += ["-i", bar_png]
-        bar_idx = n
-        parts = v_filters + a_filters
-        if n > 1:
-            parts.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vc][ac]")
-            v_out, a_out = "[vc]", "[ac]"
-        else:
-            v_out, a_out = "[v0]", "[a0]"
-        parts.append(f"[{bar_idx}:v]scale=1920:1080,format=yuva420p[b]")
-        parts.append(f"{v_out}[b]overlay=eof_action=repeat:format=yuv420[o]")
-        graph = ";".join(parts)
-        cmd += [
-            "-filter_complex", graph,
-            "-map", "[o]", "-map", a_out,
-            *video, "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart",
-            str(out),
-        ]
-        subprocess.run(cmd, check=True, creationflags=NO_WINDOW)
+        try:
+            subprocess.run(cmd, check=True, creationflags=NO_WINDOW)
+        except subprocess.CalledProcessError:
+            if not use_cuda or cuda is True:
+                raise
+            fallback_nvenc, _ = resolve_accel(ffmpeg, nvenc=nvenc, cuda=False)
+            fallback_cmd = _build_render_spans_cmd(
+                segs, spans, bar_png, out, work, ffmpeg, audio_track, fallback_nvenc, False
+            )
+            subprocess.run(fallback_cmd, check=True, creationflags=NO_WINDOW)
         return out
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -857,31 +896,49 @@ def run_evening(
         spans = merge_spans(g_clips)
         out_path = out_dir / evening_filename(ev_day, anchor, g_idx)
         thumb_path = out_dir / evening_thumb_filename(ev_day, anchor, g_idx)
-        rendered = False
-        thumb_info = None
-        if do_render and (only_group is None or only_group == g_idx) and spans:
-            log(f"[晚報] 開始輸出第 {g_idx} 支（{len(spans)} 段連續區間，共 {sum(sp.end - sp.start for sp in spans):.0f} 秒）→ {out_path.name}")
-            render_spans(segs, spans, cfg["bar_png"], out_path, cfg["ffmpeg"])
-            rendered = True
-            log(f"[晚報] 完成輸出：{out_path}")
-            if do_thumb:
-                api_key, gemini_model = load_gemini_settings()
-                thumb_info = generate_evening_thumbnail(
-                    out_path, spans, g_clips, thumb_path, cfg["ffmpeg"],
-                    api_key=api_key, model=gemini_model, log=log,
-                )
-
         group_reports.append({
             "group": g_idx,
             "output": str(out_path),
-            "rendered": rendered,
-            "thumbnail": thumb_info,
+            "rendered": False,
+            "thumbnail": None,
             "story_count": len(g_clips),
             "located_count": sum(1 for c in g_clips if c.anchor_start is not None),
             "total_seconds": round(sum(sp.end - sp.start for sp in spans), 2),
             "spans": [asdict(sp) for sp in spans],
             "clips": [asdict(c) for c in g_clips],
+            "_job": (g_idx, spans, g_clips, out_path, thumb_path),
         })
+
+    jobs = [
+        rep for rep in group_reports
+        if do_render and (only_group is None or only_group == rep["group"]) and rep["_job"][1]
+    ]
+    if jobs:
+        # Warm the accel probe cache once before spawning worker threads (keeps automatic CPU fallback active)
+        resolve_accel(cfg["ffmpeg"])
+        api_key, gemini_model = load_gemini_settings() if do_thumb else ("", "")
+
+        def _run_group(rep: dict) -> None:
+            g_idx, spans, g_clips, out_path, thumb_path = rep["_job"]
+            log(f"[晚報] 開始輸出第 {g_idx} 支（{len(spans)} 段連續區間，共 {sum(sp.end - sp.start for sp in spans):.0f} 秒）→ {out_path.name}")
+            render_spans(segs, spans, cfg["bar_png"], out_path, cfg["ffmpeg"])
+            rep["rendered"] = True
+            log(f"[晚報] 完成輸出：{out_path}")
+            if do_thumb:
+                rep["thumbnail"] = generate_evening_thumbnail(
+                    out_path, spans, g_clips, thumb_path, cfg["ffmpeg"],
+                    api_key=api_key, model=gemini_model, log=log,
+                )
+
+        workers = min(EVENING_RENDER_THREADS, len(jobs))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                list(ex.map(_run_group, jobs))
+        else:
+            _run_group(jobs[0])
+
+    for rep in group_reports:
+        rep.pop("_job", None)
 
     report = {
         "date": ev_day.isoformat(),
