@@ -15,7 +15,9 @@ from news_cut.evening import (
     DEFAULT_EXCLUDED_TERMS,
     EveningClip,
     RenderSpan,
+    _first_clean_frame_index,
     _is_my_anchor_lead,
+    _is_soft_blue,
     clip_offset_in_rendered,
     evening_filename,
     evening_group_sizes,
@@ -143,6 +145,20 @@ class EveningLogicTests(unittest.TestCase):
         self.assertEqual(parse_gemini_frame_pick('```json\n{"pick": 6, "reason": "清晰"}\n```', 12), (5, "清晰"))
         self.assertEqual(parse_gemini_frame_pick("選 #4 最好", 12)[0], 3)
         self.assertIsNone(parse_gemini_frame_pick('{"pick": 99}', 12)[0])
+
+    def test_advance_past_prev_package_tail_bar_and_dissolve(self) -> None:
+        # Already clean studio start -> no shift
+        self.assertEqual(_first_clean_frame_index([0.0, 0.0, 0.0]), 0)
+        # Leftover previous SOT blue badge (1.0) + 3-frame dissolve (1.0) -> advances to first clean studio frame
+        self.assertEqual(_first_clean_frame_index([1.0, 1.0, 1.0, 0.94, 0.50, 0.0, 0.0]), 5)
+        # Single-frame glitch dip inside blue bar should not stop prematurely
+        self.assertEqual(_first_clean_frame_index([1.0, 0.1, 1.0, 0.0, 0.0]), 3)
+        # All-blue window -> stay at 0 rather than blindly jumping
+        self.assertEqual(_first_clean_frame_index([1.0, 0.9, 0.8]), 0)
+        # Soft-blue pixel check detects both saturated and half-dissolved blue bars, not gray/white studio
+        self.assertTrue(_is_soft_blue((20, 40, 210)))
+        self.assertTrue(_is_soft_blue((55, 65, 130)))
+        self.assertFalse(_is_soft_blue((120, 120, 125)))
 
 
 if __name__ == "__main__":

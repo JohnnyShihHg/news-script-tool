@@ -45,7 +45,7 @@ from .auto import (
     row_score,
     skip_dissolve_head,
 )
-from .index import Row
+from .index import TAG_BOX, Row, _ratio
 from .match import bar_score, story_bars
 from .recording import DEFAULT_FFMPEG, FRAME, NO_WINDOW, Segment, format_clock, open_range_args, parse_clock
 from .render import OUTPUT_FPS, cuda_input_args, resolve_accel, safe_name, video_codec_args
@@ -241,6 +241,63 @@ def _is_no_bar(r: Row) -> bool:
     return (not r.has_bar) and len(r.bar2.strip()) < 4
 
 
+def _is_soft_blue(p: tuple[int, int, int]) -> bool:
+    """Detect saturated or partially-dissolved blue SOT location badge pixels (480x270)."""
+    return p[2] > 95 and p[2] - max(p[0], p[1]) > 35
+
+
+def _first_clean_frame_index(tag_ratios: list[float], dirty_min: float = 0.35, clean_max: float = 0.20) -> int:
+    """When frame 0 still carries the previous SOT's blue location tag (>= dirty_min), return the index
+    of the first cleanly studio frame (< clean_max for 2 consecutive frames) to skip any leftover tail
+    and dissolve ghosting. Returns 0 when frame 0 is already clean or no clean frame is found."""
+    if not tag_ratios or tag_ratios[0] < dirty_min:
+        return 0
+    for i, r in enumerate(tag_ratios):
+        if r < clean_max:
+            if i + 1 >= len(tag_ratios) or tag_ratios[i + 1] < clean_max:
+                return i
+    return 0
+
+
+def _advance_past_package_tail(
+    segs: list[Segment],
+    anchor_t: float,
+    max_t: float,
+    cfg: dict,
+    scan_max: float = 3.5,
+) -> tuple[float, int]:
+    """If `anchor_t` still lands inside the previous SOT's tail or dissolve (e.g. `_transitions` fired
+    on fast motion inside the previous package before the actual cut back to studio), advance frame by
+    frame until the previous package's blue location tag has completely disappeared."""
+    hi = min(anchor_t + scan_max, max_t)
+    if hi <= anchor_t + FRAME * 2:
+        return anchor_t, 0
+    work = Path(tempfile.mkdtemp(prefix="evtail_"))
+    try:
+        ffmpeg = cfg.get("ffmpeg") or DEFAULT_FFMPEG
+        subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+             *open_range_args(segs, anchor_t, hi, work, skip_ahead=True, ffmpeg=ffmpeg),
+             "-vf", "bwdif=mode=send_frame:parity=tff,scale=480:270",
+             "-fps_mode", "passthrough", "-q:v", "3", str(work / "f%04d.jpg")],
+            check=True, creationflags=NO_WINDOW,
+        )
+        ratios: list[float] = []
+        for f in sorted(work.glob("f*.jpg")):
+            with Image.open(f) as im:
+                crop = im.convert("RGB").crop(TAG_BOX)
+                pixels = list(getattr(crop, "get_flattened_data", crop.getdata)())
+                ratios.append(_ratio(pixels, _is_soft_blue))
+        adv = _first_clean_frame_index(ratios)
+        if adv > 0:
+            return round(anchor_t + adv * FRAME, 3), adv
+        return anchor_t, 0
+    except (OSError, subprocess.SubprocessError):
+        return anchor_t, 0
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _choose_studio_cut(
     cuts: list[tuple[float, float, float]],
     segs: list[Segment],
@@ -419,6 +476,12 @@ def find_anchor_start(
             notes.append(f"{barrier_desc}；無切鏡且無前導標題條，取邊界後 1 秒")
     else:
         notes.append(f"{barrier_desc} → {cut_note}")
+
+    if barrier_kind in ("package", "signoff") and anchor_t < sot_start - 0.5:
+        clean_t, adv = _advance_past_package_tail(segs, anchor_t, sot_start - 0.4, cfg)
+        if adv > 0:
+            anchor_t = clean_t
+            notes.append(f"避開前則收尾藍條（後移 +{adv} 格 → {format_clock(anchor_t)[:11]}）")
 
     if sot_start - anchor_t < ANCHOR_MIN_LEAD:
         notes.append(f"導讀過短 ({sot_start - anchor_t:.1f}s)")

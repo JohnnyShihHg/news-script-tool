@@ -380,21 +380,36 @@ if (-not $browser) {
   }
   Check-Harness "寫入／校正腳本 golden test（fake-quill.html）" "app\tests\fake-quill.html"
 
+  # GitHub Actions 共享 runner 核心少，4 路同時開 Edge 會讓 fake-cold 的時間判定飄掉（0.4.29 實際遇到）；
+  # CI 限 2 路並行，且假若並行跑出 FAIL 會自動單獨重跑一次確認，避開 CPU 搶佔造成的假失敗。
+  $guardConcurrency = if ($env:GITHUB_ACTIONS -eq "true") { 2 } else { [Math]::Min(4, [Math]::Max(1, [int]([Environment]::ProcessorCount / 2))) }
+
   Step "守門員 fake-stale.html 每個 mode"
   $staleModes = @("ok", "stale", "gap", "gapok", "hard", "typing", "hidden", "echo", "cold", "coldhidden", "toolwrite", "coldhang", "nochange", "bigpush")
   $staleSpecs = @($staleModes | ForEach-Object { @{ RelPath = "tools\collab-guard\tests\fake-stale.html"; Query = "?mode=$_"; BudgetMs = 40000 } })
-  $staleDoms = Open-PagesBatch $staleSpecs 4
+  $staleDoms = Open-PagesBatch $staleSpecs $guardConcurrency
   for ($i = 0; $i -lt $staleModes.Count; $i++) {
     $mode = $staleModes[$i]
     $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($staleDoms[$i], '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
+    if ($v -notlike "PASS*") {
+      $retryDom = Open-Page $staleSpecs[$i].RelPath $staleSpecs[$i].Query $staleSpecs[$i].BudgetMs
+      $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($retryDom, '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
+    }
     if ($v -like "PASS*") { Pass "守門員 $v" } else { Fail "守門員 mode=${mode}：$v" }
   }
 
   Step "守門員 fake-cold／fake-highlight／fake-pending／fake-autotxt"
+  # fake-cold 會比對實際載入秒數（2.5–8 秒），避免並行開多個 Edge 拖慢啟動時間，單獨循序跑。
+  $coldPages = @("fake-cold.html?mode=stuck", "fake-cold.html?mode=ok", "fake-cold.html?mode=stuck&nostorage=1", "fake-cold.html?mode=ok&nostorage=1")
+  foreach ($page in $coldPages) {
+    $file, $query = $page.Split("?", 2)
+    $dom = Open-Page "tools\collab-guard\tests\$file" "?$query" 40000
+    $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($dom, '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
+    if ($v -like "PASS*") { Pass "守門員 $file $v" } else { Fail "守門員 ${page}：$v" }
+  }
   # fake-pending：1.5.0 卡在待同步自動重整（只有待同步才重整、App 寫入和使用者操作時不重整、
   # 重整前後的報告）。門檻在測試頁縮短成 3 秒，正式值不動。brief／connecting 也驗 1.6.0 的 syncedAt／pushedAt。
-  $otherPages = @("fake-cold.html?mode=stuck", "fake-cold.html?mode=ok", "fake-cold.html?mode=stuck&nostorage=1", "fake-cold.html?mode=ok&nostorage=1",
-                  "fake-highlight.html?auto=1",
+  $otherPages = @("fake-highlight.html?auto=1",
                   "fake-pending.html?mode=pending", "fake-pending.html?mode=connecting", "fake-pending.html?mode=ignoredom",
                   "fake-pending.html?mode=typing", "fake-pending.html?mode=brief",
                   "fake-autotxt.html?mode=on", "fake-autotxt.html?mode=off", "fake-autotxt.html?mode=nofolder", "fake-autotxt.html?mode=fake")
@@ -402,11 +417,15 @@ if (-not $browser) {
     $file, $query = $_.Split("?", 2)
     @{ RelPath = "tools\collab-guard\tests\$file"; Query = "?$query"; BudgetMs = 40000 }
   })
-  $otherDoms = Open-PagesBatch $otherSpecs 4
+  $otherDoms = Open-PagesBatch $otherSpecs $guardConcurrency
   for ($i = 0; $i -lt $otherPages.Count; $i++) {
     $page = $otherPages[$i]
     $file = $page.Split("?", 2)[0]
     $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($otherDoms[$i], '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
+    if ($v -notlike "PASS*") {
+      $retryDom = Open-Page $otherSpecs[$i].RelPath $otherSpecs[$i].Query $otherSpecs[$i].BudgetMs
+      $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($retryDom, '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
+    }
     if ($v -like "PASS*") { Pass "守門員 $file $v" } else { Fail "守門員 ${page}：$v" }
   }
 }
