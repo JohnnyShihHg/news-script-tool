@@ -52,6 +52,8 @@ DEFAULTS = {
     "sot_styles": ["sot", "短sot", "sl", "dl", "slive"],
     # slug 開頭是這些字的一律照 SOT 剪，不看類型（12/11 使用者：專題「專」字頭的 BS 也要剪）
     "always_cut_prefixes": ["專"],
+    # slug 含這些關鍵字的一律剪，不看類型（12/17 使用者：氣象主播「預錄」或空白類型也要抓來剪）
+    "always_cut_terms": ["氣象"],
     "bs_whole": True,                     # 上面字頭的 BS／SOBS：剪上一則回棚到下一則開始前整段（含主播，12/11）
     "bs_search": 240.0,                   # 往前／往後找上一則結尾、下一則標題條最多這麼遠
     "bs_min": 5.0,                        # 算出來短於這個就不出片
@@ -1548,25 +1550,31 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         rec.style = r.style
         bars = story_bars(r)
         rec.title = found.get(ev.slug, ("", ""))[1] or (bars[0] if bars else "")   # the title the script tool writes
-        live = r.style.strip().lower() in live_styles
-        if not r.style.strip() and "推播" in ev.slug and live_styles:
+        style_lower = r.style.strip().lower()
+        live = style_lower in live_styles
+        if not style_lower and "推播" in ev.slug and live_styles:
             # rundown 的類型欄空白，但 slug 寫明是推播（12/10 國際推播1500）：照 LIVE 剪
             live = True
             rec.notes.append("rundown 類型空白，slug 是推播，照 LIVE 剪")
         bare = re.sub(r"^\([^)]*\)", "", ev.slug).strip()
         prefixed = any(p and bare.startswith(p) for p in cfg["always_cut_prefixes"])
-        if prefixed and cfg["bs_whole"] and "bs" in r.style.strip().lower():
-            # 專題 BS／SOBS（12/11 使用者）：上一則結束回棚主播就開始講，中間可能帶一點這則的畫面（沒聲音）
-            # 或一段 SO，講完接著講下一則。剪整段含主播：上一則回棚 → 下一則帶子開始前
-            # 沒有帶長可用（主播講多久不一定）：跟 LIVE 一樣等錄影、用畫面找範圍（cut_bs）
-            rec.notes.append(f"專題 {r.style.strip()}：從上一則結束回棚剪到下一則開始前（含主播）")
+        matched_term = next((t for t in cfg["always_cut_terms"] if t and t in bare), "")
+        always_cut = prefixed or bool(matched_term)
+        if always_cut and cfg["bs_whole"] and ("bs" in style_lower or (not style_lower and bare.lower().endswith("bs"))):
+            # 專題／氣象 BS／SOBS（12/11、12/17）：上一則結束回棚主播就開始講，沒有帶長可用，
+            # 跟 LIVE 一樣等錄影、用畫面找範圍（cut_bs）剪整段含主播。
+            label = f"專題" if prefixed else f"含「{matched_term}」"
+            rec.notes.append(f"{label} {r.style.strip() or 'BS'}：從上一則結束回棚剪到下一則開始前（含主播）")
             live = True
             bs_slugs.add(ev.slug)
-        if r.style.strip().lower() not in styles and not live:
-            if not prefixed:
+        if style_lower not in styles and not live:
+            if not always_cut:
                 rec.status, rec.reason = SKIP, f"類型「{r.style or '空白'}」不是 SOT"
                 continue
-            rec.notes.append(f"類型「{r.style or '空白'}」不是 SOT，但 slug 是「{bare[0]}」字頭，照 SOT 剪")
+            if prefixed:
+                rec.notes.append(f"類型「{r.style or '空白'}」不是 SOT，但 slug 是「{bare[0]}」字頭，照 SOT 剪")
+            else:
+                rec.notes.append(f"類型「{r.style or '空白'}」不是 SOT，但 slug 含「{matched_term}」，照剪輯流程處理")
         tp = sources.tape_for(tapes, ev.slug, ev.when) if not live else             sources.Tape("", cfg["live_window_after"] - cfg["window_after"], ev.when)   # no tape: the range to wait for
         if tp is None:
             waited = now - ev.when
@@ -1576,6 +1584,12 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 # comes from the bar.
                 tp = sources.Tape("", r.tape_seconds + cfg["tail_seconds"][0], ev.when)
                 rec.notes.append(f"無 2B，用 iNEWS 帶長 {r.tape_seconds} 秒")
+            elif matched_term and r.tape_seconds <= 0 and waited >= timedelta(minutes=cfg["inews_length_after_minutes"]):
+                # 12/17：氣象主播若是棚內現場（例如類型空白的「氣象主播-樺仙-二分」），沒有 2B 帶子也無 iNEWS 帶長；
+                # 等滿 inews_length_after_minutes 仍無 2B 時改走 LIVE 標題條剪輯，避免白等 180 分鐘後跳過。
+                live = True
+                tp = sources.Tape("", cfg["live_window_after"] - cfg["window_after"], ev.when)
+                rec.notes.append(f"含「{matched_term}」且無 2B／iNEWS 帶長，改照 LIVE 標題條剪")
             elif waited < timedelta(minutes=cfg["tape_wait_minutes"]):
                 rec.status, rec.reason = WAIT, "2B 掃描還沒有這支帶子"
                 continue
