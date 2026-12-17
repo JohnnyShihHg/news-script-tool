@@ -1,11 +1,20 @@
 //! 剪輯頁當日狀態讀取、人工確認、重剪需求與開資料夾。
 
 use super::media::FRAME;
-use super::{computer_name, cut_root, inside_root, read_json, read_json_object, safe_file_stem, valid_day};
+use super::{computer_name, cut_config, cut_root, inside_root, read_json, read_json_object, safe_file_stem, valid_day};
 use crate::{require_main_window, AppState};
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 pub(super) fn load_day(root: &Path, day: &str) -> Result<serde_json::Value, String> {
+    load_day_with_deliver(root, day, "")
+}
+
+pub(super) fn load_day_with_deliver(
+    root: &Path,
+    day: &str,
+    cfg_deliver_root: &str,
+) -> Result<serde_json::Value, String> {
     if !root.is_dir() {
         return Err(format!("找不到自動剪輯資料夾：{}", root.display()));
     }
@@ -38,10 +47,11 @@ pub(super) fn load_day(root: &Path, day: &str) -> Result<serde_json::Value, Stri
         .unwrap_or_else(|| serde_json::json!({}));
     let delivering = read_json_object(&delivered_dir.join("active.json"))
         .unwrap_or(serde_json::Value::Null);
-    let deliver_enabled = read_json(&root.join("config.json"))
-        .ok()
-        .and_then(|v| v.get("deliver_root").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()))
-        .unwrap_or(false);
+    let deliver_enabled = !cfg_deliver_root.trim().is_empty()
+        || read_json(&root.join("config.json"))
+            .ok()
+            .and_then(|v| v.get("deliver_root").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()))
+            .unwrap_or(false);
     Ok(serde_json::json!({
         "root": root.display().to_string(), "state": state, "reviews": reviews,
         "pending": pending, "results": results,
@@ -99,7 +109,8 @@ pub fn cut_load_day(
     day: String,
 ) -> Result<serde_json::Value, String> {
     require_main_window(&window)?;
-    load_day(&cut_root(&state), valid_day(&day)?)
+    let cfg = cut_config(&state);
+    load_day_with_deliver(&cut_root(&state), valid_day(&day)?, &cfg.deliver_root)
 }
 
 #[tauri::command]

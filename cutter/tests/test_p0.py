@@ -51,9 +51,10 @@ class P0CutterTests(unittest.TestCase):
                 json.dumps({"output_root": r"E:\舊硬碟", "config_version": auto.CONFIG_VERSION}),
                 encoding="utf-8",
             )
-            with mock.patch.dict(os.environ, {"NEWS_CUT_ROOT": str(root)}, clear=False):
+            with mock.patch.dict(os.environ, {"NEWS_CUT_ROOT": str(root), "NEWS_CUT_DELIVER": r"\\nas\upload"}, clear=False):
                 cfg = auto.load_config(root)
             self.assertEqual(cfg["output_root"], str(root))
+            self.assertEqual(cfg["deliver_root"], r"\\nas\upload")
 
     def test_index_rows_keyed_by_path_and_day_offset(self) -> None:
         with tempfile.TemporaryDirectory() as td:

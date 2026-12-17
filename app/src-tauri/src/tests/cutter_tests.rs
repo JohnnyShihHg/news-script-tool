@@ -43,10 +43,12 @@ fn env_carries_only_what_the_settings_fill_and_runtime_ffmpeg() {
     assert_eq!(cutter_env(&cfg, None), vec![("NEWS_CUT_ROOT", r"D:\cut".to_string())], "沒元件也沒填：用 config.json 的");
     cfg.ffmpeg = r"C:\ff\ffmpeg.exe".into();
     cfg.recording_root = r"\\host\ch04".into();
+    cfg.deliver_root = r"\\nas\upload".into();
     cfg.tape_dir = " ".into();
     let env = cutter_env(&cfg, Some(rt_ff));
     assert!(env.contains(&("NEWS_CUT_FFMPEG", r"C:\ff\ffmpeg.exe".to_string())), "設定的 ffmpeg 優先");
     assert!(env.contains(&("NEWS_CUT_RECORDINGS", r"\\host\ch04".to_string())));
+    assert!(env.contains(&("NEWS_CUT_DELIVER", r"\\nas\upload".to_string())));
     assert!(!env.iter().any(|(k, _)| *k == "NEWS_CUT_TAPES"), "空白不帶");
 }
 

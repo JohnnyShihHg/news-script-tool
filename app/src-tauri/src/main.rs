@@ -87,6 +87,8 @@ fn main() {
             storage::get_config,
             storage::save_config,
             storage::reset_config,
+            storage::export_config_template,
+            storage::import_config_template,
             import_cmds::get_api_key_status,
             import_cmds::set_api_key,
             import_cmds::clear_api_key,
@@ -137,6 +139,7 @@ fn main() {
             cut::media::cut_marks,
             cutter::cut_runtime_status,
             cutter::cut_runtime_install,
+            cutter::cut_runtime_install_from_file,
             cut::watch_video::cut_notify
         ])
         .run(tauri::generate_context!())

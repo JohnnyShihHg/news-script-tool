@@ -42,17 +42,65 @@ pub(crate) fn normalize_collab_room(raw: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// 一律帶 `?room=` 明確指定房間，避免視窗殘留 `localStorage.collabWordRoom` 拉回舊房。
-pub(crate) fn build_collab_url(room: &str) -> Result<tauri::Url, String> {
-    let mut url = tauri::Url::parse(COLLAB_URL).map_err(|e| e.to_string())?;
+/// 驗證使用者自訂的協作工具網址（空白＝沿用預設；非空白須為含主機名的 http/https 網址）。
+pub(crate) fn validate_collab_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let url = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("協作工具網址格式錯誤（{trimmed}）：{e}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(format!(
+            "協作工具網址必須是 http:// 或 https:// 開頭的完整網址：{trimmed}"
+        ));
+    }
+    Ok(())
+}
+
+/// 組合協作工具網址與房間參數：
+/// - `base_url` 空白時使用預設網址並一律帶 `?room=`（避免殘留舊房 localStorage）。
+/// - `base_url` 有自訂網址時，若有填 `room` 就覆寫 `?room=`；`room` 空白則保留原網址。
+pub(crate) fn build_collab_url(base_url: &str, room: &str) -> Result<tauri::Url, String> {
+    let raw_base = base_url.trim();
+    let is_default_base = raw_base.is_empty();
+    let mut url = tauri::Url::parse(if is_default_base { COLLAB_URL } else { raw_base })
+        .map_err(|e| format!("協作工具網址格式錯誤：{e}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("協作工具網址必須是 http:// 或 https:// 開頭的完整網址".to_string());
+    }
     let norm = normalize_collab_room(room);
-    let effective = if norm.is_empty() {
-        DEFAULT_COLLAB_ROOM
+    let room_to_set = if !norm.is_empty() {
+        Some(norm.as_str())
+    } else if is_default_base {
+        Some(DEFAULT_COLLAB_ROOM)
     } else {
-        norm.as_str()
+        None
     };
-    url.query_pairs_mut().append_pair("room", effective);
+    if let Some(effective) = room_to_set {
+        let kept: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(k, _)| k != "room")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        url.set_query(None);
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in kept {
+                pairs.append_pair(&k, &v);
+            }
+            pairs.append_pair("room", effective);
+        }
+    }
     Ok(url)
+}
+
+fn collab_url_origin_path(url: &tauri::Url) -> (String, Option<u16>, String) {
+    (
+        format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default()),
+        url.port_or_known_default(),
+        url.path().to_string(),
+    )
 }
 
 pub(crate) fn collab_url_room(url: &tauri::Url) -> String {
@@ -273,18 +321,29 @@ pub async fn open_collab_window(
     state: tauri::State<'_, AppState>,
 ) -> Result<bool, String> {
     require_main_window(&window)?;
-    let configured_room = lock_or_recover(&state.config).inews.collab_room.clone();
-    let target_url = build_collab_url(&configured_room)?;
+    let (configured_url, configured_room) = {
+        let cfg = lock_or_recover(&state.config);
+        (cfg.inews.collab_url.clone(), cfg.inews.collab_room.clone())
+    };
+    let target_url = build_collab_url(&configured_url, &configured_room)?;
     let target_room = collab_url_room(&target_url);
     if let Some(w) = app.get_webview_window(COLLAB_WINDOW_LABEL) {
-        let current_room = w.url().ok().map(|u| collab_url_room(&u)).unwrap_or_default();
-        if current_room != target_room {
+        let current_url = w.url().ok();
+        let current_room = current_url.as_ref().map(collab_url_room).unwrap_or_default();
+        let base_changed = current_url
+            .as_ref()
+            .is_none_or(|u| collab_url_origin_path(u) != collab_url_origin_path(&target_url));
+        if base_changed || current_room != target_room {
             let display = if target_room.is_empty() {
                 DEFAULT_COLLAB_ROOM
             } else {
                 target_room.as_str()
             };
-            log_decision(&format!("[協作] 協作視窗切換房間 → {display}"));
+            if base_changed {
+                log_decision(&format!("[協作] 協作視窗切換網址 → {target_url}"));
+            } else {
+                log_decision(&format!("[協作] 協作視窗切換房間 → {display}"));
+            }
             let persist_js = if target_room.is_empty() {
                 "try { localStorage.removeItem('collabWordRoom'); } catch (e) { console.warn(e); }"
                     .to_string()

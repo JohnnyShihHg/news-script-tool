@@ -72,6 +72,9 @@ def check_machine() -> dict:
     add("rundown 網址", bool(cfg["rundown_url"]), cfg["rundown_url"] or "沒有設定（不會用天標比對）", need=False)
     bar = cfg["bar_png"]
     add("BAR 圖", bool(bar) and Path(bar).is_file(), bar or "沒有設定")
+    deliver = cfg["deliver_root"]
+    if deliver:
+        add("成品上傳搬移資料夾", Path(deliver).is_dir(), deliver, need=False)
     log = sources.LOG_DIR / f"inews-{date.today():%Y%m%d}.log"
     add("文稿工具今天的紀錄", log.exists(), str(log) if log.exists()
         else "還沒有：這台的文稿工具今天還沒開自動刷新，剪輯程式不知道哪些稿播了", need=False)

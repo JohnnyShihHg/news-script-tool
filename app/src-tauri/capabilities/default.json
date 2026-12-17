@@ -19,6 +19,8 @@
     "allow-get-config",
     "allow-save-config",
     "allow-reset-config",
+    "allow-export-config-template",
+    "allow-import-config-template",
     "allow-get-api-key-status",
     "allow-set-api-key",
     "allow-clear-api-key",
@@ -69,6 +71,7 @@
     "allow-cut-marks",
     "allow-cut-runtime-status",
     "allow-cut-runtime-install",
+    "allow-cut-runtime-install-from-file",
     "allow-cut-notify"
   ]
 }

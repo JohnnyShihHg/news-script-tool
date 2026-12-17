@@ -484,6 +484,14 @@ fn load_day_and_watch_view_expose_delivery_progress_alerts_and_wake_flag() {
     assert_eq!(day["delivered"]["合成稿1800"]["error_kind"], "disk_full");
     assert_eq!(day["delivering"]["percent"], 45);
 
+    // 即使 config.json 沒有 deliver_root，只要 App 設定有填 deliver_root 也應啟用搬移顯示
+    let root2 = temp_root("deliver-from-app-cfg");
+    let day_off = load_day_with_deliver(&root2, "20261217", "").unwrap();
+    assert_eq!(day_off["deliver_enabled"], false);
+    let day_on = load_day_with_deliver(&root2, "20261217", r"\\nas\upload").unwrap();
+    assert_eq!(day_on["deliver_enabled"], true);
+    let _ = std::fs::remove_dir_all(&root2);
+
     let w = watch_view(&root, 1000.0);
     assert_eq!(w["deliver_alerts"]["20261217|合成稿1800"]["error_kind"], "disk_full");
     assert_eq!(w["delivering"]["slug"], "合成進行1800");

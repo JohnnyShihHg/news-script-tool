@@ -67,6 +67,8 @@ pub struct CutConfig {
     #[serde(default)]
     pub bar_png: String,
     #[serde(default)]
+    pub deliver_root: String,
+    #[serde(default)]
     pub preview_dir: String,
 }
 
@@ -86,6 +88,7 @@ impl Default for CutConfig {
             tape_dir: String::new(),
             rundown_url: String::new(),
             bar_png: String::new(),
+            deliver_root: String::new(),
             preview_dir: String::new(),
         }
     }
@@ -153,6 +156,8 @@ pub struct InewsConfig {
     pub bulk_change_lines: u32,
     pub bulk_change_wait_seconds: u64,
     #[serde(default)]
+    pub collab_url: String,
+    #[serde(default)]
     pub collab_room: String,
 }
 
@@ -203,6 +208,7 @@ impl Default for InewsConfig {
             write_start: "07:00".into(),
             bulk_change_lines: 20,
             bulk_change_wait_seconds: 60,
+            collab_url: String::new(),
             collab_room: String::new(),
         }
     }

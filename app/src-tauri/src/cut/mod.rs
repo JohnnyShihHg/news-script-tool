@@ -8,8 +8,8 @@ pub use watch_video::{start_alive_beat, video_protocol};
 
 #[cfg(test)]
 use day_ops::{
-    explorer_reveal_arg, load_day, load_requests, resolve_reveal_target, save_review, write_request,
-    Sender,
+    explorer_reveal_arg, load_day, load_day_with_deliver, load_requests, resolve_reveal_target,
+    save_review, write_request, Sender,
 };
 #[cfg(test)]
 use media::{iso_day, last_json_line, media_name, old_cutter_hint, trim_previews, valid_iso_day, FRAME};

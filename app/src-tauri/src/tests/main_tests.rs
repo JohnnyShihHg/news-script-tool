@@ -31,7 +31,7 @@ mod bulk_tests {
 mod idle_reply_tests {
     use crate::collab_bridge::{
         auto_reload_log_line, build_collab_url, collab_url_room, normalize_collab_room,
-        split_idle_reply, CollabIdle, COLLAB_URL, DEFAULT_COLLAB_ROOM,
+        split_idle_reply, validate_collab_url, CollabIdle, COLLAB_URL, DEFAULT_COLLAB_ROOM,
     };
 
     #[test]
@@ -55,12 +55,25 @@ mod idle_reply_tests {
         assert_eq!(st.room.as_deref(), Some("helper4-20261217"));
 
         assert_eq!(normalize_collab_room(" helper4 2026/12/17 "), "helper4-20261217");
-        let u_def = build_collab_url("").unwrap();
+        let u_def = build_collab_url("", "").unwrap();
         assert_eq!(u_def.as_str(), format!("{COLLAB_URL}?room={DEFAULT_COLLAB_ROOM}"));
         assert_eq!(collab_url_room(&u_def), "");
-        assert_eq!(build_collab_url(DEFAULT_COLLAB_ROOM).unwrap().as_str(), u_def.as_str());
-        let u = build_collab_url("helper4-20261217").unwrap();
+        assert_eq!(build_collab_url("", DEFAULT_COLLAB_ROOM).unwrap().as_str(), u_def.as_str());
+        let u = build_collab_url("", "helper4-20261217").unwrap();
         assert_eq!(collab_url_room(&u), "helper4-20261217");
+
+        // 自訂協作網址：留空房間時不強加舊預設房；填房間時覆寫 room 參數；非法協定拒絕
+        assert!(validate_collab_url("").is_ok());
+        assert!(validate_collab_url("https://collab.example.com/helper4").is_ok());
+        assert!(validate_collab_url("http://10.0.0.8:3000/doc").is_ok());
+        assert!(validate_collab_url("javascript:alert(1)").is_err());
+        assert!(validate_collab_url("not-a-url").is_err());
+        let custom_plain = build_collab_url("https://collab.example.com/doc", "").unwrap();
+        assert_eq!(custom_plain.as_str(), "https://collab.example.com/doc");
+        let custom_room = build_collab_url("https://collab.example.com/doc?foo=1&room=old", "room-new").unwrap();
+        assert_eq!(custom_room.as_str(), "https://collab.example.com/doc?foo=1&room=room-new");
+        let custom_keep = build_collab_url("https://collab.example.com/doc?room=keep-me", "").unwrap();
+        assert_eq!(custom_keep.as_str(), "https://collab.example.com/doc?room=keep-me");
     }
 
     #[test]

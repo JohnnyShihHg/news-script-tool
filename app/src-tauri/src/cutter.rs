@@ -3,6 +3,7 @@
 use news_script_core::config::CutConfig;
 use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
 
 /// 剪輯元件的版本。換 Python／Pillow／ffmpeg 時加一，並重跑 `.github/workflows/cutter-runtime.yml`。
 pub const RUNTIME_VERSION: &str = "1";
@@ -63,6 +64,7 @@ fn cutter_env(cfg: &CutConfig, runtime_ffmpeg: Option<&Path>) -> Vec<(&'static s
         ("NEWS_CUT_TAPES", cfg.tape_dir.trim().to_string()),
         ("NEWS_CUT_RUNDOWN_URL", cfg.rundown_url.trim().to_string()),
         ("NEWS_CUT_BAR", cfg.bar_png.trim().to_string()),
+        ("NEWS_CUT_DELIVER", cfg.deliver_root.trim().to_string()),
     ] {
         if !value.is_empty() {
             env.push((key, value));
@@ -207,6 +209,59 @@ pub async fn cut_runtime_install(window: tauri::Window, app: tauri::AppHandle) -
     result
 }
 
+/// 離線安裝剪輯元件：讓使用者從本機挑選預先保存的 `cutter-runtime-*.zip` 直接解壓安裝，
+/// 供無法連線 GitHub 的新環境交接使用。
+#[tauri::command]
+pub async fn cut_runtime_install_from_file(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    super::require_main_window(&window)?;
+    let rt = runtime_dir(&app)?;
+    if runtime_python(&rt).is_file() {
+        return Ok(Some(format!("剪輯元件已經安裝在 {}，不需重複安裝。", rt.display())));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .add_filter("剪輯元件壓縮檔", &["zip"])
+        .pick_file(move |path| {
+            let _ = tx.send(path);
+        });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??;
+    let Some(p) = picked else {
+        return Ok(None);
+    };
+    let zip = p.into_path().map_err(|e| e.to_string())?;
+    if RUNTIME_INSTALLING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Err("剪輯元件正在安裝中，請稍候完成".into());
+    }
+    let _guard = ResetInstallFlag;
+    let base = rt.parent().ok_or("剪輯元件資料夾不對")?.to_path_buf();
+    std::fs::create_dir_all(&base).map_err(|e| format!("建立 {} 失敗：{e}", base.display()))?;
+    let zip2 = zip.clone();
+    let rt2 = rt.clone();
+    tauri::async_runtime::spawn_blocking(move || extract_runtime_zip(&zip2, &rt2))
+        .await
+        .map_err(|e| e.to_string())??;
+    crate::storage::log_decision(&format!(
+        "[剪輯] 已從本機壓縮檔安裝剪輯元件：{} → {}",
+        zip.display(),
+        rt.display()
+    ));
+    Ok(Some(format!("已安裝至 {}", rt.display())))
+}
+
 async fn download(window: &tauri::Window, url: &str, to: &Path) -> Result<(), String> {
     use std::io::Write;
     let mut res = reqwest::Client::new()
@@ -236,6 +291,10 @@ fn verify_and_extract(zip: &Path, rt: &Path) -> Result<(), String> {
     if !got.eq_ignore_ascii_case(RUNTIME_SHA256) {
         return Err(format!("剪輯元件檔案不對（SHA-256 {got}），沒有安裝。請重試；一直這樣請回報"));
     }
+    extract_runtime_zip(zip, rt)
+}
+
+pub(super) fn extract_runtime_zip(zip: &Path, rt: &Path) -> Result<(), String> {
     let tmp = rt.with_extension("extracting");
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp).map_err(|e| format!("清不掉 {}：{e}", tmp.display()))?;
@@ -248,14 +307,22 @@ fn verify_and_extract(zip: &Path, rt: &Path) -> Result<(), String> {
         .arg("-C")
         .arg(&tmp)
         .output()
-        .map_err(|e| format!("解壓剪輯元件失敗：{e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            format!("解壓剪輯元件失敗：{e}")
+        })?;
     if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp);
         return Err(format!("解壓剪輯元件失敗：{}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     if !runtime_python(&tmp).is_file() {
+        let _ = std::fs::remove_dir_all(&tmp);
         return Err("剪輯元件不完整：裡面沒有 python\\python.exe".into());
     }
-    std::fs::rename(&tmp, rt).map_err(|e| format!("安裝剪輯元件失敗：{e}"))
+    std::fs::rename(&tmp, rt).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp);
+        format!("安裝剪輯元件失敗：{e}")
+    })
 }
 
 /// 用 Get-FileHash 算 SHA-256；路徑透過 `$env:NST_HASH_PATH` 帶入以避開 PowerShell `-Command` 參數注入與空白解析錯誤。

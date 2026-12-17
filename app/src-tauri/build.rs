@@ -16,6 +16,8 @@ fn main() {
             "get_config",
             "save_config",
             "reset_config",
+            "export_config_template",
+            "import_config_template",
             "get_api_key_status",
             "set_api_key",
             "clear_api_key",
@@ -66,6 +68,7 @@ fn main() {
             "cut_marks",
             "cut_runtime_status",
             "cut_runtime_install",
+            "cut_runtime_install_from_file",
             "cut_notify",
         ])),
     )

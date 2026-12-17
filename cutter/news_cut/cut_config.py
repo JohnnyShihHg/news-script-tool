@@ -166,6 +166,7 @@ ENV_KEYS = {
     "bar_png": "NEWS_CUT_BAR",
     "tape_dir": "NEWS_CUT_TAPES",
     "rundown_url": "NEWS_CUT_RUNDOWN_URL",
+    "deliver_root": "NEWS_CUT_DELIVER",
 }
 
 

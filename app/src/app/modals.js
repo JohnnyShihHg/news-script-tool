@@ -425,6 +425,8 @@ ${sec("sources", "帳號與來源", `
 ${sec("write", "寫入與比對", `
               ${check("inews.auto_write", s.auto_write, "全自動寫入協作文件（不勾＝等你按「確認寫入」）")}
               ${check("inews.observe_only", s.observe_only, "僅刷新比對、不寫入（別台寫入、本機剪輯用：只抓 iNEWS 並比對記 [別台寫入]，不寫入、不校正時間、不產生關鍵字）")}
+              ${text("協作工具網址（留空＝內建預設網址）", "inews.collab_url", s.collab_url)}
+              <div class="muted">公司搬家或小幫手更換網域時直接貼新網址（例：<code>https://…/helper4</code>），不需重新編譯 App。</div>
               ${text("協作工具房間名稱（留空＝預設房間）", "inews.collab_room", s.collab_room)}
               <div class="muted">也可以直接從文稿上方「房間 ▾」快速切換；小幫手發起全員搬家後 App 會自動跟隨並更新這裡。</div>
               ${check("inews.auto_date_header", s.auto_date_header, "沒有今天的日期分隔線時自動補上")}
@@ -508,13 +510,26 @@ ${sec("cut", "剪輯", `
               ${text("2B 帶長掃描資料夾", "cut.tape_dir", config.cut.tape_dir)}
               ${text("rundown XML 網址（{d}＝YYYYMMDD）", "cut.rundown_url", config.cut.rundown_url)}
               ${text("BAR 圖（png）", "cut.bar_png", config.cut.bar_png)}
-              <div class="muted">新電腦要先填這四個；這台的 config.json 已經有，可以留空。</div>
+              ${text("成品上傳搬移資料夾（空白＝不自動搬移）", "cut.deliver_root", config.cut.deliver_root)}
+              <div class="muted">新電腦要先填這些位址；這台的 config.json 已經有，可以留空。填了成品上傳搬移資料夾後，按「確認沒問題」或人工重剪會自動複製到 MMDD早播／MMDD晚播。</div>
               <h4 class="settings-sub">程式（空白＝用 App 內建的剪輯程式和下載的剪輯元件）</h4>
               ${text("剪輯程式資料夾", "cut.program_dir", config.cut.program_dir)}
               ${text("Python", "cut.python", config.cut.python)}
               ${text("ffmpeg.exe", "cut.ffmpeg", config.cut.ffmpeg)}
               ${text("預覽暫存資料夾（空白＝系統暫存的 news-cut-preview）", "cut.preview_dir", config.cut.preview_dir)}
-              <div class="muted">剪輯程式跟著 App 安裝；Python、ffmpeg 這些剪輯元件第一次在剪輯頁按「下載剪輯元件」裝到 App 自己的資料夾（不動系統）。這三個欄位填了就改用你指定的。</div>`)}
+              <div class="muted">剪輯程式跟著 App 安裝；Python、ffmpeg 這些剪輯元件第一次在剪輯頁按「啟動」會自動下載到 App 自己的資料夾（不動系統）。這幾個欄位填了就改用你指定的。</div>
+              <div class="field">
+                <div class="keywords-row"><button id="cutInstallZipBtn" type="button">從本機 .zip 離線安裝剪輯元件</button></div>
+                <div class="muted">新環境若無法連 GitHub 下載剪輯元件，可直接挑選預先保存的 <code>cutter-runtime-1.zip</code> 離線安裝。</div>
+                <div id="cutInstallZipStatus" class="muted"></div>
+              </div>`)}
+${sec("handover", "設定範本與交接", `
+              <div class="field">
+                <div class="keywords-row"><button id="exportConfigTemplateBtn" type="button">匯出設定範本（.toml）</button><button id="importConfigTemplateBtn" type="button">匯入設定範本（.toml）</button></div>
+                <div class="muted">匯出的範本包含收稿規則、節次、晚報、標點、協作網址／房間與剪輯共用位址；<strong>不含任何帳號密碼或 API Key</strong>，且會自動清除本機角色開關與單機路徑。</div>
+                <div class="muted">到新電腦匯入後，保留該機原有的角色開關與本機路徑，只需再補填 iNEWS 帳密與 Gemini API Key 即可。</div>
+                <div id="configTemplateStatus" class="muted"></div>
+              </div>`)}
 ${sec("misc", "提醒、外觀與維護", `
               <h4 class="settings-sub">審查與提示音</h4>
               ${check("inews.unknown_review", s.unknown_review, "未知樣式跳出審查視窗（寫入或略過）")}
@@ -743,6 +758,54 @@ ${sec("misc", "提醒、外觀與維護", `
       const folder = await invoke("pick_folder", { startDir: el("defaultFolderInput").value || null });
       if (folder) el("defaultFolderInput").value = folder;
     });
+    el("cutInstallZipBtn").addEventListener("click", async () => {
+      const btn = el("cutInstallZipBtn");
+      const out = el("cutInstallZipStatus");
+      btn.disabled = true;
+      out.textContent = "解壓安裝中…";
+      out.style.color = "var(--muted)";
+      try {
+        const res = await invoke("cut_runtime_install_from_file");
+        out.textContent = res ? `✅ ${res}` : "";
+      } catch (err) {
+        out.textContent = `⚠ 離線安裝失敗：${err}`;
+        out.style.color = "var(--danger)";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    el("exportConfigTemplateBtn").addEventListener("click", async () => {
+      const out = el("configTemplateStatus");
+      try {
+        const savedPath = await invoke("export_config_template");
+        if (!savedPath) return;
+        out.textContent = `✅ 已匯出至 ${savedPath}`;
+        out.style.color = "var(--ok)";
+      } catch (err) {
+        out.textContent = `⚠ 匯出失敗：${err}`;
+        out.style.color = "var(--danger)";
+      }
+    });
+    el("importConfigTemplateBtn").addEventListener("click", async () => {
+      const out = el("configTemplateStatus");
+      try {
+        const merged = await invoke("import_config_template");
+        if (!merged) return;
+        config.ui.theme = merged.ui.theme;
+        applyAppConfig(merged);
+        App.updateKeywordButton();
+        await App.syncInewsRefreshLoop("已匯入設定範本");
+        await reopenSettings();
+        const after = el("configTemplateStatus");
+        if (after) {
+          after.textContent = "✅ 已匯入設定範本（本機角色開關、單機路徑與憑證皆已保留）";
+          after.style.color = "var(--ok)";
+        }
+      } catch (err) {
+        out.textContent = `⚠ 匯入失敗：${err}`;
+        out.style.color = "var(--danger)";
+      }
+    });
 
     el("resetConfigBtn").addEventListener("click", async () => {
       const status = el("settingsStatus");
@@ -766,12 +829,20 @@ ${sec("misc", "提醒、外觀與維護", `
         await invoke("save_config", { config: updated });
         config.ui.theme = updated.ui.theme;
         const newFolder = updated.import?.default_folder ?? "";
+        const prevCollabUrl = String(S.inewsCfg.collab_url).trim();
         const prevCollabRoom = L.normalizeCollabRoom(S.inewsCfg.collab_room);
         applyAppConfig(updated);
         App.updateKeywordButton();
-        if (L.normalizeCollabRoom(S.inewsCfg.collab_room) !== prevCollabRoom) {
+        const nextCollabUrl = String(S.inewsCfg.collab_url).trim();
+        const nextCollabRoom = L.normalizeCollabRoom(S.inewsCfg.collab_room);
+        if (nextCollabUrl !== prevCollabUrl || nextCollabRoom !== prevCollabRoom) {
           S.collabRoomChangedAt = Date.now();
-          logDecision(`[協作] 設定變更協作房間 → ${L.normalizeCollabRoom(S.inewsCfg.collab_room) || L.DEFAULT_COLLAB_ROOM}`);
+          if (nextCollabUrl !== prevCollabUrl) {
+            logDecision(`[協作] 設定變更協作網址 → ${nextCollabUrl || "預設網址"}`);
+          }
+          if (nextCollabRoom !== prevCollabRoom) {
+            logDecision(`[協作] 設定變更協作房間 → ${nextCollabRoom || L.DEFAULT_COLLAB_ROOM}`);
+          }
           await App.openCollab();
         }
         await App.syncInewsRefreshLoop("設定已更新");

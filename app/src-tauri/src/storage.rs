@@ -4,6 +4,7 @@ use crate::inews;
 use crate::{lock_or_recover, require_main_window, AppState};
 use news_script_core::config::Config;
 use news_script_core::gemini;
+use tauri_plugin_dialog::DialogExt;
 
 pub(crate) const KEYRING_SERVICE: &str = "news-script-tool";
 pub(crate) const KEYRING_USER: &str = "gemini_api_key";
@@ -151,6 +152,7 @@ fn save_config_inner(state: &tauri::State<AppState>, config: Config) -> Result<(
     if config.inews.server.trim().is_empty() {
         return Err("iNEWS 伺服器不能是空白".to_string());
     }
+    crate::collab_bridge::validate_collab_url(&config.inews.collab_url)?;
     if config.inews.poll_seconds < 3 {
         return Err("iNEWS 自動刷新間隔至少 3 秒".to_string());
     }
@@ -195,6 +197,72 @@ pub fn reset_config(window: tauri::Window, state: tauri::State<AppState>) -> Res
     news_script_core::config::migrate(&mut default);
     save_config_inner(&state, default.clone())?;
     Ok(default)
+}
+
+/// 匯出團隊共用設定範本（`.toml`）：不含帳密，並自動清除本機角色開關與單機路徑。
+#[tauri::command]
+pub async fn export_config_template(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    require_main_window(&window)?;
+    let content = {
+        let cfg = lock_or_recover(&state.config);
+        news_script_core::config::export_template_toml(&cfg).map_err(|e| e.to_string())?
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_file_name("news-script-tool-settings.toml")
+        .add_filter("TOML 設定範本", &["toml"])
+        .save_file(move |path| {
+            let _ = tx.send(path);
+        });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??;
+    let Some(p) = picked else {
+        return Ok(None);
+    };
+    let path_buf = p.into_path().map_err(|e| e.to_string())?;
+    atomic_write(&path_buf, &content)?;
+    let shown = path_buf.display().to_string();
+    log_decision(&format!("[設定] 已匯出設定範本：{shown}"));
+    Ok(Some(shown))
+}
+
+/// 匯入團隊共用設定範本（`.toml`）：合併共用規則，保留本機角色開關、單機路徑與現有憑證。
+#[tauri::command]
+pub async fn import_config_template(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<Config>, String> {
+    require_main_window(&window)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .add_filter("TOML 設定範本", &["toml"])
+        .pick_file(move |path| {
+            let _ = tx.send(path);
+        });
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??;
+    let Some(p) = picked else {
+        return Ok(None);
+    };
+    let path_buf = p.into_path().map_err(|e| e.to_string())?;
+    let raw = std::fs::read_to_string(&path_buf)
+        .map_err(|e| format!("讀不到設定範本 {}：{e}", path_buf.display()))?;
+    let imported = news_script_core::config::load_from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("設定範本格式錯誤（未套用任何變更）：{e}"))?;
+    let current = lock_or_recover(&state.config).clone();
+    let merged = news_script_core::config::merge_imported_template(&current, &imported);
+    save_config_inner(&state, merged.clone())?;
+    log_decision(&format!("[設定] 已匯入設定範本：{}", path_buf.display()));
+    Ok(Some(merged))
 }
 
 /// 寫入進度跨輪存檔（`write-session.json`），內容由前端決定。

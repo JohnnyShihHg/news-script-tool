@@ -71,6 +71,72 @@ pub fn save_to_path(cfg: &Config, path: &std::path::Path) -> std::io::Result<()>
     std::fs::rename(&tmp, path)
 }
 
+/// 產出可分享給其他電腦的設定範本：
+/// 保留所有共用規則、節次、晚報、標點、協作網址／房間與剪輯共用位址；
+/// 清除本機角色開關與單機路徑（帳密與 API Key 存於 OS 憑證管理員，本來就不在 `Config` 內）。
+pub fn export_template(cfg: &Config) -> Config {
+    let defaults = Config::default();
+    let mut out = cfg.clone();
+    out.inews.auto_write = false;
+    out.inews.observe_only = false;
+    out.ui.open_collab_on_start = false;
+    out.ui.auto_refresh_on_start = false;
+    out.import.default_folder = String::new();
+    out.cut.enabled = false;
+    out.cut.root = defaults.cut.root;
+    out.cut.program_dir = String::new();
+    out.cut.python = String::new();
+    out.cut.ffmpeg = String::new();
+    out.cut.preview_dir = String::new();
+    out
+}
+
+/// 產出含交接說明註解的設定範本 TOML 字串。
+pub fn export_template_toml(cfg: &Config) -> Result<String, toml::ser::Error> {
+    let body = toml::to_string_pretty(&export_template(cfg))?;
+    Ok(format!(
+        "# 新聞文稿整理工具 — 團隊共用設定範本\n\
+         # 說明：不含任何帳號密碼或 API Key，且已自動清除本機角色開關與單機路徑。\n\
+         # 到新電腦的「設定 → 設定範本與交接 → 匯入設定範本」選擇此檔即可套用；\n\
+         # 匯入後只需另填 iNEWS 帳號密碼、Gemini API Key，並決定本機角色開關即可。\n\n\
+         {body}"
+    ))
+}
+
+/// 將匯入的設定範本合併到本機目前設定：
+/// 套用所有共用規則（先跑 `migrate` 補齊新版預設項），保留本機角色開關與單機路徑；
+/// 剪輯共用位址僅在範本非空白時覆寫，避免匯入純文稿範本時清掉本機既有剪輯位址。
+pub fn merge_imported_template(current: &Config, imported: &Config) -> Config {
+    let mut merged = imported.clone();
+    migrate(&mut merged);
+
+    merged.inews.auto_write = current.inews.auto_write;
+    merged.inews.observe_only = current.inews.observe_only;
+    merged.ui.open_collab_on_start = current.ui.open_collab_on_start;
+    merged.ui.auto_refresh_on_start = current.ui.auto_refresh_on_start;
+    merged.import.default_folder = current.import.default_folder.clone();
+
+    merged.cut.enabled = current.cut.enabled;
+    merged.cut.root = current.cut.root.clone();
+    merged.cut.program_dir = current.cut.program_dir.clone();
+    merged.cut.python = current.cut.python.clone();
+    merged.cut.ffmpeg = current.cut.ffmpeg.clone();
+    merged.cut.preview_dir = current.cut.preview_dir.clone();
+
+    for (dst, cur) in [
+        (&mut merged.cut.recording_root, &current.cut.recording_root),
+        (&mut merged.cut.tape_dir, &current.cut.tape_dir),
+        (&mut merged.cut.rundown_url, &current.cut.rundown_url),
+        (&mut merged.cut.bar_png, &current.cut.bar_png),
+        (&mut merged.cut.deliver_root, &current.cut.deliver_root),
+    ] {
+        if dst.trim().is_empty() && !cur.trim().is_empty() {
+            *dst = cur.clone();
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/config.rs"]
 mod tests;
