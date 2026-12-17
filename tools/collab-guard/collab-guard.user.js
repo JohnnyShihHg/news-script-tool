@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      1.9.0
+// @version      1.9.1
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去。只讀不改文件內容。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -28,6 +28,8 @@
   const CONFIG = {
     pushEverySeconds: 10,      // 多久補送一次
     highlightMinGapMs: 800,    // 重複行螢光最快多久重畫一次（被跳過的到時間一定補畫）
+    highlightTypingDeferMs: 500, // 正在連續打字時，螢光重畫延後到停手一下再跑（1.9.1，最久仍不超過 2.5 秒）
+    scrollUiMinGapMs: 120,     // 捲動時大綱高亮／行動作列最多每幾毫秒算一次（1.9.1，首幀立即、停捲一定補齊）
     disableSpellcheck: true,   // 關掉編輯區的拼字檢查紅色波浪線
     scrollGuardMs: 1200,       // 使用者停止捲動後多久內的程式捲動視為「被拉走」
     scrollGuardMinJumpPx: 80,  // 跳超過這個距離才攔
@@ -65,7 +67,7 @@
   // 1.6.0：syncedAt＝最後一次看到頁面寫「已同步」（而且沒有收不到別人內容）的時間，
   // pushedAt＝最後一次推送成功的時間（毫秒）。App 用來判斷自己寫的稿有沒有真的推上伺服器：
   // 推上去之後才從文件消失的，是有人刪掉的，不再自動重寫（使用者 11/28 決定）。
-  const publicState = { version: "1.9.0", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "1.9.1", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -161,6 +163,64 @@
     return 0;
   }
 
+  // 1.9.1：識別協作工具的分塊上傳（chunk.uploadId／kind／index／total），把同一組 50 幾塊的快照合併成
+  // 1 筆紀錄，避免每傳一塊 240KB 就掃整份 editor.textContent、寫一次 localStorage 又洗版 console。
+  function parseChunkMeta(body) {
+    if (typeof body !== "string" || !body.includes('"uploadId"')) return null;
+    const probe = body.length > 1024 ? `${body.slice(0, 600)} ${body.slice(-400)}` : body;
+    const id = probe.match(/"uploadId"\s*:\s*"([^"]+)"/)?.[1];
+    if (!id) return null;
+    const kind = probe.match(/"kind"\s*:\s*"([^"]+)"/)?.[1] || "";
+    const index = Number(probe.match(/"index"\s*:\s*(\d+)/)?.[1]);
+    const total = Number(probe.match(/"total"\s*:\s*(\d+)/)?.[1]);
+    return {
+      uploadId: id,
+      kind,
+      index: Number.isFinite(index) ? index : null,
+      total: Number.isFinite(total) ? total : null,
+    };
+  }
+
+  const chunkUploads = new Map();
+  function recordBigPush(body, size) {
+    const lagging = stale.gapConfirmed || stale.count > 0 || (CONFIG.coldBackfill && !publicState.coldBackfillDone);
+    const meta = parseChunkMeta(body);
+    if (meta && meta.total && meta.total > 1) {
+      let acc = chunkUploads.get(meta.uploadId);
+      if (!acc) {
+        acc = { size: 0, chunks: 0, total: meta.total, kind: meta.kind, lagging: false };
+        chunkUploads.set(meta.uploadId, acc);
+        if (chunkUploads.size > 20) chunkUploads.delete(chunkUploads.keys().next().value);
+      }
+      acc.size += size;
+      acc.chunks += 1;
+      if (lagging) acc.lagging = true;
+      const done = (meta.index !== null && meta.index + 1 >= meta.total) || acc.chunks >= meta.total;
+      if (!done) {
+        if (lagging && acc.chunks === 1) {
+          console.warn(`[守門員] 落後分頁正在分塊上傳（${meta.kind || "chunk"}，共 ${meta.total} 塊）`);
+        }
+        return;
+      }
+      chunkUploads.delete(meta.uploadId);
+      console.info(
+        `[守門員] 大筆上傳 ${acc.size} 字（${acc.kind || "分塊"}，分 ${acc.chunks} 塊）` +
+        `${acc.lagging ? "（這一頁正在收不到別人的內容）" : ""}`,
+      );
+      pushLog(BIG_PUSH_LOG_KEY, {
+        size: acc.size,
+        chunks: acc.chunks,
+        kind: acc.kind || undefined,
+        lagging: acc.lagging,
+        hidden: document.hidden,
+        ...editorShape(),
+      });
+      return;
+    }
+    console.info(`[守門員] 大筆上傳 ${size} 字${lagging ? "（這一頁正在收不到別人的內容）" : ""}`);
+    pushLog(BIG_PUSH_LOG_KEY, { size, lagging, hidden: document.hidden, ...editorShape() });
+  }
+
   // ---- 1. 推送看門狗 ----------------------------------------------------
   //
   // 補送的是「伺服器還缺的部分」，沒缺就什麼都不送，所以多戳沒有副作用。
@@ -247,15 +307,33 @@
     window.addEventListener(type, () => { cold.typed = true; }, true);
   }
 
-  // 頁面的狀態文字沒有固定 id，用文字特徵找：那幾種寫法是 deriveSyncStatus 固定產出的。
+  // 1.9.1：優先讀協作工具固定的狀態節點 id（#syncStatusBadgeText／#statusText），其次沿用上次掃到的
+  // 節點快取；只有在找不到或節點被換掉時才退回全頁掃描，避免每秒對幾千段文章跑 querySelectorAll。
+  const STATUS_TEXT_PREFIXES = ["已同步", "同步中", "待同步", LOADING_TEXT, "連線中", "離線"];
+  const STATUS_ELEMENT_IDS = ["syncStatusBadgeText", "statusText"];
+  let cachedStatusNode = null;
+  function matchStatusText(node) {
+    if (!node || !node.isConnected || (node.children && node.children.length)) return "";
+    const t = (node.textContent || "").trim();
+    return STATUS_TEXT_PREFIXES.some((x) => t.startsWith(x)) ? t : "";
+  }
   function findStatusText() {
-    const texts = ["已同步", "同步中", "待同步", LOADING_TEXT, "連線中", "離線"];
+    for (const id of STATUS_ELEMENT_IDS) {
+      const hit = matchStatusText(document.getElementById(id));
+      if (hit) return hit;
+    }
+    const cachedHit = matchStatusText(cachedStatusNode);
+    if (cachedHit) return cachedHit;
+    cachedStatusNode = null;
     const nodes = document.querySelectorAll("span, div, small, p");
     for (const n of nodes) {
       // 狀態文字在編輯器外面；文件內容裡剛好有「離線」之類的字不算。
       if (n.children.length || (n.closest && n.closest(".ql-editor"))) continue;
       const t = (n.textContent || "").trim();
-      if (texts.some((x) => t.startsWith(x))) return t;
+      if (STATUS_TEXT_PREFIXES.some((x) => t.startsWith(x))) {
+        cachedStatusNode = n;
+        return t;
+      }
     }
     return "";
   }
@@ -461,16 +539,18 @@
     // 排到文件中間，要讓你知道（使用者 11/11 決定）。
     const typingWhileStalled = receiveStalled && Date.now() - state.lastUserInputAt < 30_000;
     alertFrame.style.display = (stuck && CONFIG.showAlertFrame) || typingWhileStalled ? "block" : "none";
-    hud.innerHTML =
-      `<b>守門員</b>　${pageStatus || "（讀不到狀態）"}<br>` +
-      `上次推送 ${ago(state.lastPushAt)}・上次收取 ${ago(state.lastPullAt)}` +
-      (cold.seconds !== null ? `<br>開頁讀取 ${cold.seconds} 秒${cold.reloadedBefore ? "（自動重整後）" : ""}` : "") +
-      (cacheInfo.summary ? `<br>${cacheInfo.summary}` : "") +
-      (state.blockedScrolls ? `<br>已擋下 ${state.blockedScrolls} 次捲動跳動` : "") +
-      (state.lastError ? `<br><span style="color:#991b1b">${state.lastError}</span>` : "") +
-      (receiveStalled ? `<br><span style="color:#991b1b">收不到別人的內容：${stale.reason}</span>` : "") +
-      (backfill.lastDoneAt ? `<br>上次背景補讀 ${ago(backfill.lastDoneAt)}（共 ${backfill.count} 次）` : "") +
-      (stuck && state.stuckSince ? `<br><span style="color:#991b1b">已卡住 ${ago(state.stuckSince)}</span>` : "");
+    if (CONFIG.showHud) {
+      hud.innerHTML =
+        `<b>守門員</b>　${pageStatus || "（讀不到狀態）"}<br>` +
+        `上次推送 ${ago(state.lastPushAt)}・上次收取 ${ago(state.lastPullAt)}` +
+        (cold.seconds !== null ? `<br>開頁讀取 ${cold.seconds} 秒${cold.reloadedBefore ? "（自動重整後）" : ""}` : "") +
+        (cacheInfo.summary ? `<br>${cacheInfo.summary}` : "") +
+        (state.blockedScrolls ? `<br>已擋下 ${state.blockedScrolls} 次捲動跳動` : "") +
+        (state.lastError ? `<br><span style="color:#991b1b">${state.lastError}</span>` : "") +
+        (receiveStalled ? `<br><span style="color:#991b1b">收不到別人的內容：${stale.reason}</span>` : "") +
+        (backfill.lastDoneAt ? `<br>上次背景補讀 ${ago(backfill.lastDoneAt)}（共 ${backfill.count} 次）` : "") +
+        (stuck && state.stuckSince ? `<br><span style="color:#991b1b">已卡住 ${ago(state.stuckSince)}</span>` : "");
+    }
 
     if (
       CONFIG.autoReloadAfterStuckSeconds > 0 &&
@@ -529,7 +609,18 @@
       const nextInit = { ...(init || {}), cache: "no-store" };
       callArgs = isReqObj ? [new Request(nextUrl, input), nextInit] : [nextUrl, nextInit];
     }
-    return originalFetch.apply(this, callArgs).then(
+    // 1.9.1：補讀回應（after=0）動輒 10 MB，只輕量檢查 updates 與 hasMore，避免重複 JSON.parse 整份快照。
+    const parseSyncBody = (res, lightweight) => {
+      if (!lightweight) return res.clone().json();
+      return res.clone().text().then((txt) => {
+        if (txt.length < 50_000) return JSON.parse(txt);
+        const edge = `${txt.slice(0, 4096)}\n${txt.slice(-4096)}`;
+        const hasUpdates = /"updates"\s*:\s*\[[^\]]*\{/.test(edge);
+        const hasMore = /"hasMore"\s*:\s*true\b/.test(edge);
+        return { updates: hasUpdates ? [{}] : [], hasMore };
+      });
+    };
+    return originalFetch.apply(window, callArgs).then(
       (res) => {
         if (isSync) {
           if (res.ok) {
@@ -537,19 +628,20 @@
               state.lastPushAt = Date.now();
               publicState.pushedAt = state.lastPushAt;
               const size = bodySize(init?.body);
-              if (size >= BIG_PUSH_CHARS) {
-                const lagging = stale.gapConfirmed || stale.count > 0 || (CONFIG.coldBackfill && !publicState.coldBackfillDone);
-                console.info(`[守門員] 大筆上傳 ${size} 字${lagging ? "（這一頁正在收不到別人的內容）" : ""}`);
-                pushLog(BIG_PUSH_LOG_KEY, { size, lagging, hidden: document.hidden, ...editorShape() });
-              }
+              if (size >= BIG_PUSH_CHARS) recordBigPush(init?.body, size);
             }
             else {
               state.lastPullAt = Date.now();
-              // 另外讀一份副本看收到什麼；頁面自己讀的那份不受影響。
-              res.clone().json().then((p) => noteIncoming(p, url, turn)).catch(() => {
-                if (isBackfill) finishBackfill(false, turn);
-                else if (backfill.drainingTurn) finishBackfill(false, backfill.drainingTurn);
-              });
+              const isColdSnapshotRead = !isBackfill && !backfill.drainingTurn && /[?&]after=0(?:&|$)/.test(url);
+              if (!isColdSnapshotRead) {
+                // 另外讀一份副本看收到什麼；頁面自己讀的那份不受影響。
+                parseSyncBody(res, isBackfill || Boolean(backfill.drainingTurn))
+                  .then((p) => noteIncoming(p, url, turn))
+                  .catch(() => {
+                    if (isBackfill) finishBackfill(false, turn);
+                    else if (backfill.drainingTurn) finishBackfill(false, backfill.drainingTurn);
+                  });
+              }
             }
             state.lastError = "";
           } else {
@@ -874,26 +966,87 @@
   // 失效（變成沒效果，不會壞）。
   const originalRaf = window.requestAnimationFrame;
   let highlightTrailing = 0;
+  let highlightDeferredCallback = null;
+  // 1.9.1：捲動時 syncActiveOutlineItem／updateLineCopyButton 每幀都會量 getBoundingClientRect，
+  // 改為前緣立即執行＋連發節流（scrollUiMinGapMs）＋尾緣補齊，捲動大幅省下排版運算且點擊零延遲。
+  const scrollUiThrottle = {
+    syncActiveOutlineItem: { lastAt: 0, timer: 0, cb: null },
+    updateLineCopyButton: { lastAt: 0, timer: 0, cb: null },
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && highlightDeferredCallback) {
+      const cb = highlightDeferredCallback;
+      highlightDeferredCallback = null;
+      window.requestAnimationFrame(cb);
+    }
+  });
   window.requestAnimationFrame = function (callback) {
-    if (callback && callback.name === "renderDuplicateLineHighlights") {
+    const name = callback && callback.name;
+    if (name === "renderDuplicateLineHighlights") {
+      if (document.hidden) {
+        highlightDeferredCallback = callback;
+        return originalRaf.call(window, function skippedHidden() {});
+      }
       const now = Date.now();
       const since = now - state.lastHighlightAt;
-      if (since < CONFIG.highlightMinGapMs) {
+      const typingSince = now - state.lastUserInputAt;
+      const typingDefer =
+        CONFIG.highlightTypingDeferMs > 0 &&
+        state.lastUserInputAt > 0 &&
+        typingSince < CONFIG.highlightTypingDeferMs &&
+        since < 2500;
+      const waitMs = Math.max(
+        since < CONFIG.highlightMinGapMs ? CONFIG.highlightMinGapMs - since : 0,
+        typingDefer ? CONFIG.highlightTypingDeferMs - typingSince : 0,
+      );
+      if (waitMs > 0) {
+        highlightDeferredCallback = callback;
         if (!highlightTrailing) {
           highlightTrailing = setTimeout(() => {
             highlightTrailing = 0;
-            window.requestAnimationFrame(callback);
-          }, CONFIG.highlightMinGapMs - since);
+            const cb = highlightDeferredCallback;
+            highlightDeferredCallback = null;
+            if (cb) window.requestAnimationFrame(cb);
+          }, waitMs);
         }
         return originalRaf.call(window, function skipped() {
           /* 這一輪跳過，間隔到了由上面的計時器補畫 */
         });
       }
+      if (highlightTrailing) {
+        clearTimeout(highlightTrailing);
+        highlightTrailing = 0;
+      }
+      highlightDeferredCallback = null;
       state.lastHighlightAt = now;
       return originalRaf.call(window, function renderDuplicateLineHighlights(ts) {
         callback(ts);
         anchorHighlightMarks();
       });
+    }
+    if (CONFIG.scrollUiMinGapMs > 0 && name && Object.prototype.hasOwnProperty.call(scrollUiThrottle, name)) {
+      if (document.hidden) return originalRaf.call(window, function skippedHiddenUi() {});
+      const slot = scrollUiThrottle[name];
+      const now = Date.now();
+      const since = now - slot.lastAt;
+      if (since < CONFIG.scrollUiMinGapMs) {
+        slot.cb = callback;
+        if (!slot.timer) {
+          slot.timer = setTimeout(() => {
+            slot.timer = 0;
+            const cb = slot.cb;
+            slot.cb = null;
+            if (cb && !document.hidden) {
+              slot.lastAt = Date.now();
+              originalRaf.call(window, cb);
+            }
+          }, CONFIG.scrollUiMinGapMs - since);
+        }
+        return originalRaf.call(window, function skippedScrollUi() {});
+      }
+      slot.lastAt = now;
+      slot.cb = null;
+      return originalRaf.call(window, callback);
     }
     return originalRaf.apply(window, arguments);
   };
@@ -920,28 +1073,39 @@
       if (!marks.length) return;
       const pageTop = page.getBoundingClientRect().top;
       const blocks = Array.from(editor.children);
-      const tops = blocks.map((b) => {
-        const r = b.getBoundingClientRect();
-        return [r.top - pageTop, r.bottom - pageTop];
-      });
+      // 1.9.1：改為二分搜尋時按需量測 getBoundingClientRect，只量 log2(N) 個段落而非全文幾千段。
+      const rangeCache = new Array(blocks.length);
+      const blockRange = (idx) => {
+        let pair = rangeCache[idx];
+        if (!pair) {
+          const r = blocks[idx].getBoundingClientRect();
+          pair = [r.top - pageTop, r.bottom - pageTop];
+          rangeCache[idx] = pair;
+        }
+        return pair;
+      };
       for (const mark of marks) {
         const top = parseFloat(mark.style.top);
         if (!Number.isFinite(top)) continue;
         // 色條畫在文字底部往上 10px，用它中間那點找所屬的行（二分搜尋，行是由上往下排的）。
         const y = top + 4;
         let lo = 0;
-        let hi = tops.length - 1;
+        let hi = blocks.length - 1;
         let found = -1;
         while (lo <= hi) {
           const mid = (lo + hi) >> 1;
-          if (y < tops[mid][0]) hi = mid - 1;
-          else if (y >= tops[mid][1]) lo = mid + 1;
+          const [topY, botY] = blockRange(mid);
+          if (y < topY) hi = mid - 1;
+          else if (y >= botY) lo = mid + 1;
           else {
             found = mid;
             break;
           }
         }
-        if (found >= 0) anchoredMarks.push({ mark, block: blocks[found], offset: top - tops[found][0] });
+        if (found >= 0) {
+          const [topY] = blockRange(found);
+          anchoredMarks.push({ mark, block: blocks[found], offset: top - topY, lastTop: Math.round(top), hidden: false });
+        }
       }
     } catch (e) {
       anchoredMarks = []; // 出錯就退回原本的行為
@@ -958,14 +1122,25 @@
         const page = document.querySelector(".doc-page");
         if (!page) return;
         const pageTop = page.getBoundingClientRect().top;
+        // 1.9.1：兩段式讀寫（Batch Read → Batch Write），避免迴圈內交錯讀座標與寫 style.top 造成連鎖重排。
+        const toHide = [];
+        const toMove = [];
         for (const a of anchoredMarks) {
           if (!a.block.isConnected) {
-            a.mark.style.visibility = "hidden";
+            if (!a.hidden) {
+              a.hidden = true;
+              toHide.push(a.mark);
+            }
             continue;
           }
           const want = Math.round(a.block.getBoundingClientRect().top - pageTop + a.offset);
-          if (parseFloat(a.mark.style.top) !== want) a.mark.style.top = `${want}px`;
+          if (a.lastTop !== want) {
+            a.lastTop = want;
+            toMove.push([a.mark, want]);
+          }
         }
+        for (const mark of toHide) mark.style.visibility = "hidden";
+        for (const [mark, want] of toMove) mark.style.top = `${want}px`;
       } catch (e) {
         /* 跟不上就等下一次重畫 */
       }

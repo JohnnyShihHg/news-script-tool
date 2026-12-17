@@ -99,6 +99,15 @@
       await wait(150);
       checks.push([marks()[0]?.style.visibility === "hidden", "刪掉的那行色條藏起來"]);
       checks.push([document.querySelector(".ql-editor").spellcheck === false, "關掉拼字檢查"]);
+      // 1.9.1：捲動時 syncActiveOutlineItem／updateLineCopyButton 連發節流（前緣立即＋尾緣補齊）。
+      let scrollUiRuns = 0;
+      function syncActiveOutlineItem() { scrollUiRuns += 1; }
+      for (let i = 0; i < 6; i += 1) {
+        requestAnimationFrame(syncActiveOutlineItem);
+        await wait(15);
+      }
+      await wait(220);
+      checks.push([scrollUiRuns === 2, `捲動 UI 連發 6 次節流成首尾 2 次（實際 ${scrollUiRuns}）`]);
       const bad = checks.filter(([ok]) => !ok).map(([, what]) => what);
       show(bad.length ? `FAIL highlight：${bad.join("、")}` : "PASS highlight");
     })().catch((e) => show(`FAIL highlight：例外 ${e}`));

@@ -101,6 +101,13 @@
       window.__pushedOnce = true;
       await window.fetch("/api/sync", { method: "POST", body: "B".repeat(30_000) });
       await window.fetch("/api/sync", { method: "POST", body: "small" });
+      for (let i = 0; i < 3; i += 1) {
+        const chunkBody = JSON.stringify({
+          room: "x",
+          chunk: { uploadId: "snapshot-test-1", kind: "snapshot", index: i, total: 3, data: "C".repeat(25_000) },
+        });
+        await window.fetch("/api/sync", { method: "POST", body: chunkBody });
+      }
     }
     const url = `/api/sync?room=x&after=${cursor}`;
     const res = await window.fetch(url, {});
@@ -181,10 +188,13 @@
       },
       bigpush: () => {
         const big = readLog("collabGuardBigPushes");
+        const single = big.find((b) => !b.chunks);
+        const chunked = big.find((b) => b.chunks === 3);
         return [
-          [window.__posts >= 2, "頁面有上傳"],
-          [big.length === 1 && big[0].size === 30000, `只記大筆上傳（${big.map((b) => b.size).join("、")}）`],
-          [big.length === 1 && big[0].lagging === false && big[0].lines >= 1, "記了當時有沒有落後、行數"],
+          [window.__posts >= 5, "頁面有上傳（含單筆與 3 塊快照）"],
+          [big.length === 2, `單筆大上傳 1 筆＋3 塊快照合併為 1 筆（實際共 ${big.length} 筆）`],
+          [!!single && single.size === 30000 && single.lagging === false && single.lines >= 1, "單筆大上傳記了大小、落後狀態與行數"],
+          [!!chunked && chunked.kind === "snapshot" && chunked.size >= 75000, `分塊快照合併成 1 筆（${chunked ? `${chunked.chunks}塊/${chunked.size}字` : "無"}）`],
           [backfills().length === 0, "不補讀"],
         ];
       },
