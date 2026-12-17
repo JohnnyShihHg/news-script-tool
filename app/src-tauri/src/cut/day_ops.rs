@@ -1,0 +1,333 @@
+//! 剪輯頁當日狀態讀取、人工確認、重剪需求與開資料夾。
+
+use super::media::FRAME;
+use super::{computer_name, cut_root, inside_root, read_json, read_json_object, safe_file_stem, valid_day};
+use crate::{require_main_window, AppState};
+use std::path::{Path, PathBuf};
+
+pub(super) fn load_day(root: &Path, day: &str) -> Result<serde_json::Value, String> {
+    if !root.is_dir() {
+        return Err(format!("找不到自動剪輯資料夾：{}", root.display()));
+    }
+    let state_path = root.join("state").join(format!("{day}.json"));
+    let state = if state_path.exists() {
+        read_json(&state_path)?
+    } else {
+        serde_json::Value::Null
+    };
+    let mut reviews = serde_json::Map::new();
+    let dir = root.join("review").join(day);
+    if dir.is_dir() {
+        for entry in
+            std::fs::read_dir(&dir).map_err(|e| format!("讀不到 {}：{e}", dir.display()))?
+        {
+            let p = entry.map_err(|e| e.to_string())?.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(v) = read_json(&p) {
+                if let Some(slug) = v.get("slug").and_then(|s| s.as_str()) {
+                    reviews.insert(slug.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    let (pending, results) = load_requests(root, day);
+    let delivered_dir = root.join("delivered");
+    let delivered = read_json_object(&delivered_dir.join(format!("{day}.json")))
+        .unwrap_or_else(|| serde_json::json!({}));
+    let delivering = read_json_object(&delivered_dir.join("active.json"))
+        .unwrap_or(serde_json::Value::Null);
+    let deliver_enabled = read_json(&root.join("config.json"))
+        .ok()
+        .and_then(|v| v.get("deliver_root").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()))
+        .unwrap_or(false);
+    Ok(serde_json::json!({
+        "root": root.display().to_string(), "state": state, "reviews": reviews,
+        "pending": pending, "results": results,
+        "delivered": delivered, "delivering": delivering, "deliver_enabled": deliver_enabled,
+    }))
+}
+
+/// verdict 是空字串 = 撤回人工確認（刪掉那個檔）。
+pub(super) fn save_review(
+    root: &Path,
+    day: &str,
+    slug: &str,
+    verdict: &str,
+    by: &str,
+    at: &str,
+) -> Result<(), String> {
+    if !matches!(verdict, "對" | "重剪" | "") {
+        return Err(format!("不認得的確認結果：{verdict}"));
+    }
+    if slug.trim().is_empty() {
+        return Err("slug 是空的".into());
+    }
+    let dir = root.join("review").join(day);
+    let path = dir.join(format!("{}.json", safe_file_stem(slug)));
+    if verdict.is_empty() {
+        let res = match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("刪不掉 {}：{e}", path.display())),
+        };
+        if res.is_ok() {
+            wake_deliver(root);
+        }
+        return res;
+    }
+    let body = serde_json::json!({ "slug": slug, "verdict": verdict, "by": by, "at": at });
+    let json = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
+    crate::atomic_write(&path, &json)?;
+    wake_deliver(root);
+    Ok(())
+}
+
+/// 通知背景自動剪輯程式提早醒來處理剛變更的審查／搬移（不擋主流程）。
+fn wake_deliver(root: &Path) {
+    let dir = root.join("delivered");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join(".wake"), "1");
+    }
+}
+
+#[tauri::command]
+pub fn cut_load_day(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    day: String,
+) -> Result<serde_json::Value, String> {
+    require_main_window(&window)?;
+    load_day(&cut_root(&state), valid_day(&day)?)
+}
+
+#[tauri::command]
+pub fn cut_save_review(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    day: String,
+    slug: String,
+    verdict: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let by = computer_name();
+    let at = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    save_review(
+        &cut_root(&state),
+        valid_day(&day)?,
+        &slug,
+        &verdict,
+        &by,
+        &at,
+    )
+}
+
+/// 目標存在且在 root 內則直接選取；指向 root 外部則拒絕；未產出或已搬走時退回最近父資料夾或 root。
+pub(super) fn resolve_reveal_target(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return inside_root(root, root);
+    }
+    let req = Path::new(trimmed);
+    if req.exists() {
+        return inside_root(root, req);
+    }
+    let mut cur = req.parent();
+    while let Some(dir) = cur {
+        if dir.exists() {
+            if let Ok(p) = inside_root(root, dir) {
+                return Ok(p);
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    inside_root(root, root)
+}
+
+/// `/select,` 必須留在引號外並只包路徑（`/select,"E:\...\a b.mp4"`），否則 explorer 遇空白／逗號不認得。
+pub(super) fn explorer_reveal_arg(shown: &str, is_file: bool) -> String {
+    let clean = shown.replace('"', "").replace('/', "\\");
+    if is_file {
+        format!("/select,\"{clean}\"")
+    } else {
+        format!("\"{clean}\"")
+    }
+}
+
+#[tauri::command]
+pub fn cut_reveal(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    require_main_window(&window)?;
+    let root = cut_root(&state);
+    let p = resolve_reveal_target(&root, &path)?;
+    // canonicalize 在 Windows 會加 \\?\ 前綴，explorer 不認得；沿用 cutter::plain_path 還原。
+    let shown = crate::cutter::plain_path(p.clone()).display().to_string();
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(explorer_reveal_arg(&shown, p.is_file()));
+    }
+    #[cfg(not(windows))]
+    {
+        if p.is_file() {
+            cmd.arg(format!("/select,{shown}"));
+        } else {
+            cmd.arg(shown);
+        }
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("開啟資料夾失敗：{e}"))
+}
+
+/// 讀取 `requests\YYYYMMDD\` 待處理清單與 `done\` 各 slug 最新結果，供重開 App 接續。
+pub(super) fn load_requests(
+    root: &Path,
+    day: &str,
+) -> (
+    Vec<serde_json::Value>,
+    serde_json::Map<String, serde_json::Value>,
+) {
+    let dir = root.join("requests").join(day);
+    let mut pending = Vec::new();
+    let mut results = serde_json::Map::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (pending, results);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !name.ends_with(".json")
+            || name.ends_with(".wait.json")
+            || name.ends_with(".result.json")
+        {
+            continue;
+        }
+        let Ok(mut v) = read_json(&p) else { continue };
+        let wait = p.with_file_name(name.replace(".json", ".wait.json"));
+        if let (Some(o), Ok(w)) = (v.as_object_mut(), read_json(&wait)) {
+            o.insert(
+                "waiting".into(),
+                w.get("waiting").cloned().unwrap_or_default(),
+            );
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.insert("file".into(), name.into());
+        }
+        pending.push(v);
+    }
+    let Ok(done) = std::fs::read_dir(dir.join("done")) else {
+        return (pending, results);
+    };
+    for entry in done.flatten() {
+        let p = entry.path();
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let Some(stem) = name.strip_suffix(".result.json") else {
+            continue;
+        };
+        let (Ok(result), Ok(req)) = (
+            read_json(&p),
+            read_json(&p.with_file_name(format!("{stem}.json"))),
+        ) else {
+            continue;
+        };
+        let Some(slug) = req.get("slug").and_then(|s| s.as_str()).map(str::to_string) else {
+            continue;
+        };
+        let at = req
+            .get("at")
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let newer = results
+            .get(&slug)
+            .and_then(|old| {
+                old.get("request")?
+                    .get("at")?
+                    .as_str()
+                    .map(|a| a < at.as_str())
+            })
+            .unwrap_or(true);
+        if newer {
+            results.insert(
+                slug,
+                serde_json::json!({ "file": name, "request": req, "result": result }),
+            );
+        }
+    }
+    (pending, results)
+}
+
+/// 誰、什麼時候送的：`at` 給人看，`stamp` 進檔名（同一則送兩次也不會撞名）。
+pub(super) struct Sender {
+    pub(super) by: String,
+    pub(super) at: String,
+    pub(super) stamp: String,
+}
+
+pub(super) fn write_request(
+    root: &Path,
+    day: &str,
+    slug: &str,
+    start: f64,
+    frames: u32,
+    who: &Sender,
+) -> Result<String, String> {
+    if slug.trim().is_empty() {
+        return Err("slug 是空的".into());
+    }
+    if !start.is_finite() || !(90..=26_973).contains(&frames) {
+        return Err(format!("起點或格數不合理（{frames} 格）"));
+    }
+    let end = start + f64::from(frames) * FRAME;
+    let dir = root.join("requests").join(day);
+    let name = format!("{}__{}.json", safe_file_stem(slug), who.stamp);
+    let path = dir.join(&name);
+    let body = serde_json::json!({
+        "slug": slug, "start": (start * 1e6).round() / 1e6, "frames": frames, "end": (end * 1e3).round() / 1e3,
+        "by": who.by, "at": who.at, "note": "",
+    });
+    let json = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
+    crate::atomic_write(&path, &json)?;
+    Ok(name)
+}
+
+#[tauri::command]
+pub fn cut_request(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    day: String,
+    slug: String,
+    start: f64,
+    frames: u32,
+) -> Result<String, String> {
+    require_main_window(&window)?;
+    let now = chrono::Local::now();
+    let who = Sender {
+        by: computer_name(),
+        at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+        stamp: now.format("%Y%m%d-%H%M%S").to_string(),
+    };
+    write_request(
+        &cut_root(&state),
+        valid_day(&day)?,
+        &slug,
+        start,
+        frames,
+        &who,
+    )
+}

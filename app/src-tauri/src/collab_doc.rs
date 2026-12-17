@@ -1,0 +1,520 @@
+//! 協作文件比對、大量變動防呆、安全寫入與時間校正。
+
+use crate::collab_bridge::{
+    append_error_for_frontend, collab_turn, eval_in_collab_and_wait, eval_in_collab_locked,
+    scrape_collab_text, COLLAB_EVAL_TIMEOUT,
+};
+use crate::collab_scripts::{build_append_script, build_correct_script, SCRAPE_SCRIPT};
+use crate::storage::log_decision;
+use crate::{inews, lock_or_recover, require_main_window, AppState};
+use serde::{Deserialize, Serialize};
+
+/// 協作文件大量變動偵測：扣掉工具自身寫入後若單輪增減超過門檻，暫停寫入與時間校正。
+#[derive(Default)]
+pub(crate) struct BulkWatch {
+    day: String,
+    lines: Option<usize>,
+    pub(crate) own: usize,
+    hold_until: Option<std::time::Instant>,
+}
+
+fn bulk_check(
+    state: &AppState,
+    doc_text: &str,
+    today: &str,
+    cfg: &news_script_core::config::Config,
+) -> Option<u64> {
+    let wait = cfg.inews.bulk_change_wait_seconds;
+    if wait == 0 {
+        return None;
+    }
+    let n = news_script_core::doc_match::date_section(doc_text, today)
+        .map_or_else(|| doc_text.lines().count(), |s| s.lines().count());
+    let mut w = lock_or_recover(&state.bulk);
+    let (left, log) = bulk_step(
+        &mut w,
+        today,
+        n,
+        cfg.inews.bulk_change_lines,
+        wait,
+        std::time::Instant::now(),
+    );
+    if let Some(line) = log {
+        log_decision(&line);
+    }
+    left
+}
+
+pub(crate) fn bulk_step(
+    w: &mut BulkWatch,
+    today: &str,
+    n: usize,
+    threshold: u32,
+    wait: u64,
+    now: std::time::Instant,
+) -> (Option<u64>, Option<String>) {
+    if w.day != today {
+        *w = BulkWatch {
+            day: today.to_string(),
+            lines: Some(n),
+            ..Default::default()
+        };
+        return (None, None);
+    }
+    let mut log = None;
+    if let Some(prev) = w.lines {
+        let delta = n as i64 - prev as i64 - w.own as i64;
+        if delta.unsigned_abs() >= u64::from(threshold.max(1)) {
+            w.hold_until = Some(now + std::time::Duration::from_secs(wait));
+            log = Some(format!(
+                "[大量變動] 今天段落 {prev} → {n} 行（扣掉工具寫的 {} 行，變動 {delta:+} 行），暫停寫入與時間校正 {wait} 秒",
+                w.own
+            ));
+        }
+    }
+    w.lines = Some(n);
+    w.own = 0;
+    (
+        w.hold_until
+            .and_then(|t| t.checked_duration_since(now))
+            .map(|d| d.as_secs().max(1)),
+        log,
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct TimeFixState {
+    seen: news_script_core::doc_match::TimeStreaks,
+    logged: std::collections::HashSet<String>,
+    day: String,
+}
+
+#[derive(Serialize)]
+struct MatchResultDto {
+    slug: String,
+    status: String, // "to_cut" | "in_doc" | "keep_refresh" | "removed"
+    matched_line: Option<String>,
+    cross_day: bool,
+    prelisted: bool,
+    same_show_in_doc: bool,
+}
+
+#[derive(Serialize)]
+struct CompareDayDto {
+    today: String,
+    today_found: bool,
+    header_to_add: Option<String>,
+    warning: Option<String>,
+    hold_auto_write: bool,
+    prelist_wanted: bool,
+    bulk_hold_seconds: u64,
+}
+
+#[derive(Serialize)]
+pub struct CompareDto {
+    results: Vec<MatchResultDto>,
+    day: CompareDayDto,
+}
+
+#[tauri::command]
+pub async fn export_collab_text(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    require_main_window(&window)?;
+    scrape_collab_text(&app, &state).await
+}
+
+#[derive(Serialize)]
+pub struct CheckedAppendDto {
+    message: Option<String>,
+    dropped: Vec<String>,
+}
+
+/// 持 `collab_turn` 鎖執行「重讀文件 → 濾除已存在項目 → 寫入」，縮小雙機並發重寫視窗。
+#[tauri::command]
+pub async fn append_to_collab_doc_checked(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    parts: Vec<news_script_core::doc_match::WritePart>,
+    header: Option<String>,
+    log_note: Option<String>,
+    prelist: Option<Vec<String>>,
+) -> Result<CheckedAppendDto, String> {
+    require_main_window(&window)?;
+    if parts.iter().all(|p| p.text.trim().is_empty()) {
+        return Err("沒有可寫入的內容。".to_string());
+    }
+    let cfg = lock_or_recover(&state.config).clone();
+    let (today, previous) =
+        inews::broadcast_days(inews::taipei_now(), &cfg.inews.broadcast_day_start);
+
+    let _turn = collab_turn(&state).await?;
+    let doc_text = eval_in_collab_locked(&app, &state, SCRAPE_SCRIPT).await?;
+    if let Some(left) = bulk_check(&state, &doc_text, &today, &cfg) {
+        return Err(format!(
+            "[未就緒] 協作文件剛有大量變動（有人整段貼上或刪除），等 {left} 秒文件穩定再寫入。"
+        ));
+    }
+    let prelist = prelist.unwrap_or_default();
+    let filtered = news_script_core::doc_match::filter_write_parts_with_prelist(
+        &parts,
+        header.as_deref(),
+        &prelist,
+        &doc_text,
+        &today,
+        &previous,
+        &cfg.markers.refresh_keywords,
+    );
+
+    if !filtered.dropped.is_empty() {
+        log_decision(&format!(
+            "[寫入] 寫入前重新比對，濾掉已在文件裡的：{}",
+            filtered.dropped.join("、")
+        ));
+    }
+    if filtered.text.trim().is_empty() {
+        if let Some(note) = &log_note {
+            log_decision(&format!("[寫入] 整批都已經在文件裡，沒有寫入：{note}"));
+        }
+        return Ok(CheckedAppendDto {
+            message: None,
+            dropped: filtered.dropped,
+        });
+    }
+
+    let r = eval_in_collab_locked(&app, &state, &build_append_script(&filtered.text)).await;
+    let timed_out = matches!(&r, Err(e) if e == COLLAB_EVAL_TIMEOUT);
+    if r.is_ok() || timed_out {
+        // 含逾時情況皆計入自身寫入行數，避免下一輪被誤判為大量變動。
+        lock_or_recover(&state.bulk).own += filtered.text.lines().count() + 1;
+    }
+    if let Some(note) = &log_note {
+        match &r {
+            Ok(_) => log_decision(&format!("[寫入] 成功：{note}")),
+            Err(_) if timed_out => log_decision(&format!(
+                "[寫入] 未確認：{note}｜10 秒內沒收到回覆，稿子可能已經寫進文件；自動刷新不停，下一輪重新比對確認"
+            )),
+            Err(e) => log_decision(&format!("[寫入] 失敗：{note}｜{e}")),
+        }
+    }
+    let message = r.map_err(|e| append_error_for_frontend(&e))?;
+    Ok(CheckedAppendDto {
+        message: Some(message),
+        dropped: filtered.dropped,
+    })
+}
+
+#[derive(Deserialize)]
+struct CorrectReply {
+    ok: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Serialize, Default)]
+pub struct CorrectDto {
+    corrected: Vec<String>,
+    failed: Vec<String>,
+    waiting: usize,
+    held_seconds: u64,
+}
+
+#[tauri::command]
+pub async fn correct_collab_times(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    rows: Vec<news_script_core::doc_match::TimeRow>,
+) -> Result<CorrectDto, String> {
+    use news_script_core::doc_match::{plan_time_corrections, stable_corrections, streak_key};
+    require_main_window(&window)?;
+    let cfg = lock_or_recover(&state.config).clone();
+    if !cfg.inews.correct_time {
+        return Ok(CorrectDto::default());
+    }
+    let (today, _) = inews::broadcast_days(inews::taipei_now(), &cfg.inews.broadcast_day_start);
+    let plan = if rows.is_empty() {
+        Default::default()
+    } else {
+        let doc = scrape_collab_text(&app, &state).await?;
+        if let Some(left) = bulk_check(&state, &doc, &today, &cfg) {
+            return Ok(CorrectDto {
+                held_seconds: left,
+                ..Default::default()
+            });
+        }
+        plan_time_corrections(
+            &doc,
+            &today,
+            &rows,
+            &cfg.markers.refresh_keywords,
+            cfg.inews.correct_time_max_delta_minutes,
+        )
+    };
+    let (ready, waiting) = {
+        let mut fix = lock_or_recover(&state.time_fix);
+        if fix.day != today {
+            fix.day = today.clone();
+            fix.logged.clear();
+        }
+        let r = stable_corrections(
+            &mut fix.seen,
+            &plan.corrections,
+            cfg.inews.correct_time_stable_rounds,
+        );
+        for s in &plan.skips {
+            if fix.logged.insert(s.clone()) {
+                log_decision(&format!("[校正略過] {s}"));
+            }
+        }
+        r
+    };
+
+    let mut dto = CorrectDto {
+        waiting,
+        ..Default::default()
+    };
+    if ready.is_empty() {
+        return Ok(dto);
+    }
+    let reply = eval_in_collab_and_wait(&app, &state, &build_correct_script(&ready)).await?;
+    let results: Vec<CorrectReply> =
+        serde_json::from_str(&reply).map_err(|e| format!("校正結果無法解讀：{e}"))?;
+    let mut fix = lock_or_recover(&state.time_fix);
+    for (c, r) in ready.iter().zip(results) {
+        let what = format!("{} {} → {}", c.slug, c.old_time, c.new_time);
+        if r.ok {
+            log_decision(&format!("[校正] {what}"));
+            fix.seen.remove(&streak_key(c));
+            dto.corrected.push(what);
+        } else {
+            let reason = r.reason.unwrap_or_default();
+            log_decision(&format!(
+                "[校正略過] {}：內容不符，下一輪重新判斷（{what}；{reason}）",
+                c.slug
+            ));
+            dto.failed.push(format!("{what}（{reason}）"));
+        }
+    }
+    Ok(dto)
+}
+
+#[derive(Deserialize)]
+pub struct CompareEntry {
+    slug: String,
+    #[serde(default)]
+    time: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    show: String,
+}
+
+#[tauri::command]
+pub async fn compare_with_collab_doc(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    entries: Vec<CompareEntry>,
+) -> Result<CompareDto, String> {
+    use news_script_core::doc_match::{
+        day_sections, match_in_days, normalize_title, previous_day_lines, EntryQuery, MatchStatus,
+    };
+    require_main_window(&window)?;
+    let doc_text = scrape_collab_text(&app, &state).await?;
+
+    let cfg = lock_or_recover(&state.config).clone();
+    let (today, previous) =
+        inews::broadcast_days(inews::taipei_now(), &cfg.inews.broadcast_day_start);
+    let bulk_hold_seconds = bulk_check(&state, &doc_text, &today, &cfg).unwrap_or(0);
+    let days = day_sections(&doc_text, &today, &previous);
+    let a = &cfg.annotations;
+    let strip: Vec<String> = [
+        &a.latest_prefix,
+        &a.exclusive_prefix,
+        &a.no_upload_label,
+        &a.copyright_label,
+        &a.allowed_upload_label,
+    ]
+    .into_iter()
+    .cloned()
+    .collect();
+    let title_strip = cfg.inews.cross_day_title_match.then_some(strip.as_slice());
+
+    let hold_auto_write = days.has_dividers && title_strip.is_some() && days.previous.is_none();
+    let warning = if !days.has_dividers {
+        Some("協作文件裡找不到任何日期分隔線（==========MMDD==========），改成比對整份文件：跨天重複使用的 slug 可能被誤判為已上傳。".to_string())
+    } else if hold_auto_write {
+        Some(format!("協作文件裡找不到前一天 {previous} 的日期分隔線：前一天已上傳的重播會被當成新稿，這一輪不自動寫入，請確認後手動寫入。"))
+    } else {
+        None
+    };
+    let header_to_add = match (&days.today, cfg.inews.auto_date_header) {
+        (None, true) => days.today_header.clone(),
+        _ => None,
+    };
+
+    // 依傳入順序回傳，供前端按位置配對同名異時稿件。
+    let ranges = {
+        let r = lock_or_recover(&state.show_ranges);
+        if r.0 == today {
+            r.1.clone()
+        } else {
+            Default::default()
+        }
+    };
+    let mut counts = [0usize; 5];
+    let mut suspects = Vec::new();
+    let results: Vec<MatchResultDto> = entries
+        .iter()
+        .map(|e| {
+            let q = EntryQuery {
+                slug: &e.slug,
+                time: &e.time,
+                title: &e.title,
+                show: &e.show,
+                range: ranges.get(&e.show),
+                divider_position: cfg.inews.divider_position,
+            };
+            let r = match_in_days(
+                q,
+                &days,
+                &doc_text,
+                &cfg.markers.refresh_keywords,
+                title_strip,
+            );
+            counts[match r.status {
+                MatchStatus::ToCut => 0,
+                MatchStatus::InDoc => 1,
+                MatchStatus::KeepRefresh | MatchStatus::PreListed => 2,
+                MatchStatus::Removed => 3,
+            }] += 1;
+            counts[4] += r.cross_day as usize;
+            if r.status == MatchStatus::ToCut {
+                let prev = previous_day_lines(&e.slug, &days, &strip);
+                if !prev.is_empty() {
+                    let theirs: Vec<String> = prev
+                        .iter()
+                        .map(|(line, t)| format!("「{line}」→{t}"))
+                        .collect();
+                    suspects.push(format!(
+                        "{}｜這則標題「{}」→{}｜前一天 {}",
+                        e.slug,
+                        e.title,
+                        normalize_title(&e.title, &strip),
+                        theirs.join("、")
+                    ));
+                }
+            }
+            MatchResultDto {
+                slug: e.slug.clone(),
+                status: match r.status {
+                    MatchStatus::ToCut => "to_cut",
+                    MatchStatus::InDoc => "in_doc",
+                    MatchStatus::KeepRefresh | MatchStatus::PreListed => "keep_refresh",
+                    MatchStatus::Removed => "removed",
+                }
+                .to_string(),
+                prelisted: r.status == MatchStatus::PreListed,
+                matched_line: r.matched_line,
+                cross_day: r.cross_day,
+                same_show_in_doc: r.same_show_in_doc,
+            }
+        })
+        .collect();
+
+    let found = |s: &Option<String>| {
+        s.as_ref()
+            .map_or("找不到".to_string(), |t| format!("{} 行", t.lines().count()))
+    };
+    let mut log = vec![format!(
+        "[比對] 播出日 {today}：{}・前一天 {previous}：{}・跨天標題比對{}・文件 {} 行｜{} 則：待處理 {}、已在文件 {}、要重貼 {}、已剔除 {}（其中跨天 {}）",
+        found(&days.today),
+        found(&days.previous),
+        if title_strip.is_some() { "開" } else { "關" },
+        doc_text.lines().count(),
+        entries.len(),
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        counts[4],
+    )];
+    if let Some(w) = &warning {
+        log.push(format!("[比對] 警告：{w}"));
+    }
+    log.extend(
+        suspects
+            .iter()
+            .map(|s| format!("[比對] 前一天有同 slug，當新稿寫：{s}")),
+    );
+    let log = log.join("\n");
+    let mut last = lock_or_recover(&state.last_compare_log);
+    if *last != log {
+        for line in log.lines() {
+            log_decision(line);
+        }
+        *last = log;
+    }
+    drop(last);
+
+    Ok(CompareDto {
+        results,
+        day: CompareDayDto {
+            today: today.clone(),
+            today_found: days.today.is_some(),
+            header_to_add,
+            warning,
+            hold_auto_write,
+            prelist_wanted: !cfg.inews.prelist_queue.trim().is_empty()
+                && news_script_core::doc_match::prelist_wanted(&doc_text, &today, &previous),
+            bulk_hold_seconds,
+        },
+    })
+}
+
+#[derive(Serialize)]
+pub struct EveningMatchDto {
+    slug: String,
+    status: String, // "hit" | "no_online" | "not_found"
+    matched_line: Option<String>,
+}
+
+#[tauri::command]
+pub async fn compare_evening(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    slugs: Vec<String>,
+    mmdd: String,
+) -> Result<Vec<EveningMatchDto>, String> {
+    use news_script_core::doc_match::{date_section, match_evening, EveningStatus};
+    require_main_window(&window)?;
+    let doc_text = scrape_collab_text(&app, &state).await?;
+    let section = date_section(&doc_text, &mmdd).ok_or_else(|| {
+        format!("協作文件裡找不到 {mmdd} 的日期分隔線（========{mmdd}========），請確認日期。")
+    })?;
+    let markers = lock_or_recover(&state.config)
+        .evening
+        .no_online_markers
+        .clone();
+    Ok(slugs
+        .into_iter()
+        .map(|slug| {
+            let r = match_evening(&slug, &section, &markers);
+            EveningMatchDto {
+                slug,
+                status: match r.status {
+                    EveningStatus::Hit => "hit",
+                    EveningStatus::NoOnline => "no_online",
+                    EveningStatus::NotFound => "not_found",
+                }
+                .to_string(),
+                matched_line: r.matched_line,
+            }
+        })
+        .collect())
+}

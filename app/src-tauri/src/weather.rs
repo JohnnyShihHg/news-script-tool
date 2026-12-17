@@ -1,7 +1,4 @@
-//! Import the nationwide outlook paragraph used to fill the 07:22 and 08:22 weather rundowns.
-//!
-//! The visible CWA page builds `#f-1` from W01_Content in this public data script;
-//! fetching the page's initial HTML does not contain the article.
+//! 抓中央氣象署公開 `W01_Data.js`（頁面的 `#f-1` 由前端從此腳本組出），補入 0722 / 0822 氣象稿內文。
 
 use chrono::{FixedOffset, Utc};
 use news_script_core::model::{NewsEntry, Outcome};
@@ -10,8 +7,7 @@ use std::time::Duration;
 
 const CWA_W01: &str = "https://www.cwa.gov.tw/Data/js/fcst/W01_Data.js";
 
-/// Only the first two agreed name rules. A lone presenter name is not enough.
-/// 會補內文的氣象時段（v0.3.32 加 0722：07 那節的氣象稿在 iNEWS 也只有字幕和圖卡指令）。
+/// 僅補入約定的氣象時段（須含時段與「氣象」，不可僅憑主播名）。
 const WEATHER_SLOTS: [&str; 2] = ["0722", "0822"];
 
 /// (時段, 順位)：同一個時段裡「淑麗」優先。
@@ -125,10 +121,7 @@ fn parse_outlook(script: &str) -> Result<Outlook, String> {
     let day = cap[3].parse::<u32>().map_err(|_| "發布日期錯誤")?;
     let date = format!("{year:04}-{month:02}-{day:02}");
     let contents = js_strings(script, "W01_Content")?;
-    // 天氣概況那一段的開頭有兩種寫法（v0.3.25，對照 2025～2026 網路典藏的快照）：
-    // 「今、明(13日、14日)兩天…」，和早上 5 時版最常見的「今(13)日…明(14)日…」。
-    // 後者括號裡的日期要等於發布日，免得拿到別天的段落。「海上濃霧描述：今(13)日」這種
-    // 前面有別的字的、只講明天的「明(14)日…」都不收。
+    // 僅收當日且唯一的「今、明／今(日)」段落（排除海上濃霧與明晚版）。
     let today_re = Regex::new(r"^今\s*[（(]\s*(\d{1,2})\s*日?\s*[)）]\s*日?").unwrap();
     let candidates: Vec<String> = contents
         .into_iter()
@@ -175,8 +168,7 @@ fn apply_outlook(entry: &mut NewsEntry, response: &Result<Outlook, String>, toda
         Ok(outlook) => match modified_date(entry) {
             Some(date) if date == outlook.date => {
                 entry.body = outlook.body.clone();
-                // 補進內文後照樣自動寫入（v0.3.27，使用者 11/16 決定）：留著「沒內文也寫入」的
-                // 記號，讓 `pass_weather_without_body` 移到通過；記號本身在那裡拿掉。
+                // 留著「無內文也寫入」記號，交給 `pass_weather_without_body` 移到通過後再拿掉。
                 entry.warnings.retain(|w| w != "找到標題但無稿頭內文，需人工補稿");
                 entry.warnings.push(format!(
                     "已用中央氣象署 {date} 的天氣概況補入內文並自動寫入，有問題請在文件裡改"
@@ -194,7 +186,7 @@ fn apply_outlook(entry: &mut NewsEntry, response: &Result<Outlook, String>, toda
     }
 }
 
-/// 每個時段各挑一則（v0.3.32）：0722 和 0822 同一批匯入時各補各的。
+/// 每個時段各挑一則，各補各的。
 fn select_targets(manual: &[Outcome]) -> Vec<Result<usize, Vec<usize>>> {
     WEATHER_SLOTS
         .into_iter()
@@ -289,159 +281,5 @@ pub async fn fill_manual_weather(manual: &mut [Outcome]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_two_agreed_name_rules_match() {
-        assert_eq!(weather_rank("淑麗報氣象0822"), Some(("0822", 1)));
-        assert_eq!(weather_rank("代班報氣象0822"), Some(("0822", 2)));
-        assert_eq!(weather_rank("淑麗報氣象0722"), Some(("0722", 1)));
-        assert_eq!(weather_rank("代班報氣象0722"), Some(("0722", 2)));
-        assert_eq!(weather_rank("淑麗報其他0822"), None);
-        assert_eq!(weather_rank("淑麗報氣象1000"), None);
-        assert_eq!(weather_rank("淑麗報氣象0643"), None);
-        assert_eq!(weather_rank("氣象署講雨1100"), None);
-    }
-
-    #[test]
-    fn extracts_the_one_outlook_from_cwa_javascript() {
-        let js = r#"var W01_TIME = ["中央氣象署氣象報告", "115年9月21日5時發布"];
-var W01_Content = ["颱風資訊", "今、明(21日、22日)兩天臺灣各地多雲到晴，<br>午後有雨。", "海上強風特報"];
-"#;
-        assert_eq!(
-            parse_outlook(js),
-            Ok(Outlook {
-                date: "2026-09-21".into(),
-                body: "今、明(21日、22日)兩天臺灣各地多雲到晴，午後有雨。".into()
-            })
-        );
-    }
-
-    /// 2026/11/13 5 時版的原樣（只截短）：天氣概況寫成「今(13)日…明(14)日…」。
-    const W01_20261113: &str = r#"var W01_TIME=["中央氣象署氣象報告","115年11月13日5時發布","11月13日2時天氣概況："];
-var W01_Content=[
-  "高氣壓1026百帕，在北緯33度，東經127度，即在韓國南方海面，中心近似滯留。",
-  "今(13)日臺灣各地及澎湖、金門、馬祖大多為多雲到晴，僅基隆北海岸有零星短暫雨。明(14)日東部有零星短暫雨，其他地區為多雲。",
-  "海上濃霧描述：今(13)日花鳥山海面及浙江海面有局部霧，請注意。",
-  "海上強風特報：<br />1、今(13日)下午起臺灣北部海面平均風力將增強至6級。"
-];
-"#;
-
-    #[test]
-    fn the_today_bracket_wording_is_the_outlook_too() {
-        let o = parse_outlook(W01_20261113).unwrap();
-        assert_eq!(o.date, "2026-11-13");
-        assert!(o.body.starts_with("今(13)日臺灣各地"), "{}", o.body);
-        // 全形括號、「今(13日)」也算。
-        for head in ["今（13）日臺灣各地多雲", "今(13日)臺灣各地多雲"] {
-            let js = format!("var W01_TIME=['115年11月13日5時發布']; var W01_Content=['高氣壓','{head}','海上濃霧描述：今(13)日有霧'];");
-            assert_eq!(parse_outlook(&js).unwrap().body, head);
-        }
-    }
-
-    #[test]
-    fn other_days_and_tomorrow_only_paragraphs_are_not_taken() {
-        // 日期對不上發布日：不收。
-        let js = "var W01_TIME=['115年11月13日5時發布']; var W01_Content=['今(12)日臺灣各地多雲'];";
-        assert!(parse_outlook(js).unwrap_err().contains("0 則"));
-        // 晚上版只講明天：不收（早上用不到）。
-        let js = "var W01_TIME=['115年6月18日17時發布']; var W01_Content=['明(19)日臺灣各地及澎湖多雲'];";
-        assert!(parse_outlook(js).unwrap_err().contains("0 則"));
-        // 颱風時開頭沒有「今」：不收，留給人工。
-        let js = "var W01_TIME=['115年6月26日11時發布']; var W01_Content=['第7號颱風北上，鋒面接近'];";
-        assert!(parse_outlook(js).unwrap_err().contains("0 則"));
-    }
-
-    #[test]
-    fn missing_or_ambiguous_outlook_fails_closed() {
-        let js = "var W01_TIME=['115年9月21日5時發布']; var W01_Content=['今、明甲','今、明乙'];";
-        assert!(parse_outlook(js).unwrap_err().contains("2 則"));
-    }
-
-    #[test]
-    fn actual_rundown_shape_is_manual_and_gets_the_outlook_body() {
-        let text = "新聞名稱(標題): 淑麗報氣象0822\n樣式: LIVE\n修改時間: 2026/9/21 08:10:31\n\
-            _______________________________________________________________\n\
-            [<\n[主播_淑麗]\n[BAR]\nT2吹東北風! 秋高氣爽水氣少\n>]\n";
-        let mut outcome = news_script_core::process_text("weather.txt", text, &Default::default());
-        let Outcome::NeedsManualContent(ref mut entry) = outcome else {
-            panic!("{outcome:?}")
-        };
-        let fetched = Ok(Outlook {
-            date: "2026-09-21".into(),
-            body: "今、明兩天多雲到晴。".into(),
-        });
-        apply_outlook(entry, &fetched, "2026-09-21");
-        assert_eq!(entry.body, "今、明兩天多雲到晴。");
-        assert!(entry.warnings.iter().any(|w| w.contains("天氣概況補入內文")));
-        assert!(!entry.warnings.iter().any(|w| w.contains("無稿頭內文")));
-    }
-
-    #[test]
-    fn old_rundown_does_not_receive_todays_weather() {
-        let text = "新聞名稱(標題): 代班報氣象0822\n樣式: LIVE\n修改時間: 2026/9/20 08:10:31\n\
-            _______________________________________________________________\n\
-            [<\n[BAR]\nT2合成標題\n>]\n";
-        let mut outcome = news_script_core::process_text("weather.txt", text, &Default::default());
-        let Outcome::NeedsManualContent(ref mut entry) = outcome else {
-            panic!("{outcome:?}")
-        };
-        apply_outlook(
-            entry,
-            &Ok(Outlook {
-                date: "2026-09-21".into(),
-                body: "今、明兩天多雲到晴。".into(),
-            }),
-            "2026-09-21",
-        );
-        assert!(entry.body.is_empty());
-        assert!(entry
-            .warnings
-            .iter()
-            .any(|w| w.contains("日期") && w.contains("不同")));
-    }
-
-    #[test]
-    fn yesterday_site_content_is_not_used_even_if_the_file_is_yesterday_too() {
-        let text = "新聞名稱(標題): 淑麗報氣象0822\n樣式: LIVE\n修改時間: 2026/9/20 08:10:31\n\
-            _______________________________________________________________\n\
-            [<\n[BAR]\nT2合成標題\n>]\n";
-        let mut outcome = news_script_core::process_text("weather.txt", text, &Default::default());
-        let Outcome::NeedsManualContent(ref mut entry) = outcome else {
-            panic!("{outcome:?}")
-        };
-        apply_outlook(
-            entry,
-            &Ok(Outlook {
-                date: "2026-09-20".into(),
-                body: "今、明兩天多雲到晴。".into(),
-            }),
-            "2026-09-21",
-        );
-        assert!(entry.body.is_empty());
-        assert!(entry.warnings.iter().any(|w| w.contains("不是台灣今天")));
-    }
-
-    #[test]
-    fn first_rank_wins_and_equal_rank_is_ambiguous() {
-        let make = |slug: &str| {
-            let text = format!(
-                "新聞名稱(標題): {slug}\n樣式: LIVE\n\
-                _______________________________________________________________\n\
-                [<\n[BAR]\nT2合成標題\n>]\n"
-            );
-            news_script_core::process_text("weather.txt", &text, &Default::default())
-        };
-        let entries = vec![make("代班報氣象0822"), make("淑麗報氣象0822")];
-        assert_eq!(select_targets(&entries), vec![Ok(1)]);
-        assert_eq!(select_targets(&[make("代班報氣象0822")]), vec![Ok(0)]);
-        assert_eq!(
-            select_targets(&[make("淑麗報氣象0822"), make("淑麗報氣象0822")]),
-            vec![Err(vec![0, 1])]
-        );
-        // v0.3.32：0722 和 0822 同一批各補各的，不算同順位。
-        let both = vec![make("淑麗報氣象0722"), make("淑麗報氣象0822"), make("代班報氣象0722")];
-        assert_eq!(select_targets(&both), vec![Ok(0), Ok(1)]);
-    }
-}
+#[path = "tests/weather_tests.rs"]
+mod tests;

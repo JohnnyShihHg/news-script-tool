@@ -1,13 +1,4 @@
-//! 剪輯程式（news_cut）怎麼跑（0.4.3，12/09 使用者決定）：
-//! - 剪輯程式本身（`cutter\news_cut`，約 0.6 MB）跟著 App 安裝、一起更新。
-//! - 剪輯元件（精簡版 Python＋Pillow＋ffmpeg，約 80 MB）不放進安裝檔：大部分電腦不剪片。
-//!   要用的那台在剪輯頁按一次「下載剪輯元件」，從本專案 GitHub Release 下載到 App 自己的資料夾
-//!   （`%LOCALAPPDATA%\tw.ebc.news-script-tool\cutter-runtime\<版本>`），檢查 SHA-256 後解壓。
-//!   不裝系統版 Python、不動 PATH。
-//! - 位址（ch04、2B、rundown、BAR）不寫在程式碼裡（程式碼公開）：設定填了就用環境變數 `NEWS_CUT_*`
-//!   帶給剪輯程式，沒填它用自動剪輯資料夾 config.json 的值。
-//!
-//! 設定的「剪輯程式資料夾」「Python」填了就照填的用（這台 12/09 以前的桌面版 news-cut）。
+//! 剪輯程式（news_cut）呼叫與元件管理：程式隨 App 打包，精簡版 Python＋ffmpeg 元件依需求下載至 App 資料夾，設定值透過 `NEWS_CUT_*` 環境變數傳入。
 
 use news_script_core::config::CutConfig;
 use std::path::{Path, PathBuf};
@@ -44,7 +35,7 @@ fn runtime_ffmpeg(dir: &Path) -> PathBuf {
     dir.join("ffmpeg").join("ffmpeg.exe")
 }
 
-/// 設定的 Python 是不是「用剪輯元件」：空白，或舊版預設的 python（12/09 這台 `python` 是 Store 空殼）。
+/// 空白或舊版預設 `python`（Store 空殼）改用下載的剪輯元件。
 fn wants_runtime_python(setting: &str) -> bool {
     matches!(setting.trim(), "" | "python" | "python.exe")
 }
@@ -80,8 +71,7 @@ fn cutter_env(cfg: &CutConfig, runtime_ffmpeg: Option<&Path>) -> Vec<(&'static s
     env
 }
 
-/// 嵌入版 Python 只看 `pythonXY._pth` 列的路徑（不看 PYTHONPATH、不看目前資料夾），
-/// 所以每次都把剪輯程式的資料夾寫進去。內容一樣就不動。
+/// 嵌入版 Python 只看 `pythonXY._pth` 列的路徑（不看 PYTHONPATH），每次檢查補入剪輯程式資料夾。
 fn write_pth(python_dir: &Path, cutter_dir: &Path) -> Result<(), String> {
     let pth = std::fs::read_dir(python_dir)
         .map_err(|e| format!("讀不到 {}：{e}", python_dir.display()))?
@@ -101,9 +91,7 @@ fn pth_content(stem: &str, cutter_dir: &Path) -> String {
     format!("{stem}.zip\r\n.\r\nLib\\site-packages\r\n{}\r\n", cutter_dir.display())
 }
 
-/// 拿掉 `\\?\` 前綴（`\\?\C:\a` → `C:\a`）。Tauri 的 resource_dir 會帶這個前綴，cmd.exe 把它當 UNC 路徑：
-/// 「不支援 UNC 路徑…系統找不到指定的路徑」，run_watch.cmd 一跑就結束（0.4.4 剪輯頁啟動後馬上停）。
-/// `\\?\UNC\server\share` 是網路路徑，換回 `\\server\share`。
+/// 拿掉 `\\?\` 前綴（Tauri `resource_dir` 會帶此字樣，cmd.exe 會誤判為不支援的 UNC 路徑）。
 pub(crate) fn plain_path(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
@@ -270,9 +258,7 @@ fn verify_and_extract(zip: &Path, rt: &Path) -> Result<(), String> {
     std::fs::rename(&tmp, rt).map_err(|e| format!("安裝剪輯元件失敗：{e}"))
 }
 
-/// 用 Windows 內建的 Get-FileHash 算 SHA-256（不為了這個加套件）。
-/// 路徑用環境變數帶：-Command 後面多給的參數不會變成 $args，會被接在指令後面當程式碼解析
-/// （0.4.5 別台下載剪輯元件時「運算式或陳述式中有未預期的 '…zip.part' 語彙基元」）。
+/// 用 Get-FileHash 算 SHA-256；路徑透過 `$env:NST_HASH_PATH` 帶入以避開 PowerShell `-Command` 參數注入與空白解析錯誤。
 fn sha256_of(path: &Path) -> Result<String, String> {
     let out = hidden("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-FileHash -Algorithm SHA256 -LiteralPath $env:NST_HASH_PATH).Hash"])
@@ -292,73 +278,18 @@ fn hidden(program: &str) -> std::process::Command {
     cmd
 }
 
-fn no_window(cmd: &mut std::process::Command) {
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub(crate) fn no_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]
     let _ = cmd;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn python_setting_blank_or_old_default_uses_the_runtime() {
-        let rt = Path::new(r"C:\rt\python\python.exe");
-        for s in ["", " ", "python", "python.exe"] {
-            assert_eq!(pick_python(s, Some(rt)).unwrap(), rt, "{s:?}");
-            assert_eq!(pick_python(s, None).unwrap_err(), RUNTIME_MISSING, "沒下載元件要說清楚");
-        }
-        // 自己指定的（這台的完整路徑、py）照用，不需要元件
-        assert_eq!(pick_python(r"C:\Py\python.exe", None).unwrap(), Path::new(r"C:\Py\python.exe"));
-        assert_eq!(pick_python("py", None).unwrap(), Path::new("py"));
-    }
-
-    #[test]
-    fn sha256_of_reads_the_file_even_with_spaces_and_dots_in_the_path() {
-        // 0.4.5：路徑被當成 PowerShell 程式碼解析，別台下載剪輯元件一律失敗
-        let dir = std::env::temp_dir().join(format!("nst cutter hash {}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("cutter-runtime-1.zip.part");
-        std::fs::write(&file, b"abc").unwrap();
-        let hash = sha256_of(&file);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(hash.unwrap(), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
-    }
-
-    #[test]
-    fn plain_path_drops_the_verbatim_prefix_cmd_cannot_use() {
-        // 0.4.4：resource_dir 帶 \\?\，cmd.exe 跑 run_watch.cmd 失敗、剪輯頁啟動後馬上停
-        let p = |s: &str| plain_path(PathBuf::from(s));
-        assert_eq!(p(r"\\?\C:\App\cutter"), PathBuf::from(r"C:\App\cutter"));
-        assert_eq!(p(r"\\?\UNC\srv\share\cutter"), PathBuf::from(r"\\srv\share\cutter"));
-        assert_eq!(p(r"C:\App\cutter"), PathBuf::from(r"C:\App\cutter"));
-        assert_eq!(p(r"\\srv\share"), PathBuf::from(r"\\srv\share"));
-    }
-
-    #[test]
-    fn env_carries_only_what_the_settings_fill_and_runtime_ffmpeg() {
-        let mut cfg = CutConfig { root: r"D:\cut".into(), ..Default::default() };
-        let rt_ff = Path::new(r"C:\rt\ffmpeg\ffmpeg.exe");
-        let env = cutter_env(&cfg, Some(rt_ff));
-        assert_eq!(env, vec![("NEWS_CUT_ROOT", r"D:\cut".to_string()), ("NEWS_CUT_FFMPEG", rt_ff.display().to_string())]);
-        assert_eq!(cutter_env(&cfg, None), vec![("NEWS_CUT_ROOT", r"D:\cut".to_string())], "沒元件也沒填：用 config.json 的");
-        cfg.ffmpeg = r"C:\ff\ffmpeg.exe".into();
-        cfg.recording_root = r"\\host\ch04".into();
-        cfg.tape_dir = " ".into();
-        let env = cutter_env(&cfg, Some(rt_ff));
-        assert!(env.contains(&("NEWS_CUT_FFMPEG", r"C:\ff\ffmpeg.exe".to_string())), "設定的 ffmpeg 優先");
-        assert!(env.contains(&("NEWS_CUT_RECORDINGS", r"\\host\ch04".to_string())));
-        assert!(!env.iter().any(|(k, _)| *k == "NEWS_CUT_TAPES"), "空白不帶");
-    }
-
-    #[test]
-    fn pth_lists_the_cutter_folder() {
-        let s = pth_content("python314", Path::new(r"C:\App\cutter"));
-        assert_eq!(s, "python314.zip\r\n.\r\nLib\\site-packages\r\nC:\\App\\cutter\r\n");
-    }
-}
+#[path = "tests/cutter_tests.rs"]
+mod tests;

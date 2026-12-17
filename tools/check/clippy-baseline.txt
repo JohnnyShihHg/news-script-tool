@@ -1,5 +1,2 @@
 # cargo clippy 既有警告（待清，見 AUDIT_REPORT #14）。格式：檔案|lint|數量。
 # check.ps1 只擋「比這份多」的警告。清掉幾個之後跑 check.ps1 -UpdateClippyBaseline 更新；不要為了過關把新警告加進來。
-# 剩下這兩個在協作操作的通道（AppState.scrape_reply、eval_in_collab_locked），跟寫入流程一起改時再清。
-app/src-tauri/src/main.rs|clippy::needless_borrows_for_generic_args|1
-app/src-tauri/src/main.rs|clippy::type_complexity|1
