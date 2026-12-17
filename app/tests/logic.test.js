@@ -2829,3 +2829,24 @@ test("statusBarView、cutRefreshNote 與 cutWatchView：僅比對模式與異常
     "自動剪輯：停止中，這一輪做完就停"
   );
 });
+
+test("otherWrittenEntries：排除較早節次重播（docInShow: false）與暫緩／可疑稿（inews.hold）", () => {
+  const slugOf = (i) => i.slug;
+  const mk = (show, slug, more = {}) => ({
+    slug,
+    bucket: "passed",
+    alreadyInDoc: true,
+    docInShow: true,
+    inews: { show, key: `${show}-${slug}`, hold: null },
+    ...more,
+  });
+  const items = [
+    mk("1500", "合成舊節重播1200", { docInShow: false }),
+    mk("1500", "合成可疑暫緩1500", { inews: { show: "1500", key: "k2", hold: "suspect" } }),
+    mk("1500", "合成冷卻暫緩1500", { inews: { show: "1500", key: "k3", hold: "cooldown" } }),
+    mk("1500", "合成待確認1500", { inews: { show: "1500", key: "k4", hold: "confirm" } }),
+    mk("1500", "合成當節新稿1500"),
+  ];
+  const entries = L.otherWrittenEntries(items, new Set(), new Set(), slugOf);
+  assert.deepEqual(entries.map((e) => e.showKey), ["1500|合成當節新稿1500"]);
+});

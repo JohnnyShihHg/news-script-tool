@@ -1422,6 +1422,8 @@ struct MatchResultDto {
     cross_day: bool,
     /// 預列區的 (X) 稿（v0.3.23）：status 照 keep_refresh 寫入，slug 前面加 (X)。
     prelisted: bool,
+    /// `status == "in_doc"` 且文件命中行屬於本節次的寫入紀錄（非較早節次重播、非未到時間的 `(抓18)`）。
+    same_show_in_doc: bool,
 }
 
 /// 比對時用的日期段落。
@@ -2461,7 +2463,14 @@ async fn compare_with_collab_doc(
     let results: Vec<MatchResultDto> = entries
         .iter()
         .map(|e| {
-            let q = EntryQuery { slug: &e.slug, time: &e.time, title: &e.title, show: &e.show, range: ranges.get(&e.show) };
+            let q = EntryQuery {
+                slug: &e.slug,
+                time: &e.time,
+                title: &e.title,
+                show: &e.show,
+                range: ranges.get(&e.show),
+                divider_position: cfg.inews.divider_position,
+            };
             let r = match_in_days(q, &days, &doc_text, &cfg.markers.refresh_keywords, title_strip);
             counts[match r.status {
                 MatchStatus::ToCut => 0,
@@ -2496,6 +2505,7 @@ async fn compare_with_collab_doc(
                 prelisted: r.status == MatchStatus::PreListed,
                 matched_line: r.matched_line,
                 cross_day: r.cross_day,
+                same_show_in_doc: r.same_show_in_doc,
             }
         })
         .collect();

@@ -2656,6 +2656,7 @@ async function compareWithCollabDoc({ silent = false, skipUnknownReview = false 
       item.crossDay = !!r.cross_day;
       item.prelisted = !!r.prelisted;
       item.alreadyInDoc = isAlreadyInDoc(r);
+      item.docInShow = typeof r.same_show_in_doc === "boolean" ? r.same_show_in_doc : item.alreadyInDoc;
       item.included = decideInclusion(r, item.defaultIncluded, item.userIncluded);
       // 已濾除 entries are matched so their badge and the duplicate guard are right,
       // but they stay out of the tally: it reads as "how much of today's run is left

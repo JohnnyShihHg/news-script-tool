@@ -1362,7 +1362,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     events = sources.write_events(day) + sources.extra_writes(day, root)
     # 播出日的鐘點：隔天凌晨記成 24:xx（24 節 00:02 寫入的稿＝"24:02"），才比得過 since／until
     if since:
-        events = [ev for ev in events if day_clock(ev.when, day)[:5] >= since]
+        events = [ev for ev in events if _event_in_since(ev, day, since)]
     if until:
         events = [ev for ev in events if day_clock(ev.when, day)[:5] < until]
     rundowns = load_rundowns(day)
@@ -1377,9 +1377,10 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     plan = []
     bs_slugs: set[str] = set()     # 專題 BS：照 LIVE 用標題條剪整段、不跳主播導言
     tops = load_tops(day, root, cfg["xml_refresh_minutes"], log, cfg["rundown_url"])
+    airs = sources.aired(day)
     written_bars: list[tuple[float, str, Texts]] = []   # every written story, for telling stories apart
     for ev in events:
-        h = (ev.when - midnight).total_seconds()
+        h, _, _ = _resolve_search_hint(ev, airs, midnight, cfg)
         r, _ = find_story(rundowns, ev.slug, day, h)
         if r is not None:
             written_bars.append((h, ev.slug, Texts(story_bars(r), tops.get(ev.slug, []))))
@@ -1387,7 +1388,6 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     found = sources.stories(day)
     noted = sources.blocked_by_note(day, found)
     secs = sources.sections(day)
-    airs = sources.aired(day)
     refreshes = sources.refresh_signals(day)
     last_key: dict[str, str] = {}                  # slug → 這個 slug 最近一次播出的紀錄鍵
     quiet: dict[int, float] = {}                   # id(rec) → 寫入前文稿工具停擺的開始（當天秒數）
@@ -1512,24 +1512,23 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             # 只給草稿不出片；剪輯頁看過抓得準按「對」，下一輪才出片
             rec.hold = True
             rec.notes.append(f"前一天 {prev[ev.slug]['written'][:5]} 寫過、今天又抓新：只給草稿不出片，按「對」才出片")
-        hint = (ev.when - midnight).total_seconds()
-        r, notes = find_story(rundowns, ev.slug, day, hint)
-        rec.notes += notes
         # 寫入紀錄附的播出時間優先（0.4.25 起每則都有）；舊紀錄只有每輪「最後納入」那一則（12/14 鄭嗆不提名
         # 13:22 播，工具暫停 24 分鐘、13:42 才寫入，又不是最後納入，剪輯去錯時間點找）
-        air = ev.aired or sources.aired_before(airs, ev.slug, ev.when)
-        if air is not None and not ev.manual and \
-                cfg["late_write_seconds"] < (ev.when - air).total_seconds() <= cfg["late_write_max_seconds"]:
+        hint, air, used_air = _resolve_search_hint(ev, airs, midnight, cfg)
+        r, notes = find_story(rundowns, ev.slug, day, hint)
+        rec.notes += notes
+        if used_air and air is not None:
             # written late (paused while the user worked, or held for the next show's divider): the search
             # window goes by when the tool took it in as aired (12/06 華裔廚遇襲 06:54 taken in, 07:01 written)
-            hint = (air - midnight).total_seconds() + 60.0
             rec.notes.append(f"整理工具晚 {(ev.when - air).total_seconds() / 60:.0f} 分鐘才寫入，"
                              f"改從 {air:%H:%M:%S}（工具納入時間）找")
         if r is None:
             rec.status, rec.reason = SKIP, "rundown 找不到這個 slug"
             continue
-        # the show is the one the script tool was writing into (it changes show early), else the rundown's
-        rec.show, rec.style = sources.section_at(secs, ev.when) or r.show, r.style
+        # 延遲認到的 [別台寫入]（例如重開 App 或換節後補認較早播出的稿）以 rundown 所屬節次為準，
+        # 避免誤歸到寫入當下已換過去的新節次；一般寫入維持以工具當時節次為準（含提早換節）。
+        rec.show = (r.show or sources.section_at(secs, ev.when)) if (used_air and ev.other) else (sources.section_at(secs, ev.when) or r.show)
+        rec.style = r.style
         bars = story_bars(r)
         rec.title = found.get(ev.slug, ("", ""))[1] or (bars[0] if bars else "")   # the title the script tool writes
         live = r.style.strip().lower() in live_styles
@@ -1811,6 +1810,34 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     save_state(root, day, kept)
     write_report(root, day, kept)
     return recs
+
+
+OTHER_LATE_MAX_SECONDS = 7200   # [別台寫入] 附有明確 rundown 播出時間時，容許補認同節較早的稿（含兩小時併節）
+
+
+def _event_in_since(ev: sources.WriteEvent, day: date, since: str) -> bool:
+    """篩選 watch 模式自 since 起要剪的事件：
+    一般寫入看寫入時間；[別台寫入] 若附有 rundown 播出時間（ev.aired），兩者都必須 >= since，
+    避免重開 App 補掃到上一節較早（例如 14:00 節）的稿在 15:53 一次記成 [別台寫入] 時穿過 since（14:50）。"""
+    if not since:
+        return True
+    if day_clock(ev.when, day)[:5] < since:
+        return False
+    if ev.other and ev.aired is not None and day_clock(ev.aired, day)[:5] < since:
+        return False
+    return True
+
+
+def _resolve_search_hint(ev: sources.WriteEvent, airs: dict[str, list[tuple[datetime, datetime]]],
+                         midnight: datetime, cfg: dict) -> tuple[float, datetime | None, bool]:
+    """算出這則事件在 ch04 與 rundown 的搜尋中心時間（當天秒數），以及是否採用了較早的播出時間。"""
+    hint = (ev.when - midnight).total_seconds()
+    air = ev.aired or sources.aired_before(airs, ev.slug, ev.when)
+    max_late = (max(cfg["late_write_max_seconds"], OTHER_LATE_MAX_SECONDS)
+                if (ev.other and ev.aired is not None) else cfg["late_write_max_seconds"])
+    if air is not None and not ev.manual and cfg["late_write_seconds"] < (ev.when - air).total_seconds() <= max_late:
+        return (air - midnight).total_seconds() + 60.0, air, True
+    return hint, air, False
 
 
 def keep_unjudged(on_file: dict[str, dict], recs: dict[str, Record]) -> dict[str, Record]:

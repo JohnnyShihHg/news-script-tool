@@ -210,5 +210,122 @@ class SameShowRefreshAutoTests(unittest.TestCase):
                 self.assertEqual(recs2[slug].written, "19:04:28")
 
 
+class OtherWriteSinceAndHintTests(unittest.TestCase):
+    def test_stale_other_write_before_since_is_filtered_out(self) -> None:
+        day = date(2026, 12, 17)
+        # 15:53 重開補掃記進來的 1400 節舊稿（aired 13:55 / 14:41）必須被 since=14:50 濾掉
+        old_show_ev = sources.WriteEvent(
+            datetime(2026, 12, 17, 15, 53, 33),
+            "合成舊節稿1400",
+            False,
+            aired=datetime(2026, 12, 17, 14, 1, 20),
+            other=True,
+        )
+        # 同輪記進來的 1500 節稿（aired 15:02）應保留
+        cur_show_ev = sources.WriteEvent(
+            datetime(2026, 12, 17, 15, 53, 33),
+            "合成當節稿1500",
+            False,
+            aired=datetime(2026, 12, 17, 15, 2, 8),
+            other=True,
+        )
+        # 沒附播出時間的舊格式 [別台寫入] 仍照寫入時間判斷
+        no_air_ev = sources.WriteEvent(
+            datetime(2026, 12, 17, 15, 53, 33),
+            "合成舊格式1500",
+            False,
+            aired=None,
+            other=True,
+        )
+        self.assertFalse(auto._event_in_since(old_show_ev, day, "14:50"))
+        self.assertTrue(auto._event_in_since(cur_show_ev, day, "14:50"))
+        self.assertTrue(auto._event_in_since(no_air_ev, day, "14:50"))
+        # 跨午夜 24 節（00:05 記、23:58 播）相對於 since=23:50 必須通過
+        midnight_ev = sources.WriteEvent(
+            datetime(2026, 12, 18, 0, 5, 10),
+            "合成跨夜2400",
+            False,
+            aired=datetime(2026, 12, 17, 23, 58, 0),
+            other=True,
+        )
+        self.assertTrue(auto._event_in_since(midnight_ev, day, "23:50"))
+
+    def test_delayed_other_write_uses_aired_hint_up_to_two_hours_and_rundown_show(self) -> None:
+        day = date(2026, 12, 17)
+        midnight = datetime.combine(day, datetime.min.time())
+        cfg = dict(auto.DEFAULTS)
+        # 15:02 播出、15:53 才透過 [別台寫入] 記到（晚 51 分鐘 > 預設 30 分鐘）
+        ev_1500 = sources.WriteEvent(
+            datetime(2026, 12, 17, 15, 53, 33),
+            "合成當節晚認1500",
+            False,
+            aired=datetime(2026, 12, 17, 15, 2, 8),
+            other=True,
+        )
+        hint, air, used_air = auto._resolve_search_hint(ev_1500, {}, midnight, cfg)
+        self.assertTrue(used_air)
+        self.assertEqual(air, datetime(2026, 12, 17, 15, 2, 8))
+        self.assertAlmostEqual(hint, 15 * 3600 + 2 * 60 + 8 + 60.0)
+
+        # 端對端驗證 process_day：since="14:50" 時 1400 舊稿完全不進 state；1500 稿改用 15:02 搜尋且歸類 1500
+        ev_1400 = sources.WriteEvent(
+            datetime(2026, 12, 17, 15, 53, 33),
+            "合成舊節補掃1400",
+            False,
+            aired=datetime(2026, 12, 17, 14, 1, 20),
+            other=True,
+        )
+        story_1500 = RundownStory(slug="合成當節晚認1500", style="SOT", tape_seconds=60, bars=["合成當節標題"], show="1500")
+        tp = sources.Tape("t1.mxf", 65.0, datetime(2026, 12, 17, 14, 50, 0))
+        seen_hints: list[tuple[float, float]] = []
+
+        def fake_cut_points(rec, _rows, _segs, _texts, _others, a, b, *_rest):
+            seen_hints.append((a, b))
+            rec.start, rec.end = 54130.0, 54190.0
+            rec.start_clock, rec.end_clock = "15:02:10.000", "15:03:10.000"
+            rec.check = "對上"
+
+        dummy_index = mock.MagicMock()
+        dummy_index.rows_between.return_value = []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg.update({"output_root": str(root), "render": False, "start_trim_frames": 0})
+            import contextlib
+            patches = [
+                mock.patch.object(sources, "write_events", side_effect=lambda d: [ev_1400, ev_1500] if d == day else []),
+                mock.patch.object(sources, "extra_writes", return_value=[]),
+                mock.patch.object(sources, "renewed", return_value=set()),
+                mock.patch.object(sources, "prelisted", return_value=set()),
+                mock.patch.object(sources, "stories", return_value={"合成當節晚認1500": ("", "合成當節標題")}),
+                mock.patch.object(sources, "blocked_by_note", return_value={}),
+                # 模擬 14:50→15:52 停擺、15:55 已換到 1600 的節次紀錄
+                mock.patch.object(sources, "sections", return_value=[
+                    (datetime(2026, 12, 17, 14, 50, 0), "1400"),
+                    (datetime(2026, 12, 17, 15, 52, 1), "1500"),
+                    (datetime(2026, 12, 17, 15, 55, 8), "1600"),
+                ]),
+                mock.patch.object(sources, "aired", return_value={}),
+                mock.patch.object(sources, "refresh_signals", return_value={}),
+                mock.patch.object(sources, "load_tapes", return_value={"合成當節晚認1500": [tp]}),
+                mock.patch.object(auto, "load_rundowns", return_value={day: {"1500": [story_1500]}}),
+                mock.patch.object(auto, "load_tops", return_value={}),
+                mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 53400.0)]),
+                mock.patch.object(auto, "recording_ready", return_value=True),
+                mock.patch.object(auto, "cut_points", side_effect=fake_cut_points),
+                mock.patch.object(auto, "skip_dissolve_head"),
+                mock.patch.object(auto, "check_tail"),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                recs = auto.process_day(day, cfg, dummy_index, lambda _m: None, datetime(2026, 12, 17, 16, 0, 0), since="14:50")
+                self.assertNotIn("合成舊節補掃1400", recs)
+                self.assertIn("合成當節晚認1500", recs)
+                self.assertEqual(recs["合成當節晚認1500"].show, "1500")
+                self.assertEqual(len(seen_hints), 1)
+                self.assertLess(seen_hints[0][0], 15 * 3600 + 2 * 60 + 8)
+                self.assertGreater(seen_hints[0][1], 15 * 3600 + 2 * 60 + 8)
+
+
 if __name__ == "__main__":
     unittest.main()

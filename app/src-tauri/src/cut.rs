@@ -164,6 +164,46 @@ pub fn cut_save_review(
     )
 }
 
+/// 解析「開資料夾」要打開的目標：
+/// - 傳入的檔案或資料夾存在且在 root 內 → 直接選取／開啟它；
+/// - 傳入的路徑指向已存在的 root 外部位置 → 拒絕；
+/// - 成品檔案還沒出來或已被搬走 → 往上找第一個存在且在 root 內的父資料夾（例如 `MMDD\1600`），
+///   都找不到才退回 root。
+fn resolve_reveal_target(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return inside_root(root, root);
+    }
+    let req = Path::new(trimmed);
+    if req.exists() {
+        return inside_root(root, req);
+    }
+    let mut cur = req.parent();
+    while let Some(dir) = cur {
+        if dir.exists() {
+            if let Ok(p) = inside_root(root, dir) {
+                return Ok(p);
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    inside_root(root, root)
+}
+
+/// 組給 Windows `explorer.exe` 的原始參數（搭配 `CommandExt::raw_arg`）：
+/// Rust 的 `Command::arg("/select,E:\...\a b.mp4")` 遇到空白會把整個參數包成 `"/select,..."`，
+/// explorer 認不得引號裡的 `/select,` 就會退回單純開檔案總管；必須把 `/select,` 留在引號外、
+/// 只把路徑包在引號內：`/select,"E:\...\a b.mp4"`（同時保護空白與逗號）。
+fn explorer_reveal_arg(shown: &str, is_file: bool) -> String {
+    let clean = shown.replace('"', "").replace('/', "\\");
+    if is_file {
+        format!("/select,\"{clean}\"")
+    } else {
+        format!("\"{clean}\"")
+    }
+}
+
 #[tauri::command]
 pub fn cut_reveal(
     window: tauri::Window,
@@ -172,20 +212,22 @@ pub fn cut_reveal(
 ) -> Result<(), String> {
     require_main_window(&window)?;
     let root = cut_root(&state);
-    // 成品還沒出來時，開它應該在的資料夾。
-    let target = if Path::new(&path).exists() {
-        PathBuf::from(&path)
-    } else {
-        root.clone()
-    };
-    let p = inside_root(&root, &target)?;
+    let p = resolve_reveal_target(&root, &path)?;
     // canonicalize 在 Windows 會加 \\?\ 或 \\?\UNC\ 前綴，explorer 不認得；沿用 cutter::plain_path 正確還原。
     let shown = crate::cutter::plain_path(p.clone()).display().to_string();
     let mut cmd = std::process::Command::new("explorer");
-    if p.is_file() {
-        cmd.arg(format!("/select,{shown}"));
-    } else {
-        cmd.arg(shown);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(explorer_reveal_arg(&shown, p.is_file()));
+    }
+    #[cfg(not(windows))]
+    {
+        if p.is_file() {
+            cmd.arg(format!("/select,{shown}"));
+        } else {
+            cmd.arg(shown);
+        }
     }
     cmd.spawn()
         .map(|_| ())
@@ -1413,5 +1455,55 @@ mod tests {
         assert!(valid_iso_day("../2026-12-15").is_err());
         let hint = old_cutter_hint("error: invalid choice: 'evening'", r"C:\old");
         assert!(hint.contains("舊版") && hint.contains(r"C:\old"));
+    }
+
+    #[test]
+    fn explorer_reveal_arg_keeps_select_flag_outside_quotes_for_spaces_and_commas() {
+        assert_eq!(
+            explorer_reveal_arg(r"E:\自動剪輯\1217\1600\最新》合成標題 有空白,逗號.mp4", true),
+            r#"/select,"E:\自動剪輯\1217\1600\最新》合成標題 有空白,逗號.mp4""#
+        );
+        assert_eq!(
+            explorer_reveal_arg(r"E:\自動剪輯\1217\1600", false),
+            r#""E:\自動剪輯\1217\1600""#
+        );
+        // 即使路徑混入斜線也能統一轉成 explorer 認得的反斜線
+        assert_eq!(
+            explorer_reveal_arg("E:/自動剪輯/1217/1600/合成 檔.mp4", true),
+            r#"/select,"E:\自動剪輯\1217\1600\合成 檔.mp4""#
+        );
+    }
+
+    #[test]
+    fn resolve_reveal_target_selects_file_or_falls_back_to_nearest_parent_inside_root() {
+        let root = temp_root("reveal");
+        let outside = temp_root("reveal-outside");
+        let show_dir = root.join("1217").join("1600");
+        std::fs::create_dir_all(&show_dir).unwrap();
+        let clip = show_dir.join("合成 標題.mp4");
+        std::fs::write(&clip, b"mp4").unwrap();
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, b"x").unwrap();
+
+        // 檔案存在：回傳檔案本身
+        let p_file = resolve_reveal_target(&root, &clip.display().to_string()).unwrap();
+        assert!(p_file.is_file());
+        assert_eq!(p_file, std::fs::canonicalize(&clip).unwrap());
+
+        // 檔案不存在但所屬節次資料夾存在：退回節次資料夾而非 root
+        let missing = show_dir.join("已搬走.mp4");
+        let p_parent = resolve_reveal_target(&root, &missing.display().to_string()).unwrap();
+        assert!(p_parent.is_dir());
+        assert_eq!(p_parent, std::fs::canonicalize(&show_dir).unwrap());
+
+        // 空路徑：開 root
+        let p_root = resolve_reveal_target(&root, "").unwrap();
+        assert_eq!(p_root, std::fs::canonicalize(&root).unwrap());
+
+        // root 外部既有檔案：拒絕
+        assert!(resolve_reveal_target(&root, &outside_file.display().to_string()).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

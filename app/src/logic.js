@@ -424,6 +424,7 @@
       matchStatus: null, // null | "to_cut" | "keep_refresh" | "removed"
       matchedLine: null,
       alreadyInDoc: false,
+      docInShow: null,
       // Collapsed by default: a full day is ~16 entries and reviewing means scanning
       // slugs and statuses, not reading every body. Editing is one click away.
       collapsed: true,
@@ -2194,13 +2195,18 @@
    * 回傳這一輪應該記進 `[別台寫入]` 的精確命中項目（`{ item, slug, showKey }`），
    * 以 `showKey`（`節次|slug`）去重，避免同輪兩節同 slug 被吞掉、或把尚未寫入的另一節提前標成已記、
    * 或在組 `｜播出` 時間時誤取到前一個節次的時間。
+   * 同時擋掉：
+   * - `docInShow === false`：協作文件命中的是較早節次遺留的舊行（例如 1200 寫過、1500 重播）
+   *   或時間未到的 `(抓18)` 標記，並非這一節別台新寫入的稿；
+   * - `i.inews?.hold`：異常冷卻／可疑稿／待確認暫緩稿，不提前記 `[別台寫入]`。
    */
   function otherWrittenEntries(items, written, logged, slugOf, prints = new Set()) {
     const out = [];
     const seen = new Set();
     for (const i of items ?? []) {
       const slug = slugOf(i);
-      if (!slug || !i.alreadyInDoc || i.crossDay || i.prelisted || !isOutputBucket(i.bucket)) continue;
+      if (!slug || !i.alreadyInDoc || i.crossDay || i.prelisted || i.docInShow === false || !isOutputBucket(i.bucket)) continue;
+      if (i.inews?.hold) continue;
       const showKey = i.inews?.show ? `${i.inews.show}|${slug}` : slug;
       if (written.has(slug) || written.has(showKey) || logged.has(slug) || logged.has(showKey) || seen.has(showKey)) continue;
       const print = contentPrint(i);
