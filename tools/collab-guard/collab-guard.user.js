@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      1.8.0
+// @version      1.9.0
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去。只讀不改文件內容。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -45,6 +45,7 @@
     backfillWhenHidden: false, // 縮小／背景時也補讀。Chrome 背景分頁不補；App 的協作視窗設 true
     backfillTimeoutSeconds: 60, // 補讀請求超過這麼久沒回來就當失敗（1.4.1）
     coldRetrySeconds: 30,      // 開頁補讀失敗或逾時後多久再試
+    returnBackfillHiddenSeconds: 60, // 背景分頁切回前景：離開超過這麼久主動補讀一次（1.9.0，0 = 關閉）
     staleReload: true,         // 補讀後還是收不到：你 30 秒沒打字、沒有待上傳就自動重整
     staleReloadCooldownMinutes: 10, // 這種重整兩次至少間隔這麼久
     debugScroll: false,        // 開了會在 console 印出每一次程式捲動的來源堆疊
@@ -64,7 +65,7 @@
   // 1.6.0：syncedAt＝最後一次看到頁面寫「已同步」（而且沒有收不到別人內容）的時間，
   // pushedAt＝最後一次推送成功的時間（毫秒）。App 用來判斷自己寫的稿有沒有真的推上伺服器：
   // 推上去之後才從文件消失的，是有人刪掉的，不再自動重寫（使用者 11/28 決定）。
-  const publicState = { version: "1.8.0", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "1.9.0", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -128,6 +129,8 @@
   const STALE_RELOAD_KEY = "collabGuardStaleReloadAt";
   const STALE_LOG_KEY = "collabGuardStaleEvents";
   const stale = { count: 0, since: 0, lastDomAt: Date.now(), cursor: "", gap: null, gapConfirmed: false, reason: "" };
+  // 補讀狀態放外層，讓推送看門狗 canNudgePush 與第 7 節共用同一份物件（1.9.0）。
+  const backfill = { wanted: false, inFlight: false, cold: false, turn: 0, drainingTurn: 0, lastAt: 0, lastDoneAt: 0, count: 0, recent: [], shapeBefore: null, uselessLast: false };
   // 1.7.0：大筆上傳（多半是整份快照）的紀錄，另外存一份，免得把上面的事件紀錄洗掉。
   // 11/28 Chrome 分頁 15:50 補讀「完成」但畫面還是停在 14:01，小幫手 16:19 重開時跟伺服器
   // 要的整份也缺那一段，其他電腦卻都正常。懷疑伺服器的快照被一個落後的分頁蓋掉，要有紀錄才知道。
@@ -162,7 +165,18 @@
   //
   // 補送的是「伺服器還缺的部分」，沒缺就什麼都不送，所以多戳沒有副作用。
   // 注意它有 48,000 字元上限、超過會靜默放棄，所以是「不讓它累積」而不是根治。
+  // 1.9.0：開頁補讀還沒完成、正在補讀、已確定落後、或頁面還沒載完／斷線時絕不戳推送，
+  // 避免落後的舊快取分頁把過期狀態推上伺服器。
+  function canNudgePush() {
+    if (CONFIG.coldBackfill && !publicState.coldBackfillDone) return false;
+    if (backfill.inFlight || backfill.wanted) return false;
+    if (stale.gapConfirmed || stale.count > 0) return false;
+    if (/^(正在載入共同文章|連線中|離線)/.test(findStatusText())) return false;
+    return true;
+  }
+
   function nudgePush() {
+    if (!canNudgePush()) return;
     try {
       window.dispatchEvent(new Event("pagehide"));
     } catch (e) {
@@ -392,11 +406,11 @@
   function startGuard() {
   setInterval(nudgePush, CONFIG.pushEverySeconds * 1000);
   // 開頁補讀（1.4.0，第 7 節）：冷啟動讀到「已同步」就排；狀態文字改了或找不到時，保底
-  // 在編輯器出現 15 秒後排。
+  // 在編輯器出現 15 秒後排。1.9.0：登入頁停超過 30 秒導致 watchColdStart 提前結束時，也直接看目前狀態文字。
   if (CONFIG.coldBackfill) {
     const shownAt = Date.now();
     const coldTimer = setInterval(() => {
-      if (cold.seconds !== null || Date.now() - shownAt > 15_000) {
+      if (cold.seconds !== null || /^(已同步|同步中|待同步)/.test(findStatusText()) || Date.now() - shownAt > 15_000) {
         clearInterval(coldTimer);
         requestColdBackfill();
       }
@@ -496,16 +510,25 @@
   // ---- 3. 攔 fetch，知道同步到底有沒有在動 --------------------------------
   const originalFetch = window.fetch;
   window.fetch = function (input, init) {
-    const url = typeof input === "string" ? input : input?.url || "";
+    const isUrlObj = typeof URL !== "undefined" && input instanceof URL;
+    const isReqObj = typeof Request !== "undefined" && input instanceof Request;
+    const url = typeof input === "string" ? input : isUrlObj ? input.href : input?.url || "";
     const isSync = url.includes("/api/sync");
-    const isWrite = isSync && (init?.method || "GET").toUpperCase() === "POST";
+    const method = (init?.method || (isReqObj ? input.method : "") || "GET").toUpperCase();
+    const isWrite = isSync && method === "POST";
     // 背景補讀（第 7 節）：把頁面自己下一次的拉取改成「從頭拉」，伺服器會回整份快照，
     // 頁面照它平常的流程套上去。只改網址，不自己另外發請求。
+    // 1.9.0：支援 URL／Request 物件，並強制 cache: "no-store" 避免 Chrome 回傳舊快取的 after=0 回應。
     let callArgs = arguments;
+    const canRewriteUrl = typeof input === "string" || isUrlObj || isReqObj;
     // 網址裡沒有 after= 就改不成「從頭拉」，這一次不算補讀（1.4.1：以前會被當成補讀成功）。
-    const turn = isSync && !isWrite && typeof input === "string" && /[?&]after=\d+/.test(url) ? takeBackfillTurn() : 0;
+    const turn = isSync && !isWrite && canRewriteUrl && /[?&]after=\d+/.test(url) ? takeBackfillTurn() : 0;
     const isBackfill = turn > 0;
-    if (isBackfill) callArgs = [url.replace(/([?&]after=)\d+/, "$10"), init];
+    if (isBackfill) {
+      const nextUrl = url.replace(/([?&]after=)\d+/, "$10");
+      const nextInit = { ...(init || {}), cache: "no-store" };
+      callArgs = isReqObj ? [new Request(nextUrl, input), nextInit] : [nextUrl, nextInit];
+    }
     return originalFetch.apply(this, callArgs).then(
       (res) => {
         if (isSync) {
@@ -515,7 +538,7 @@
               publicState.pushedAt = state.lastPushAt;
               const size = bodySize(init?.body);
               if (size >= BIG_PUSH_CHARS) {
-                const lagging = stale.gapConfirmed || stale.count > 0;
+                const lagging = stale.gapConfirmed || stale.count > 0 || (CONFIG.coldBackfill && !publicState.coldBackfillDone);
                 console.info(`[守門員] 大筆上傳 ${size} 字${lagging ? "（這一頁正在收不到別人的內容）" : ""}`);
                 pushLog(BIG_PUSH_LOG_KEY, { size, lagging, hidden: document.hidden, ...editorShape() });
               }
@@ -525,12 +548,14 @@
               // 另外讀一份副本看收到什麼；頁面自己讀的那份不受影響。
               res.clone().json().then((p) => noteIncoming(p, url, turn)).catch(() => {
                 if (isBackfill) finishBackfill(false, turn);
+                else if (backfill.drainingTurn) finishBackfill(false, backfill.drainingTurn);
               });
             }
             state.lastError = "";
           } else {
             state.lastError = `同步 HTTP ${res.status}`;
             if (isBackfill) finishBackfill(false, turn);
+            else if (backfill.drainingTurn) finishBackfill(false, backfill.drainingTurn);
           }
         }
         return res;
@@ -538,6 +563,7 @@
       (err) => {
         if (isSync) state.lastError = `同步連線失敗：${err}`;
         if (isBackfill) finishBackfill(false, turn);
+        else if (backfill.drainingTurn) finishBackfill(false, backfill.drainingTurn);
         throw err;
       },
     );
@@ -572,8 +598,23 @@
   // turn：第幾次補讀。逾時之後才回來的回應對不上目前這一次，就不算（1.4.1）。
   // shapeBefore：補讀發出去時的畫面（1.7.0）。uselessLast：上一次補讀完成了畫面卻完全沒變，
   // 下次再偵測到收不到就不再補讀（多半是伺服器的快照本身就缺），直接走自動重整。
-  const backfill = { wanted: false, inFlight: false, cold: false, turn: 0, lastAt: 0, lastDoneAt: 0, count: 0, recent: [], shapeBefore: null, uselessLast: false };
   const BACKFILL_SETTLE_MS = 3000; // 補讀回來後等頁面套上去再量畫面
+  let hiddenSince = document.hidden ? Date.now() : 0;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (!hiddenSince) hiddenSince = Date.now();
+      return;
+    }
+    const awayMs = hiddenSince ? Date.now() - hiddenSince : 0;
+    hiddenSince = 0;
+    const longAway = CONFIG.returnBackfillHiddenSeconds > 0 && awayMs >= CONFIG.returnBackfillHiddenSeconds * 1000;
+    if (longAway || stale.gap || stale.gapConfirmed || stale.count > 0) {
+      const reason = longAway
+        ? `背景分頁停了 ${Math.round(awayMs / 1000)} 秒後切回`
+        : "切回分頁時偵測到同步落後";
+      requestBackfill(reason);
+    }
+  });
 
   function logStaleEvent(kind, detail) {
     console.warn(`[守門員] ${kind}`, detail || "");
@@ -593,14 +634,49 @@
 
   function noteIncoming(payload, url, turn) {
     if (turn) {
-      finishBackfill(Array.isArray(payload?.updates) && payload.updates.length > 0, turn);
+      const ok = Array.isArray(payload?.updates) && payload.updates.length > 0;
+      if (ok && payload?.hasMore) {
+        // 補讀結果分頁回傳中（hasMore: true）：等最後一頁回來才算完成，避免提早亮 coldBackfillDone。
+        backfill.drainingTurn = turn;
+        return;
+      }
+      finishBackfill(ok, turn);
+      return;
+    }
+    if (backfill.drainingTurn) {
+      if (payload && !payload.hasMore) {
+        finishBackfill(true, backfill.drainingTurn);
+      }
       return;
     }
     if (!payload || payload.hasMore) return;
     const ups = Array.isArray(payload.updates) ? payload.updates : [];
+    const after = Number((url.match(/[?&]after=(\d+)/) || [])[1] || 0);
+    const snapCursor = Number(payload.snapshotCursor);
+    const nextCursor = Number(payload.nextCursor);
+    // 1.9.0：伺服器已把快照推進到本機進度之後（即使這輪沒人打字、updates 是空的），
+    // 代表中間逐筆更新已被壓縮刪除，本機靠 after=N 永遠補不回來，立刻排補讀。
+    if (
+      after > 0 &&
+      ((Number.isFinite(snapCursor) && snapCursor > after) || (!ups.length && Number.isFinite(nextCursor) && nextCursor > after))
+    ) {
+      const targetCursor = Number.isFinite(snapCursor) && snapCursor > after ? snapCursor : nextCursor;
+      if (!stale.gap) stale.gap = { from: after + 1, to: targetCursor };
+      if (!stale.gapConfirmed) {
+        stale.gapConfirmed = true;
+        logStaleEvent("伺服器快照已超過本機進度", {
+          after,
+          snapshotCursor: Number.isFinite(snapCursor) ? snapCursor : null,
+          nextCursor: Number.isFinite(nextCursor) ? nextCursor : null,
+        });
+      }
+      if (!document.hidden || CONFIG.backfillWhenHidden) {
+        requestBackfill(`伺服器進度（${targetCursor}）已超過本機（${after}）`);
+      }
+      return;
+    }
     if (!ups.length) return;
 
-    const after = Number((url.match(/[?&]after=(\d+)/) || [])[1] || 0);
     const cursors = ups.map((e) => Number(e?.cursor)).filter((c) => Number.isFinite(c) && c > 0);
     if (after > 0 && cursors.length) {
       const first = Math.min(...cursors);
@@ -703,6 +779,7 @@
     // 不是目前這一次（逾時之後才回來的）就不理。頁面照樣會把它套上去，只是不算數。
     if (!backfill.inFlight || turn !== backfill.turn) return;
     backfill.inFlight = false;
+    backfill.drainingTurn = 0;
     const wasCold = backfill.cold;
     backfill.cold = false;
     if (!ok) {
@@ -745,6 +822,7 @@
     const stalled = heuristic || stale.gapConfirmed;
     if (!stalled) {
       stale.reason = "";
+      reloadBlockedLogged = false;
       return false;
     }
     stale.reason = stale.gapConfirmed

@@ -386,7 +386,7 @@ if (-not $browser) {
   $guardConcurrency = if ($env:GITHUB_ACTIONS -eq "true") { 2 } else { [Math]::Min(4, [Math]::Max(1, [int]([Environment]::ProcessorCount / 2))) }
 
   Step "守門員 fake-stale.html 每個 mode"
-  $staleModes = @("ok", "stale", "gap", "gapok", "hard", "typing", "hidden", "echo", "cold", "coldhidden", "toolwrite", "coldhang", "nochange", "bigpush")
+  $staleModes = @("ok", "stale", "gap", "gapok", "hard", "typing", "hidden", "echo", "cold", "coldhidden", "toolwrite", "coldhang", "nochange", "bigpush", "snapshotgap", "tabreturn", "stalenopush")
   $staleSpecs = @($staleModes | ForEach-Object { @{ RelPath = "tools\collab-guard\tests\fake-stale.html"; Query = "?mode=$_"; BudgetMs = 40000 } })
   $staleDoms = Open-PagesBatch $staleSpecs $guardConcurrency
   for ($i = 0; $i -lt $staleModes.Count; $i++) {

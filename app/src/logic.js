@@ -1149,7 +1149,8 @@
    * held card is never carried: it was held because this round could not be trusted,
    * so once it is gone from the rundown it is gone.
    */
-  function mergeInewsItems(previous, fresh, writtenKeys) {
+  function mergeInewsItems(previous, fresh, writtenKeys, opts = {}) {
+    const carryPending = opts.carryPending !== false;
     const prevById = new Map((previous ?? []).filter((p) => p.inews).map((p) => [p.id, p]));
     const freshIds = new Set(fresh.map((f) => f.id));
     const freshShows = new Set(fresh.filter((f) => f.inews).map((f) => f.inews.show));
@@ -1167,10 +1168,13 @@
       }
       return p;
     });
-    const carried = (previous ?? []).filter(
-      (p) =>
-        p.inews && !p.inews.hold && !freshIds.has(p.id) && !freshShows.has(p.inews.show) && isPendingWrite(p, writtenKeys)
-    );
+    // 僅比對模式（carryPending: false）這台電腦不寫入，不跨節累積未寫卡片。
+    const carried = carryPending
+      ? (previous ?? []).filter(
+          (p) =>
+            p.inews && !p.inews.hold && !freshIds.has(p.id) && !freshShows.has(p.inews.show) && isPendingWrite(p, writtenKeys)
+        )
+      : [];
     return [...carried, ...merged];
   }
 
@@ -1616,21 +1620,80 @@
   }
 
   /**
+   * 這台電腦目前的自動刷新模式：
+   * - "full"：正常自動刷新（讀 iNEWS → 比對 → 校正時間 → 產生關鍵字 → 寫入／等確認）。
+   * - "observe"：僅刷新與比對，絕不寫入協作文件、不校正時間、不產生關鍵字、不跳未知樣式審查。
+   *   適用兩種情況：（1）設定開了「僅刷新比對、不寫入」；（2）自動刷新關著、但本機自動剪輯運作中，
+   *   必須持續讀 iNEWS 更新 rundown 並比對協作文件記 `[別台寫入]`，剪輯程式才不會停在 0 則。
+   * - "off"：完全不自動讀 iNEWS。
+   */
+  function inewsRefreshMode({ autoToggle, observeOnly, cutWatchRunning } = {}) {
+    if (autoToggle) return observeOnly ? "observe" : "full";
+    if (cutWatchRunning) return "observe";
+    return "off";
+  }
+
+  /**
+   * 自動刷新這一輪要不要跑比對協作文件。
+   * - "observe"：只要畫面上有可比對的稿或還沒讀到今天的日期分隔線，每一輪都比對，確保別台事後
+   *   才寫入（含未知／待補／抓新等）也能即時記到 `[別台寫入]`；因為只讀不寫、不花 Gemini，成本很低。
+   * - "full"：維持原本條件（有新增／變動／待寫／收尾／欠分隔線／未就緒／消失追蹤才比對）。
+   */
+  function shouldCompareInRound({
+    mode,
+    addedCount,
+    changedCount,
+    pending,
+    closedShow,
+    dividerOwed,
+    collabDocReady,
+    vanishCount,
+    hasComparableItems,
+  } = {}) {
+    if (mode === "observe") return Boolean(hasComparableItems || !collabDocReady);
+    if (mode === "full") {
+      return Boolean(addedCount || changedCount || pending || closedShow || dividerOwed || !collabDocReady || vanishCount);
+    }
+    return false;
+  }
+
+  /**
+   * 剪輯頁監看列右側的 iNEWS 狀態提示（pure）。
+   */
+  function cutRefreshNote({ cutWatchRunning, mode, show, credError, compareError } = {}) {
+    if (!cutWatchRunning) return "";
+    if (credError) return `⚠ ${credError}`;
+    if (compareError) return "⚠ 協作比對失敗（將自動重試）";
+    if (mode === "full") return show ? `iNEWS 自動刷新中（${show}）` : "iNEWS 自動刷新中";
+    if (mode === "observe") return show ? `iNEWS 僅比對中（${show}）` : "iNEWS 僅比對中";
+    return "";
+  }
+
+  /**
    * 最上面狀態列要顯示的字（改版）：純顯示，不參與任何寫入判斷。
-   * now：Date；auto：自動刷新開著沒；show：iNEWS 目前節次；nextRoundAt：下一輪的毫秒時間（沒排就 null）；
+   * now：Date；auto：自動刷新開著沒；observe：是否為僅比對模式；cutObserve：是否因自動剪輯自動帶起；
+   * observeError：僅比對無法啟動時的錯誤原因（有錯時不亮綠燈）；
+   * show：iNEWS 目前節次；nextRoundAt：下一輪的毫秒時間（沒排就 null）；
    * lastWrite：{ at: 毫秒, count: 則數 } 或 null。
    */
-  function statusBarView({ now, auto, show, nextRoundAt, lastWrite }) {
+  function statusBarView({ now, auto, observe, cutObserve, observeError, show, nextRoundAt, lastWrite }) {
     const pad = (n) => String(n).padStart(2, "0");
     const hms = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-    const left = auto && nextRoundAt ? Math.max(0, Math.ceil((nextRoundAt - now.getTime()) / 1000)) : null;
+    const hasErr = Boolean(observe && observeError);
+    const active = Boolean((auto || observe) && !hasErr);
+    const left = active && nextRoundAt ? Math.max(0, Math.ceil((nextRoundAt - now.getTime()) / 1000)) : null;
     let tally = "自動刷新關閉";
-    if (auto) tally = show ? `ON AIR ${show}` : "連線 iNEWS 中";
+    if (hasErr) {
+      tally = "僅比對停擺（缺 iNEWS 帳密）";
+    } else if (observe) {
+      const tag = cutObserve ? "僅比對（供剪輯）" : "僅比對";
+      tally = show ? `${tag} ${show}` : `${tag}・連線 iNEWS 中`;
+    } else if (auto) tally = show ? `ON AIR ${show}` : "連線 iNEWS 中";
     else if (show) tally = `${show}・自動刷新關閉`;
     return {
       clock: hms(now),
       tally,
-      live: !!(auto && show),
+      live: !!(active && show),
       next: left === null ? "—" : `${Math.floor(left / 60)}:${pad(left % 60)}`,
       lastWrite: lastWrite ? `${hms(new Date(lastWrite.at))} · ${lastWrite.count} 則` : "—",
     };
@@ -2044,7 +2107,7 @@
    * kind：on／stopping／off／lost／error；action：按鈕要做 "start"／"stop"／""（不能按）。
    * starting＝剛按啟動、狀態檔還沒出現（最多等 30 秒）。
    */
-  function cutWatchView(w, starting) {
+  function cutWatchView(w, starting, refreshNote = "") {
     if (!w || w.error) return { kind: "error", text: `自動剪輯：讀不到狀態${w && w.error ? `（${w.error}）` : ""}`, button: "啟動", action: "" };
     const st = w.status || {};
     // 剪輯程式 12/09 起從「啟動前 10 分鐘」補（since），舊版只有 from
@@ -2054,7 +2117,8 @@
     if (w.stopping) return { kind: "stopping", text: "自動剪輯：停止中，這一輪做完就停", button: "停止中…", action: "" };
     if (w.running) {
       const round = st.round ? `，上一輪 ${st.round}` : "";
-      return { kind: "on", text: `自動剪輯：運作中${span}${round}`, button: "停止", action: "stop" };
+      const note = refreshNote ? `｜${refreshNote}` : "";
+      return { kind: "on", text: `自動剪輯：運作中${span}${round}${note}`, button: "停止", action: "stop" };
     }
     if (starting) return { kind: "stopping", text: "自動剪輯：啟動中…", button: "啟動中…", action: "" };
     if (w.lost) return { kind: "lost", text: "自動剪輯：沒在跑（上次沒有正常結束，可能當掉或被關掉）", button: "啟動", action: "start" };
@@ -2126,18 +2190,52 @@
    * written 只在記憶體：12/09 21:51 重裝 App 重開後，這台 21:37／21:49 才寫的三則被記成別台寫的，
    * 所以也看內容指紋。
    */
-  function otherWrittenSlugs(items, written, logged, slugOf, prints = new Set()) {
+  /**
+   * 回傳這一輪應該記進 `[別台寫入]` 的精確命中項目（`{ item, slug, showKey }`），
+   * 以 `showKey`（`節次|slug`）去重，避免同輪兩節同 slug 被吞掉、或把尚未寫入的另一節提前標成已記、
+   * 或在組 `｜播出` 時間時誤取到前一個節次的時間。
+   */
+  function otherWrittenEntries(items, written, logged, slugOf, prints = new Set()) {
     const out = [];
-    for (const i of items) {
+    const seen = new Set();
+    for (const i of items ?? []) {
       const slug = slugOf(i);
       if (!slug || !i.alreadyInDoc || i.crossDay || i.prelisted || !isOutputBucket(i.bucket)) continue;
       const showKey = i.inews?.show ? `${i.inews.show}|${slug}` : slug;
-      if (written.has(slug) || written.has(showKey) || logged.has(slug) || logged.has(showKey) || out.includes(slug)) continue;
+      if (written.has(slug) || written.has(showKey) || logged.has(slug) || logged.has(showKey) || seen.has(showKey)) continue;
       const print = contentPrint(i);
       if (print && prints.has(print)) continue;
-      out.push(slug);
+      seen.add(showKey);
+      out.push({ item: i, slug, showKey });
     }
     return out;
+  }
+
+  function otherWrittenSlugs(items, written, logged, slugOf, prints = new Set()) {
+    const out = [];
+    for (const e of otherWrittenEntries(items, written, logged, slugOf, prints)) {
+      if (!out.includes(e.slug)) out.push(e.slug);
+    }
+    return out;
+  }
+
+  /**
+   * 組成 `[別台寫入]` 決策紀錄，順便附上每則精確對應的 rundown 播出時間（`｜播出 HH:MM:SS、-、...`），
+   * 規則與 `writeLogNote` 及剪輯程式 `news_cut/sources.py` 的 `WRITE_RE` 一致。
+   * `entries` 可傳 `otherWrittenEntries` 的結果或項目陣列。
+   */
+  function otherWrittenLogLine(entries, slugOf, timeOf) {
+    if (!entries?.length) return "";
+    const list = entries.map((e) => (e && "item" in e && "slug" in e ? e : { item: e, slug: slugOf(e) }));
+    const slugs = list.map((e) => e.slug);
+    const times = timeOf
+      ? list.map((e) => {
+          const t = String(timeOf(e.item) ?? "").trim();
+          return /^\d{1,2}:\d{2}:\d{2}$/.test(t) ? t : "-";
+        })
+      : [];
+    const aired = times.some((t) => t !== "-") ? `｜播出 ${times.join("、")}` : "";
+    return `[別台寫入] 已在文件、不是這台寫的：${slugs.length} 則（${slugs.join("、")}）${aired}`;
   }
 
   /**
@@ -2173,7 +2271,12 @@
   return {
     anyBackdropShown,
     backdropClickCloses,
+    inewsRefreshMode,
+    shouldCompareInRound,
+    cutRefreshNote,
+    otherWrittenEntries,
     otherWrittenSlugs,
+    otherWrittenLogLine,
     collabShouldResetCache,
     cutRuntimeStep,
     cutCheckSummary,

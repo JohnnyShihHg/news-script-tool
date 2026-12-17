@@ -547,6 +547,10 @@ pub struct InewsConfig {
     pub divider_position: DividerPosition,
     /// true = 產生關鍵字後直接寫入協作文件；false = 等使用者按確認（預設）。
     pub auto_write: bool,
+    /// 僅刷新比對、不寫入（別台負責自動寫入、這台只跑自動剪輯時用）：定時讀 iNEWS、
+    /// 更新本機 rundown／搜尋紀錄、比對協作文件並記 `[別台寫入]`，但不寫入文件、
+    /// 不校正時間、不產生關鍵字、不跳未知樣式審查。
+    pub observe_only: bool,
     /// NSML 的 cume-time 是空的時候，填入照 iNEWS 方式算出來的累積時間。
     /// 關掉就跟手動「匯出延伸文稿」位元組完全相同。
     pub fill_computed_time: bool,
@@ -638,6 +642,7 @@ impl Default for InewsConfig {
             divider_format: "==== {hh} ====".into(),
             divider_position: DividerPosition::After,
             auto_write: false,
+            observe_only: false,
             fill_computed_time: true,
             slot_spans: [("1200", "1400"), ("1800", "2000"), ("2000", "2200")]
                 .into_iter()
@@ -1222,5 +1227,17 @@ theme = "warm"
         }
         assert_eq!(cfg.evening.excluded_terms.iter().filter(|x| *x == "專").count(), 1);
         assert!(!migrate(&mut cfg), "migration is idempotent");
+    }
+
+    #[test]
+    fn old_toml_without_observe_only_defaults_to_false() {
+        let s = r#"
+[inews]
+auto_write = true
+poll_seconds = 30
+"#;
+        let cfg = load_from_str(s).unwrap();
+        assert!(cfg.inews.auto_write);
+        assert!(!cfg.inews.observe_only);
     }
 }

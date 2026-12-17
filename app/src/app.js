@@ -118,7 +118,11 @@ const {
   cutWatchView,
   collabHealthView,
   collabShouldResetCache,
-  otherWrittenSlugs,
+  inewsRefreshMode,
+  shouldCompareInRound,
+  cutRefreshNote: cutRefreshNoteOf,
+  otherWrittenEntries,
+  otherWrittenLogLine,
   backdropClickCloses,
   anyBackdropShown,
   cutRuntimeStep,
@@ -292,7 +296,8 @@ async function initFromConfig() {
   if (Number.isFinite(config.gemini?.max_per_run)) keywordMaxPerRun = config.gemini.max_per_run;
   noUploadLabel = config.annotations?.no_upload_label ?? noUploadLabel;
   applyInewsConfig(config);
-  startupActions(config.ui);
+  await startupActions(config.ui);
+  if (config.cut?.enabled) await loadCutWatch();
   const folder = config.import.default_folder;
   if (!folder) return;
 
@@ -1128,9 +1133,138 @@ let inewsCfg = {
   poll_seconds: 10,
   correct_time: true,
   auto_write: false,
+  observe_only: false,
   divider_format: "==== {hh} ====",
   divider_position: "after",
 };
+/** 自動剪輯運作中、但「自動刷新」開關關閉時，由剪輯自動帶起的僅比對模式是否啟動中。 */
+let cutObserveActive = false;
+/** 本次進入供剪輯用僅比對模式後是否已自動開啟過協作視窗（避免每 20 秒輪詢搶焦點）。 */
+let cutObserveCollabOpened = false;
+/** 僅比對模式下最近一次協作比對錯誤（成功即清空，供剪輯頁狀態列提示）。 */
+let observeCompareError = "";
+/** 供剪輯用僅比對模式缺少 iNEWS 帳密時的提示。 */
+let cutObserveCredError = "";
+let cutEnabled = false;
+let cutWatchBgTimer = null;
+let syncLoopCredPending = false;
+
+function currentRefreshMode() {
+  return inewsRefreshMode({
+    autoToggle: el("inewsAutoToggle").checked,
+    observeOnly: Boolean(inewsCfg.observe_only),
+    cutWatchRunning: Boolean(cutWatch?.running),
+  });
+}
+
+function isObserveMode() {
+  return currentRefreshMode() === "observe";
+}
+
+function isCutDrivenObserve() {
+  return !el("inewsAutoToggle").checked && currentRefreshMode() === "observe";
+}
+
+function cutRefreshNote() {
+  return cutRefreshNoteOf({
+    cutWatchRunning: Boolean(cutWatch?.running),
+    mode: currentRefreshMode(),
+    show: inewsShow,
+    credError: cutObserveCredError,
+    compareError: observeCompareError,
+  });
+}
+
+async function syncInewsRefreshLoop(reason = "") {
+  const mode = currentRefreshMode();
+  const cutDriven = isCutDrivenObserve();
+  if (mode === "off") {
+    if (cutObserveActive || cutObserveCredError || observeCompareError) {
+      const wasActive = cutObserveActive;
+      cutObserveActive = false;
+      cutObserveCollabOpened = false;
+      observeCompareError = "";
+      cutObserveCredError = "";
+      clearTimeout(inewsTimer);
+      inewsTimer = null;
+      nextRoundAt = null;
+      noteOnce("cut-observe-cred", "");
+      noteOnce("observe-compare-err", "");
+      if (wasActive) logDecision("[剪輯] 自動剪輯已停止，停止供剪輯用的 iNEWS 僅比對刷新");
+    }
+    renderStatusBar();
+    renderCutWatch();
+    return;
+  }
+  if (mode === "observe") {
+    hideInewsConfirm();
+    pausedSince = 0;
+    if (cutDriven && !cutObserveActive) {
+      if (syncLoopCredPending) {
+        renderStatusBar();
+        renderCutWatch();
+        return;
+      }
+      syncLoopCredPending = true;
+      let hasCreds = false;
+      let credErr = "";
+      try {
+        const cred = await invoke("get_inews_credential_status");
+        hasCreds = Boolean(cred.has_credentials);
+        if (!hasCreds) credErr = "尚未設定 iNEWS 帳號密碼，剪輯無法收到新稿";
+      } catch (err) {
+        credErr = `讀取 iNEWS 帳號狀態失敗：${err}`;
+      } finally {
+        syncLoopCredPending = false;
+      }
+      if (!hasCreds) {
+        cutObserveCredError = credErr;
+        cutObserveActive = false;
+        clearTimeout(inewsTimer);
+        inewsTimer = null;
+        nextRoundAt = null;
+        noteOnce("cut-observe-cred", `[剪輯] 自動剪輯運作中，但${credErr}`);
+        renderStatusBar();
+        renderCutWatch();
+        return;
+      }
+      if (!isCutDrivenObserve() || cutObserveActive) {
+        renderStatusBar();
+        renderCutWatch();
+        return;
+      }
+      cutObserveCredError = "";
+      noteOnce("cut-observe-cred", "");
+      cutObserveActive = true;
+      inewsSessionStart = true;
+      writeSessionRestorePending = true;
+      collabDocReady = false;
+      collabWaitLogged = false;
+      guardWaitLogged = false;
+      if (!cutObserveCollabOpened) {
+        cutObserveCollabOpened = true;
+        openCollab(el("inewsStatus"));
+      }
+      logDecision(`[剪輯] ${reason || "自動剪輯運作中"}，自動維持 iNEWS 刷新與比對（僅比對、不寫入）`);
+      inewsStatus(`自動剪輯運作中：每 ${inewsCfg.poll_seconds} 秒自動讀 iNEWS 並比對協作文件（僅比對、不寫入）。`);
+      if (!inewsTimer && !inewsBusy) scheduleInewsRound(0);
+    } else if (!cutDriven) {
+      cutObserveActive = false;
+      cutObserveCredError = "";
+      noteOnce("cut-observe-cred", "");
+      if (!inewsTimer && !inewsBusy) scheduleInewsRound(0);
+    }
+  } else {
+    cutObserveActive = false;
+    cutObserveCollabOpened = false;
+    observeCompareError = "";
+    cutObserveCredError = "";
+    noteOnce("cut-observe-cred", "");
+    noteOnce("observe-compare-err", "");
+  }
+  renderStatusBar();
+  renderCutWatch();
+}
 /** story key -> iNEWS version of the cards on screen, for change detection. */
 let inewsVersions = new Map();
 /** Show of the cards on screen. */
@@ -1209,9 +1343,14 @@ let nextRoundAt = null;
 let lastWriteShown = null;
 
 function renderStatusBar() {
+  const mode = currentRefreshMode();
+  const cutDriven = isCutDrivenObserve();
   const v = statusBarView({
     now: new Date(),
     auto: el("inewsAutoToggle").checked,
+    observe: mode === "observe",
+    cutObserve: cutDriven,
+    observeError: cutDriven ? cutObserveCredError : "",
     show: inewsShow,
     nextRoundAt,
     lastWrite: lastWriteShown,
@@ -1361,6 +1500,8 @@ async function inewsRound() {
       collabDocReady = false;
       otherWrittenLogged.day = "";
       otherWrittenLogged.slugs.clear();
+      items = [];
+      inewsVersions.clear();
     }
     noteInewsRound(closedShows, programDividers, meta);
     lastWrittenShow = resumeShowForProgram(lastWrittenShow, meta);
@@ -1381,9 +1522,14 @@ async function inewsRound() {
     const before = items;
     // 手動載入的卡片（v0.3.15）只活在目前這一節：換節就不接回來。
     // 開始寫入時間以前的節次（例：0600）換節後不再帶著（v0.3.57），判斷在 logic.js。
+    const observe = isObserveMode();
     items = sortByTime(
       dropBeforeWriteStartShows(
-        keepManualCards(mergeInewsItems(hadCards ? items : [], inewsItemsFromSummary(summary), writtenKeys), before, meta.show),
+        keepManualCards(
+          mergeInewsItems(hadCards ? items : [], inewsItemsFromSummary(summary), writtenKeys, { carryPending: !observe }),
+          before,
+          meta.show
+        ),
         inewsCfg,
         meta.show
       )
@@ -1393,22 +1539,26 @@ async function inewsRound() {
     updateStatsFromItems();
     renderFunnel();
     render();
-    queueUnknownReviews();
+    if (!observe) queueUnknownReviews();
     inewsStatus(
       describeInewsRound(meta) +
-        (added.length || changed.length ? `\n本輪新增 ${added.length} 則、內容變動 ${changed.length} 則。` : ""),
+        (added.length || changed.length ? `\n本輪新增 ${added.length} 則、內容變動 ${changed.length} 則。` : "") +
+        (observe ? "\n👁 僅刷新比對模式（不寫入、不校正時間、不產生關鍵字）。" : ""),
       meta.warnings?.length ? "warn" : ""
     );
 
-    // 使用者正在操作（主視窗或協作視窗最近 30 秒有動作、或審查視窗開著）：這一輪不比對、
-    // 不寫入、不校正，免得卡片在使用者面前變動（v0.3.15）。讀 rundown 照常。
-    if (await operatingPause()) {
+    // 僅比對模式不寫入、不改協作文件、不彈審查視窗，不需要因操作暫停比對。
+    if (observe) {
+      pausedSince = 0;
+    } else if (await operatingPause()) {
+      // 使用者正在操作（主視窗或協作視窗最近 30 秒有動作、或審查視窗開著）：這一輪不比對、
+      // 不寫入、不校正，免得卡片在使用者面前變動（v0.3.15）。讀 rundown 照常。
       el("inewsStatus").textContent += `\n⏸ 操作中，暫停自動比對與寫入（停止操作 ${PAUSE_IDLE_MS / 1000} 秒後恢復，最長暫停 ${PAUSE_MAX_MS / 60000} 分鐘）。`;
       return;
     }
 
-    // 時間校正不等關鍵字、節次暫存或分隔線：已經在文件裡的稿每一輪都對一次。
-    if (inewsCfg.correct_time !== false && collabDocReady) await correctCollabTimes(meta.time_rows ?? []);
+    // 時間校正不等關鍵字、節次暫存或分隔線：已經在文件裡的稿每一輪都對一次（await 後重檢模式，僅比對絕不改文件）。
+    if (!isObserveMode() && inewsCfg.correct_time !== false && collabDocReady) await correctCollabTimes(meta.time_rows ?? []);
 
     if (meta.recheck) misfires = findMisfires(writtenStories, meta.recheck);
     if (misfires.length) {
@@ -1419,9 +1569,25 @@ async function inewsRound() {
 
     // Held cards (等確認 / 冷卻 / 可疑) cannot be written this round, so they alone do not start the pipeline.
     const pending = items.some((i) => isPendingWrite(i, writtenKeys) && !i.inews?.hold);
+    const hasComparableItems = items.some((i) => canOutputBucket(i.bucket));
     // 還沒讀到今天的日期分隔線、或有寫過的稿在文件裡找不到：每一輪都要比對（v0.3.32）。
-    if (added.length || changed.length || pending || meta.closed_show || dividerOwed() || !collabDocReady || vanishStreaks.size)
+    // 僅比對模式每輪都比對，確保別台事後寫入的稿也能即時記到 [別台寫入]。
+    if (
+      shouldCompareInRound({
+        mode: currentRefreshMode(),
+        addedCount: added.length,
+        changedCount: changed.length,
+        pending,
+        closedShow: Boolean(meta.closed_show),
+        dividerOwed: dividerOwed(),
+        collabDocReady,
+        vanishCount: vanishStreaks.size,
+        hasComparableItems,
+      })
+    ) {
       await runInewsPipeline();
+    }
+    renderCutWatch();
   } finally {
     inewsRoundActive = false;
     inewsBusy = false;
@@ -1489,13 +1655,17 @@ async function correctCollabTimes(rows) {
 
 function stopInewsAuto(message) {
   el("inewsAutoToggle").checked = false;
+  cutObserveActive = false;
   clearTimeout(inewsTimer);
   inewsTimer = null;
+  nextRoundAt = null;
   if (message) {
     inewsStatus(message, "error");
     // 停掉自動刷新也記進紀錄（v0.3.40）：以前只有畫面上的紅字，人不在就查不到。
     logDecision(`[停止] 自動刷新已停止：${String(message).replace(/^⚠\s*/, "").replace(/\n+/g, " ")}`);
   }
+  renderStatusBar();
+  renderCutWatch();
 }
 
 /**
@@ -1508,9 +1678,15 @@ function noteOnce(kind, line) {
 }
 
 async function runInewsPipeline() {
+  const observe = isObserveMode();
   // 1. 比對協作文件。視窗沒開或沒登入就停下來，絕不在沒比對的情況下寫入。
   try {
-    await compareWithCollabDoc({ silent: false });
+    await compareWithCollabDoc({ silent: false, skipUnknownReview: observe });
+    if (observeCompareError) {
+      observeCompareError = "";
+      noteOnce("observe-compare-err", "");
+      renderCutWatch();
+    }
   } catch (err) {
     // 協作工具還在載入或沒連上：這一輪跳過，下一輪再試，不停掉自動刷新（v0.3.15）。
     if (isCollabNotReady(err)) {
@@ -1524,7 +1700,25 @@ async function runInewsPipeline() {
       }
       return;
     }
+    if (observe) {
+      // 僅比對模式不寫入協作文件：協作視窗未開或尚未登入時先警告、下一輪自動重試，
+      // 讓 iNEWS rundown 與稿件仍持續更新，登入後就能立刻補記 [別台寫入]。
+      observeCompareError = String(err);
+      inewsStatus(
+        `⚠ 僅比對模式無法比對協作文件（下一輪會自動重試，請確認協作工具視窗已開啟並登入）：${err}`,
+        "error"
+      );
+      noteOnce("observe-compare-err", `[僅比對] 無法比對協作文件（下一輪重試）：${err}`);
+      renderCutWatch();
+      return;
+    }
     stopInewsAuto(`⚠ 無法比對協作文件，自動刷新已停止：${err}\n請先「開啟協作工具」並登入，再重新打開「自動刷新」。`);
+    return;
+  }
+
+  // 僅刷新比對模式：比對完成並記下 [別台寫入] 後即結束，絕不產生關鍵字、不寫入協作文件。
+  if (observe || isObserveMode()) {
+    hideInewsConfirm();
     return;
   }
 
@@ -1577,7 +1771,11 @@ async function runInewsPipeline() {
     }
   }
 
-  // 3. 寫入（或等確認）。分隔線要等上一節補掃完才寫，新一節的稿也先等著。
+  // 3. 寫入（或等確認）。在 await 產生關鍵字途中若熱切為僅比對模式，這裡再擋一次絕不寫入。
+  if (isObserveMode()) {
+    hideInewsConfirm();
+    return;
+  }
   if (!collabDocReady) {
     hideInewsConfirm();
     inewsStatus(
@@ -2167,9 +2365,14 @@ async function confirmInewsWrite() {
 function scheduleInewsRound(delayMs) {
   clearTimeout(inewsTimer);
   nextRoundAt = null;
-  if (!el("inewsAutoToggle").checked) return;
+  const mode = currentRefreshMode();
+  if (mode === "off" || (isCutDrivenObserve() && !cutObserveActive)) {
+    renderStatusBar();
+    return;
+  }
   nextRoundAt = Date.now() + delayMs;
   const dueAt = nextRoundAt;
+  renderStatusBar();
   inewsTimer = setTimeout(async () => {
     nextRoundAt = null;
     const late = roundLateNote(dueAt, Date.now());
@@ -2191,6 +2394,15 @@ function scheduleInewsRound(delayMs) {
 
 async function toggleInewsAuto() {
   if (!el("inewsAutoToggle").checked) {
+    if (cutWatch?.running) {
+      await syncInewsRefreshLoop("自動刷新已關閉，但自動剪輯仍在運作");
+      if (cutObserveActive) {
+        inewsStatus("自動刷新已關閉；因自動剪輯運作中，已切換為「僅刷新比對（不寫入）」繼續供剪輯使用。");
+      } else if (cutObserveCredError) {
+        inewsStatus(`⚠ ${cutObserveCredError}`, "error");
+      }
+      return;
+    }
     stopInewsAuto();
     inewsStatus("自動刷新已關閉。");
     return;
@@ -2205,14 +2417,28 @@ async function toggleInewsAuto() {
     stopInewsAuto(`⚠ ${err}`);
     return;
   }
+  cutObserveActive = false;
+  cutObserveCollabOpened = false;
+  cutObserveCredError = "";
+  observeCompareError = "";
+  noteOnce("cut-observe-cred", "");
+  noteOnce("observe-compare-err", "");
+  hideInewsConfirm();
   inewsSessionStart = true;
   writeSessionRestorePending = true;
   collabDocReady = false;
   collabWaitLogged = false;
   guardWaitLogged = false;
-  inewsStatus(`自動刷新已開啟，每 ${inewsCfg.poll_seconds} 秒讀一次 iNEWS。` +
-    (inewsCfg.auto_write ? "（全自動寫入）" : "（產生關鍵字後等你按「確認寫入」）"));
+  inewsStatus(
+    `自動刷新已開啟，每 ${inewsCfg.poll_seconds} 秒讀一次 iNEWS。` +
+      (inewsCfg.observe_only
+        ? "（僅刷新比對、不寫入）"
+        : inewsCfg.auto_write
+          ? "（全自動寫入）"
+          : "（產生關鍵字後等你按「確認寫入」）")
+  );
   scheduleInewsRound(0);
+  renderCutWatch();
 }
 
 el("importInewsBtn").addEventListener("click", importInewsOnce);
@@ -2368,18 +2594,20 @@ function noteOtherWritten(targets) {
       if (s && writtenSlugs.has(s)) ownWritten.add(s);
     }
   }
-  const slugs = otherWrittenSlugs(targets, ownWritten, otherWrittenLogged.slugs, slugOf, writtenPrints);
-  if (!slugs.length) return;
-  for (const t of targets) {
-    const s = slugOf(t);
-    if (slugs.includes(s)) {
-      otherWrittenLogged.slugs.add(t.inews?.show ? `${t.inews.show}|${s}` : s);
+  for (const t of targets ?? []) {
+    if (t?.matchStatus === "keep_refresh") {
+      // 同節次出現「抓新」標記：清除該節已記紀錄，待別台寫入新版後能再度記出 [別台寫入]。
+      const s = slugOf(t);
+      if (s) otherWrittenLogged.slugs.delete(t.inews?.show ? `${t.inews.show}|${s}` : s);
     }
   }
-  logDecision(`[別台寫入] 已在文件、不是這台寫的：${slugs.length} 則（${slugs.join("、")}）`);
+  const entries = otherWrittenEntries(targets, ownWritten, otherWrittenLogged.slugs, slugOf, writtenPrints);
+  if (!entries.length) return;
+  for (const e of entries) otherWrittenLogged.slugs.add(e.showKey);
+  logDecision(otherWrittenLogLine(entries, slugOf, (i) => outputFieldsOf(i).time));
 }
 
-async function compareWithCollabDoc({ silent = false } = {}) {
+async function compareWithCollabDoc({ silent = false, skipUnknownReview = false } = {}) {
   const status = el("compareStatus");
   status.classList.remove("hidden");
   status.className = "compare-status";
@@ -2450,8 +2678,8 @@ async function compareWithCollabDoc({ silent = false } = {}) {
       (day.warning ? `\n⚠ ${day.warning}` : "");
     renderFunnel();
     render();
-    // 重播樣式的卡片等比對完才決定要不要審查（v0.3.31）。
-    queueUnknownReviews();
+    // 重播樣式的卡片等比對完才決定要不要審查（v0.3.31）；僅比對模式不跳審查。
+    if (!skipUnknownReview && !isObserveMode()) queueUnknownReviews();
   } catch (err) {
     status.className = "compare-status error";
     status.textContent = `⚠ 比對失敗：${err}`;
@@ -2716,6 +2944,7 @@ ${sec("sources", "帳號與來源", `
             </div>`)}
 ${sec("write", "寫入與比對", `
             ${check("inews.auto_write", s.auto_write, "全自動寫入協作文件（不勾＝等你按「確認寫入」）")}
+            ${check("inews.observe_only", s.observe_only, "僅刷新比對、不寫入（別台寫入、本機剪輯用：只抓 iNEWS 並比對記 [別台寫入]，不寫入、不校正時間、不產生關鍵字）")}
             ${check("inews.auto_date_header", s.auto_date_header, "沒有今天的日期分隔線時自動補上")}
             ${check("inews.cross_day_title_match", s.cross_day_title_match,"前一天 slug＋標題相同、有處理標記才算重播")}
             ${check("inews.include_floated", s.include_floated, "也匯入 float 列")}
@@ -3039,6 +3268,7 @@ async function openSettings() {
         username: el("inewsUserInput").value,
         password: el("inewsPassInput").value,
       });
+      await syncInewsRefreshLoop("已設定 iNEWS 帳號密碼");
       close();
       await openSettings();
       el("inewsCredStatus").textContent = "已儲存。可以按「測試連線」確認。";
@@ -3050,6 +3280,7 @@ async function openSettings() {
     try {
       await invoke("clear_inews_credentials");
       stopInewsAuto();
+      await syncInewsRefreshLoop("已清除 iNEWS 帳號密碼");
       close();
       openSettings();
     } catch (err) {
@@ -3114,6 +3345,7 @@ async function openSettings() {
       applyEveningConfig(reset);
       applyCutConfig(reset);
       applyInewsConfig(reset);
+      await syncInewsRefreshLoop("設定已還原預設");
       updateKeywordButton();
       close();
       openSettings();
@@ -3150,7 +3382,8 @@ async function openSettings() {
       applyCutConfig(updated);
       // 新的間隔、寫入模式、分隔線馬上生效，不用重開自動刷新。
       applyInewsConfig(updated);
-      if (!currentFolder && newFolder) await initFromConfig();
+      await syncInewsRefreshLoop("設定已更新");
+      if (!currentFolder && newFolder) await importFolder(newFolder);
       else if (newFolder !== currentFolder) setCurrentFolder(newFolder);
       status.textContent = "已儲存";
       status.style.color = "var(--ok)";
@@ -3758,11 +3991,29 @@ let cutTimer = null;
 let cutLoading = false;
 let cutReloadQueued = false;
 
+function scheduleCutWatchBgPoll() {
+  clearTimeout(cutWatchBgTimer);
+  cutWatchBgTimer = null;
+  if (!cutEnabled) return;
+  const wait = cutWatchBusy() ? CUT_RELOAD_PENDING_MS : 30_000;
+  cutWatchBgTimer = setTimeout(async () => {
+    if (viewMode !== "cut") await loadCutWatch();
+    scheduleCutWatchBgPoll();
+  }, wait);
+}
+
 function applyCutConfig(config) {
   const on = Boolean(config.cut?.enabled);
+  cutEnabled = on;
   el("modeCutBtn").classList.toggle("hidden", !on);
-  if (!on && viewMode === "cut") setMode("script");
-  else if (viewMode === "cut") loadCutDay(); // 改了資料夾，馬上照新的讀
+  if (!on) {
+    cutWatch = null;
+    if (viewMode === "cut") setMode("script");
+    syncInewsRefreshLoop("已關閉剪輯分頁");
+  } else if (viewMode === "cut") {
+    loadCutDay(); // 改了資料夾，馬上照新的讀
+  }
+  scheduleCutWatchBgPoll();
 }
 
 function cutMsg(text, kind = "") {
@@ -3841,9 +4092,10 @@ async function loadCutWatch() {
   try {
     cutWatch = await invoke("cut_watch_status");
   } catch (err) {
-    cutWatch = { error: String(err) };
+    // 單次暫時性讀檔錯誤不把運作中旗標翻成 false，避免誤停僅比對並重開協作視窗搶焦點。
+    cutWatch = { error: String(err), running: Boolean(cutWatch?.running) };
   }
-  renderCutWatch();
+  await syncInewsRefreshLoop("偵測到自動剪輯運作中");
 }
 
 function cutWatchBusy() {
@@ -3851,7 +4103,7 @@ function cutWatchBusy() {
 }
 
 function renderCutWatch() {
-  const v = cutWatchView(cutWatch, Date.now() < cutWatchStartingUntil);
+  const v = cutWatchView(cutWatch, Date.now() < cutWatchStartingUntil, cutRefreshNote());
   el("cutWatch").className = `cut-watch cut-watch-${v.kind}`;
   el("cutWatchText").textContent = v.text;
   const btn = el("cutWatchBtn");

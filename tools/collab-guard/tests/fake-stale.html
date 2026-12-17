@@ -17,7 +17,10 @@
      ?mode=coldhang  開頁補讀第一次請求一直不回（1.4.1）→ 2 秒逾時、2 秒後重試成功；遲到的回應不算
      ?mode=nochange  同 hard 但補讀次數沒用完（1.7.0）→ 補讀一次、記「補讀後畫面沒變」，不再補讀、直接自動重整一次
      ?mode=bigpush   正常顯示，頁面上傳一大一小（1.7.0）→ 只有大的那筆記進 collabGuardBigPushes
-     （cold、coldhidden、coldhang 以外的 mode 關掉開頁補讀，只測原本的偵測）
+     ?mode=snapshotgap 伺服器已壓縮快照（updates 空但 snapshotCursor > after，1.9.0）→ 立即補讀且帶 cache: no-store
+     ?mode=tabreturn 背景分頁停超過門檻後切回前景（1.9.0）→ 沒新更新也主動補讀一次
+     ?mode=stalenopush 開頁補讀尚未完成時（1.9.0）→ 不主動觸發 pagehide 推送，避免舊快取污染伺服器
+     （cold、coldhidden、coldhang、stalenopush 以外的 mode 關掉開頁補讀，只測原本的偵測）
      加 &frame=1 測 showAlertFrame 打開。window.__reqs 是頁面發出的拉取網址。
      測試前在 console 清掉：localStorage.clear(); sessionStorage.clear(); window.name = "" -->
 <div id="bar"><span id="s">已同步</span></div>
@@ -31,12 +34,24 @@
     backfillCooldownMinutes: 0.05,
     backfillMaxPerHour: mode === "hard" || mode === "typing" ? 1 : 10,  // nochange 不設上限，看「補了沒用」本身會不會停
     showAlertFrame: params.get("frame") === "1",
-    coldBackfill: mode === "cold" || mode === "coldhidden" || mode === "coldhang",
-    backfillTimeoutSeconds: 2,
+    coldBackfill: mode === "cold" || mode === "coldhidden" || mode === "coldhang" || mode === "stalenopush",
+    backfillTimeoutSeconds: mode === "stalenopush" ? 30 : 2,
     coldRetrySeconds: 2,
+    pushEverySeconds: mode === "stalenopush" ? 1 : 10,
+    returnBackfillHiddenSeconds: mode === "tabreturn" ? 1 : 60,
     backfillWhenHidden: mode === "coldhidden",
   };
-  if (mode === "hidden" || mode === "coldhidden") Object.defineProperty(document, "hidden", { get: () => true });
+  let isHidden = mode === "hidden" || mode === "coldhidden" || mode === "tabreturn";
+  if (isHidden) Object.defineProperty(document, "hidden", { configurable: true, get: () => isHidden });
+  window.__pagehides = 0;
+  window.addEventListener("pagehide", () => { window.__pagehides += 1; });
+  window.__backfillInits = [];
+  if (mode === "tabreturn") {
+    setTimeout(() => {
+      isHidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, 2000);
+  }
   const n = Number(localStorage.getItem("fakeLoads") || 0) + 1;
   localStorage.setItem("fakeLoads", String(n));
   document.title = `loads=${n}`;
@@ -51,9 +66,15 @@
       return new Response("{}", { status: 200 });
     }
     window.__reqs.push(String(input));
-    if (/after=0\b/.test(String(input)) && window.__firstBackfillAt == null) window.__firstBackfillAt = Date.now();
+    if (/after=0\b/.test(String(input))) {
+      window.__backfillInits.push(init || {});
+      if (window.__firstBackfillAt == null) window.__firstBackfillAt = Date.now();
+    }
     const after = Number(String(input).match(/after=(\d+)/)[1]);
     let body;
+    if (after === 0 && mode === "stalenopush") {
+      await new Promise((r) => setTimeout(r, 20000));
+    }
     if (after === 0 && mode === "coldhang" && !window.__hungOnce) {
       // 第一次補讀：5 秒後才回（逾時是 2 秒），看遲到的回應會不會被當成完成。
       window.__hungOnce = true;
@@ -62,6 +83,12 @@
     }
     if (after === 0) {
       body = { updates: [{ cursor: serverCursor, update: "S".repeat(50_000) }], nextCursor: serverCursor, snapshotCursor: serverCursor, hasMore: false };
+    } else if (mode === "snapshotgap") {
+      // 伺服器快照已到 150，本機還停在 100，且目前沒人打字（updates 是空的）。
+      serverCursor = 150;
+      body = { updates: [], nextCursor: 150, snapshotCursor: 150, hasMore: false };
+    } else if (mode === "tabreturn") {
+      body = { updates: [], nextCursor: cursor, hasMore: false };
     } else {
       serverCursor += (mode === "gap" || mode === "gapok") ? 5 : 1; // 跳號：中間被刪了
       body = { updates: [{ cursor: serverCursor, update: "AAEC" }], nextCursor: serverCursor, hasMore: false };
@@ -165,7 +192,11 @@
       typing: () => [[backfills().length <= 1, "補讀最多一次"], [events().includes("補讀後還是收不到，等時機重整"), "打字中改成等時機重整"]],
       hidden: () => [[backfills().length === 0, "背景分頁不補讀"]],
       echo: () => [[backfills().length === 0, "自己送回來的不算"]],
-      cold: () => [[g().coldBackfillDone === true, "開頁補讀完成"], [backfills().length === 1, "只補讀一次"]],
+      cold: () => [
+        [g().coldBackfillDone === true, "開頁補讀完成"],
+        [backfills().length === 1, "只補讀一次"],
+        [window.__pagehides >= 1, `開頁補讀完成後正常觸發 pagehide 推送（實際 ${window.__pagehides}）`],
+      ],
       coldhidden: () => [[g().coldBackfillDone === true, "縮小時照樣開頁補讀"], [backfills().length === 1, "只補讀一次"]],
       toolwrite: () => [[backfills().length >= 1, "App 寫入不算收得到，照樣補讀"]],
       coldhang: () => [
@@ -173,6 +204,19 @@
         [g().coldBackfillDone === true, "重試成功"],
         [/秒沒回應/.test(g().coldLastError || ""), "記下逾時原因"],
         [window.__lateArrived === true, "遲到的回應有回來但不算"],
+      ],
+      snapshotgap: () => [
+        [backfills().length >= 1, "updates 空但 snapshotCursor 領先仍立即補讀"],
+        [window.__backfillInits.some((i) => i.cache === "no-store"), "補讀帶 cache: no-store 不吃舊快取"],
+        [events().includes("伺服器快照已超過本機進度"), "記下快照領先事件"],
+      ],
+      tabreturn: () => [
+        [backfills().length >= 1, "背景切回前景後主動補讀一次"],
+        [window.__backfillInits.some((i) => i.cache === "no-store"), "補讀帶 cache: no-store"],
+      ],
+      stalenopush: () => [
+        [g().coldBackfillDone === false, "開頁補讀還沒完成"],
+        [window.__pagehides === 0, `開頁補讀未完成不觸發 pagehide 推送（實際 ${window.__pagehides}）`],
       ],
     };
     const show = (text) => {

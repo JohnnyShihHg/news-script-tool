@@ -38,6 +38,35 @@ class RefreshSourcesTests(unittest.TestCase):
             self.assertEqual([f"{e.when:%H:%M}" for e in evs], ["12:10", "18:20", "18:55"])
             self.assertEqual([e.other for e in evs], [False, True, True])
 
+    def test_other_pc_write_parses_aired_times(self) -> None:
+        day = date(2026, 12, 17)
+        log_text = "\n".join([
+            "2026-12-17 14:50:00 [自動] 節次 1400",
+            "2026-12-17 14:50:05 [別台寫入] 已在文件、不是這台寫的：3 則（合成缺時1400、合成新聞甲1400、合成新聞乙1400）｜播出 -、14:10:00、14:15:30",
+        ])
+        next_day_log = "\n".join([
+            "2026-12-18 00:05:00 [自動] 節次 2400",
+            "2026-12-18 00:05:10 [別台寫入] 已在文件、不是這台寫的：1 則（合成跨夜2400）｜播出 23:58:00",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "inews-20261217.log").write_text(log_text, encoding="utf-8")
+            (Path(td) / "inews-20261218.log").write_text(next_day_log, encoding="utf-8")
+            evs = sources.write_events(day, Path(td), start="02:00")
+            self.assertEqual(len(evs), 4)
+            self.assertEqual([e.slug for e in evs], ["合成缺時1400", "合成新聞甲1400", "合成新聞乙1400", "合成跨夜2400"])
+            self.assertEqual([e.other for e in evs], [True, True, True, True])
+            self.assertEqual([e.aired for e in evs], [
+                None,
+                datetime(2026, 12, 17, 14, 10, 0),
+                datetime(2026, 12, 17, 14, 15, 30),
+                datetime(2026, 12, 17, 23, 58, 0),
+            ])
+        # rundown 時間略快跨過午夜（23:59 寫入、播出 00:02）應解成隔日 00:02 而非前 24 小時
+        self.assertEqual(
+            sources._aired_at("00:02:00", datetime(2026, 12, 17, 23, 59, 0)),
+            datetime(2026, 12, 18, 0, 2, 0),
+        )
+
     def test_refresh_signals_and_write_event_flag(self) -> None:
         day = date(2026, 12, 15)
         log_text = "\n".join([

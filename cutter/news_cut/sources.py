@@ -102,6 +102,8 @@ def _aired_at(text: str, when: datetime) -> datetime | None:
     t = datetime.combine(when.date(), datetime.min.time()) + timedelta(hours=int(m[1]), minutes=int(m[2]), seconds=int(m[3]))
     if t - when > timedelta(hours=12):
         t -= timedelta(days=1)
+    elif when - t > timedelta(hours=12):
+        t += timedelta(days=1)
     return t if t <= when + timedelta(minutes=10) else None
 
 

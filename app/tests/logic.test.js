@@ -2638,3 +2638,194 @@ test("selectKeywordTargets 跳過正在產生關鍵字（loading）的卡片，�
   const idle = card("idle");
   assert.deepEqual(L.selectKeywordTargets([loading, idle], "(勿上網)"), [idle]);
 });
+
+test("inewsRefreshMode：自動刷新關閉但自動剪輯運作中、或設定僅比對時，一律走 observe（不寫入）", () => {
+  assert.equal(L.inewsRefreshMode({ autoToggle: true, observeOnly: false, cutWatchRunning: false }), "full");
+  assert.equal(L.inewsRefreshMode({ autoToggle: true, observeOnly: false, cutWatchRunning: true }), "full");
+  assert.equal(L.inewsRefreshMode({ autoToggle: true, observeOnly: true, cutWatchRunning: false }), "observe");
+  assert.equal(L.inewsRefreshMode({ autoToggle: true, observeOnly: true, cutWatchRunning: true }), "observe");
+  assert.equal(L.inewsRefreshMode({ autoToggle: false, observeOnly: false, cutWatchRunning: true }), "observe");
+  assert.equal(L.inewsRefreshMode({ autoToggle: false, observeOnly: true, cutWatchRunning: true }), "observe");
+  assert.equal(L.inewsRefreshMode({ autoToggle: false, observeOnly: false, cutWatchRunning: false }), "off");
+  assert.equal(L.inewsRefreshMode({ autoToggle: false, observeOnly: true, cutWatchRunning: false }), "off");
+});
+
+test("shouldCompareInRound：observe 模式有可比對卡片或未讀到今天日期分隔線每輪都比對", () => {
+  const base = {
+    addedCount: 0,
+    changedCount: 0,
+    pending: false,
+    closedShow: false,
+    dividerOwed: false,
+    collabDocReady: true,
+    vanishCount: 0,
+    hasComparableItems: false,
+  };
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "observe", hasComparableItems: true }), true);
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "observe", collabDocReady: false }), true);
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "observe" }), false);
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "full", hasComparableItems: true }), false);
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "full", pending: true }), true);
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "full", closedShow: true }), true);
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "full", dividerOwed: true }), true);
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "full", collabDocReady: false }), true);
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "full", vanishCount: 1 }), true);
+  assert.equal(L.shouldCompareInRound({ ...base, mode: "off", addedCount: 5, hasComparableItems: true, collabDocReady: false }), false);
+});
+
+test("otherWrittenEntries 與 otherWrittenLogLine：跨節同 slug 不誤取舊節時間、不提前鎖未寫節、格式補 -", () => {
+  const slugOf = (i) => i.slug;
+  const timeOf = (i) => i?.time ?? "";
+  const mk = (show, slug, time, more = {}) => ({
+    slug,
+    time,
+    bucket: "passed",
+    alreadyInDoc: true,
+    inews: { show, key: `${show}-${slug}` },
+    ...more,
+  });
+
+  // 1800 已由本台寫過（18:10:00），2000 剛由別台寫入（20:05:00）：必須取 20:05:00 而非 18:10:00
+  const crossShow = [
+    mk("1800", "合成同題1800", "18:10:00"),
+    mk("2000", "合成同題1800", "20:05:00"),
+  ];
+  const e1 = L.otherWrittenEntries(crossShow, new Set(["1800|合成同題1800"]), new Set(), slugOf);
+  assert.deepEqual(e1.map((x) => x.showKey), ["2000|合成同題1800"]);
+  assert.equal(
+    L.otherWrittenLogLine(e1, slugOf, timeOf),
+    "[別台寫入] 已在文件、不是這台寫的：1 則（合成同題1800）｜播出 20:05:00"
+  );
+
+  // 1800 已寫入、2000 尚未寫入（alreadyInDoc: false）：只記 1800|slug，不提前把 2000|slug 標成已記
+  const partial = [
+    mk("1800", "合成半寫1800", "18:10:00", { alreadyInDoc: true }),
+    mk("2000", "合成半寫1800", "20:05:00", { alreadyInDoc: false }),
+  ];
+  const logged = new Set();
+  const e2 = L.otherWrittenEntries(partial, new Set(), logged, slugOf);
+  assert.deepEqual(e2.map((x) => x.showKey), ["1800|合成半寫1800"]);
+  for (const e of e2) logged.add(e.showKey);
+  partial[1].alreadyInDoc = true;
+  const e3 = L.otherWrittenEntries(partial, new Set(), logged, slugOf);
+  assert.deepEqual(e3.map((x) => x.showKey), ["2000|合成半寫1800"]);
+
+  // 同輪兩節同 slug 都被別台寫入：兩筆都要保留各自播出時間
+  const bothShows = [
+    mk("1800", "合成雙節1800", "18:10:00"),
+    mk("2000", "合成雙節1800", "20:05:00"),
+  ];
+  const e4 = L.otherWrittenEntries(bothShows, new Set(), new Set(), slugOf);
+  assert.deepEqual(e4.map((x) => x.showKey), ["1800|合成雙節1800", "2000|合成雙節1800"]);
+  assert.equal(
+    L.otherWrittenLogLine(e4, slugOf, timeOf),
+    "[別台寫入] 已在文件、不是這台寫的：2 則（合成雙節1800、合成雙節1800）｜播出 18:10:00、20:05:00"
+  );
+
+  // 部分缺時間或格式異常補 "-"，全無時間省略「｜播出」
+  const mixed = [
+    mk("1400", "合成無時間1400", ""),
+    mk("1400", "合成正常1400", "14:15:30"),
+    mk("1400", "合成怪時間1400", "14:15｜抓新"),
+  ];
+  const e5 = L.otherWrittenEntries(mixed, new Set(), new Set(), slugOf);
+  assert.equal(
+    L.otherWrittenLogLine(e5, slugOf, timeOf),
+    "[別台寫入] 已在文件、不是這台寫的：3 則（合成無時間1400、合成正常1400、合成怪時間1400）｜播出 -、14:15:30、-"
+  );
+  assert.equal(
+    L.otherWrittenLogLine([mixed[0]], slugOf, timeOf),
+    "[別台寫入] 已在文件、不是這台寫的：1 則（合成無時間1400）"
+  );
+  assert.equal(L.otherWrittenLogLine([], slugOf, timeOf), "");
+});
+
+test("mergeInewsItems：observe 模式（carryPending: false）跨節不累積舊節次未寫卡片", () => {
+  const prev = L.inewsItemsFromSummary(inewsSummary("1400", [{ slug: "舊節未寫1400", key: "A:1", version: "v1" }]));
+  prev[0].matchStatus = "to_cut";
+  prev[0].included = true;
+  const fresh = L.inewsItemsFromSummary(inewsSummary("1500", [{ slug: "新節1500", key: "B:1", version: "v1" }]));
+  // full 模式（預設）：保留舊節次待寫卡片
+  assert.deepEqual(L.mergeInewsItems(prev, fresh, new Set()).map((i) => i.id), ["inews-A:1", "inews-B:1"]);
+  // observe 模式：不跨節累積
+  assert.deepEqual(L.mergeInewsItems(prev, fresh, new Set(), { carryPending: false }).map((i) => i.id), ["inews-B:1"]);
+});
+
+test("statusBarView、cutRefreshNote 與 cutWatchView：僅比對模式與異常提示", () => {
+  const now = new Date(2026, 11, 17, 15, 0, 0);
+  const v = L.statusBarView({
+    now,
+    auto: false,
+    observe: true,
+    cutObserve: true,
+    show: "1500",
+    nextRoundAt: now.getTime() + 45_000,
+    lastWrite: null,
+  });
+  assert.equal(v.tally, "僅比對（供剪輯） 1500");
+  assert.equal(v.live, true);
+  assert.equal(v.next, "0:45");
+
+  const vConnecting = L.statusBarView({
+    now,
+    auto: false,
+    observe: true,
+    cutObserve: true,
+    show: "",
+    nextRoundAt: null,
+    lastWrite: null,
+  });
+  assert.equal(vConnecting.tally, "僅比對（供剪輯）・連線 iNEWS 中");
+  assert.equal(vConnecting.live, false);
+
+  // 缺帳密時絕不亮綠燈
+  const vErr = L.statusBarView({
+    now,
+    auto: false,
+    observe: true,
+    cutObserve: true,
+    observeError: "尚未設定 iNEWS 帳號密碼",
+    show: "1500",
+    nextRoundAt: now.getTime() + 45_000,
+    lastWrite: null,
+  });
+  assert.equal(vErr.tally, "僅比對停擺（缺 iNEWS 帳密）");
+  assert.equal(vErr.live, false);
+  assert.equal(vErr.next, "—");
+
+  const vSetting = L.statusBarView({
+    now,
+    auto: true,
+    observe: true,
+    cutObserve: false,
+    show: "1500",
+    nextRoundAt: now.getTime() + 10_000,
+    lastWrite: null,
+  });
+  assert.equal(vSetting.tally, "僅比對 1500");
+  assert.equal(vSetting.live, true);
+
+  assert.equal(L.cutRefreshNote({ cutWatchRunning: false, mode: "observe", show: "1500" }), "");
+  assert.equal(L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", show: "1500" }), "iNEWS 僅比對中（1500）");
+  assert.equal(L.cutRefreshNote({ cutWatchRunning: true, mode: "full", show: "1500" }), "iNEWS 自動刷新中（1500）");
+  assert.equal(
+    L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", credError: "缺帳密", compareError: "失敗" }),
+    "⚠ 缺帳密"
+  );
+  assert.equal(
+    L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", compareError: "未登入" }),
+    "⚠ 協作比對失敗（將自動重試）"
+  );
+
+  const w = L.cutWatchView(
+    { running: true, status: { since: "13:50", until: "01:00", round: "15:01:00" } },
+    false,
+    "iNEWS 僅比對中（1500）"
+  );
+  assert.equal(w.text, "自動剪輯：運作中（13:50 起補，做到 01:00），上一輪 15:01:00｜iNEWS 僅比對中（1500）");
+  // stopping 或 stopped 時不附 refreshNote
+  assert.equal(
+    L.cutWatchView({ running: true, stopping: true, status: {} }, false, "iNEWS 僅比對中").text,
+    "自動剪輯：停止中，這一輪做完就停"
+  );
+});
