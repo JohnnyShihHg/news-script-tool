@@ -32,6 +32,13 @@ jobs:
       # Edge headless 跑需要 DOM 的測試頁（fake-quill、守門員）。windows-latest 內建 Node 和 Edge。
       # 不加 actions/setup-node：沒有 npm 相依、只用 node:test／node:assert，內建的 LTS 就夠；
       # 要釘版本時再加。
+      # 剪輯程式測試（check.ps1 第 7 段）要 Pillow；版本跟剪輯元件一樣（tools/cutter-runtime/build.ps1）
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Pillow for cutter tests
+        shell: powershell
+        run: python -m pip install --disable-pip-version-check Pillow==12.3.0
       - name: check.ps1
         shell: powershell
         run: ./check.ps1
