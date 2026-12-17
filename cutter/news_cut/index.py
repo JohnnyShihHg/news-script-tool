@@ -5,11 +5,13 @@ Results are cached as JSON beside each other, so re-running only touches new fil
 from __future__ import annotations
 
 import hashlib
-import json
-import os
+import queue
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -17,7 +19,7 @@ from pathlib import Path
 from PIL import Image
 
 from .ocr import Ocr
-from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment
+from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, covering, ffprobe_keyframes, read_json_dict, write_json
 
 INDEX_VERSION = 7
 KEYFRAME_SECONDS = 1.5015  # ch04 GOP: 45 frames at 29.97, but the encoder adds keyframes at some scene cuts
@@ -106,11 +108,7 @@ def _bar_key(path: Path) -> str:
 
 def keyframe_times(path: Path, ffmpeg: str = DEFAULT_FFMPEG) -> list[float]:
     """Real keyframe times from the file start (the GOP is not always 45 frames)."""
-    probe = str(Path(ffmpeg).with_name("ffprobe.exe"))
-    out = subprocess.run([probe, "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
-                          "-show_entries", "frame=pts_time", "-of", "csv=p=0", str(path)],
-                         capture_output=True, text=True, check=True, creationflags=NO_WINDOW).stdout
-    pts = [float(x.strip(",")) for x in out.split() if x.strip(",")]
+    pts = ffprobe_keyframes(path, ffmpeg, check=True)
     return [round(p - pts[0], 3) for p in pts] if pts else []
 
 
@@ -127,30 +125,19 @@ def cache_path(cache: Path, seg: Segment) -> Path:
     return cache / (seg.path.stem.replace(" ", "_").replace("#", "") + ".json")
 
 
-def _atomic_write_json(target: Path, obj) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, target)
-
-
 def index_segment(seg: Segment, cache: Path, ocr, ffmpeg: str = DEFAULT_FFMPEG, threads: int = 1) -> list[Row]:
-    """`ocr`: an Ocr, or a thread-safe read(path) -> str; with `threads` > 1 the crops are read that many at
-    a time (12/08: one 10-minute file was 115 s, 85 of it OCR one crop after another)."""
+    """`ocr`: an Ocr, or a thread-safe read(path) -> str; `threads` > 1 parallelizes OCR."""
     target = cache_path(cache, seg)
     size = seg.path.stat().st_size
     if target.exists():
-        try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
+        data = read_json_dict(target)
         if data.get("version") == INDEX_VERSION and data.get("size") == size:
             return [Row(**r) for r in data["rows"]]
         if data.get("version") == 6 and data.get("size") == size:
-            # same pictures and text, only the times assumed a fixed GOP: fix the times without reading again
+            # Same frames/text; retimes fixed-GOP timestamps without re-OCRing.
             rows = [Row(**r) for r in data["rows"]]
             _retime(rows, seg, keyframe_times(seg.path, ffmpeg))
-            _atomic_write_json(target, {"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]})
+            write_json(target, {"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]}, indent=None)
             return rows
     reader = ocr.read if hasattr(ocr, "read") else ocr
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
@@ -192,7 +179,7 @@ def index_segment(seg: Segment, cache: Path, ocr, ffmpeg: str = DEFAULT_FFMPEG, 
         finally:
             shutil.rmtree(work, ignore_errors=True)
         _retime(rows, seg, times.result())
-    _atomic_write_json(target, {"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]})
+    write_json(target, {"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]}, indent=None)
     return rows
 
 
@@ -204,3 +191,76 @@ def load_index(segments: list[Segment], cache: Path, ffmpeg: str = DEFAULT_FFMPE
             if progress:
                 progress({"event": "indexed", "done": i + 1, "total": len(segments), "file": seg.path.name})
     return sorted(rows, key=lambda r: r.t)
+
+
+class Index:
+    """Picture index rows, built on demand per segment, shared by threads. OCR workers (PowerShell processes)
+    are a shared pool: one new segment uses all of them at once."""
+
+    def __init__(self, cache: Path, ffmpeg: str, threads: int, log, ocr_workers: int = 6):
+        self.cache, self.ffmpeg, self.threads, self.log = cache, ffmpeg, threads, log
+        self.ocr_workers = max(1, ocr_workers)
+        self.rows: dict[tuple[Path, float], list[Row]] = {}
+        self.ocrs: list[Ocr] = []
+        self.idle: queue.Queue[Ocr] = queue.Queue()
+        self.lock = threading.Lock()
+
+    def read(self, path) -> str:
+        """OCR one picture on whichever worker is free (started on first need, up to ocr_workers)."""
+        with self.lock:
+            if self.idle.empty() and len(self.ocrs) < self.ocr_workers:
+                o = Ocr()
+                self.ocrs.append(o)
+                self.idle.put(o)
+        o = self.idle.get()
+        alive = True
+        try:
+            return o.read(path)
+        except Exception:
+            # Remove crashed OCR worker from pool so next request spawns a fresh one.
+            alive = False
+            with self.lock:
+                if o in self.ocrs:
+                    self.ocrs.remove(o)
+            try:
+                o.close()
+            except Exception:
+                pass
+            raise
+        finally:
+            if alive:
+                self.idle.put(o)
+
+    def _one(self, seg: Segment, offset: float) -> None:
+        cache_key = (seg.path, offset)
+        if cache_key in self.rows:
+            return
+        cached = cache_path(self.cache, seg).exists()
+        base = Segment(seg.path, seg.start - offset)          # index rows in the file's own day
+        t0 = time.time()
+        # Honor mock.patch.object(auto, "index_segment", ...) when news_cut.auto is loaded.
+        auto_mod = sys.modules.get("news_cut.auto")
+        fn = getattr(auto_mod, "index_segment", index_segment) if auto_mod is not None else index_segment
+        rows = fn(base, self.cache, self.read, self.ffmpeg, threads=self.ocr_workers)
+        self.rows[cache_key] = [Row(**{**asdict(r), "t": r.t + offset}) for r in rows]
+        if not cached:
+            self.log(f"索引 {seg.path.name}（{time.time() - t0:.0f} 秒）")
+
+    def ensure(self, segs: list[Segment]) -> None:
+        jobs = [(s, (s.start // 86400) * 86400.0) for s in segs
+                if (s.path, (s.start // 86400) * 86400.0) not in self.rows]
+        if not jobs:
+            return
+        with ThreadPoolExecutor(self.threads) as ex:
+            list(ex.map(lambda j: self._one(*j), jobs))
+
+    def rows_between(self, segs: list[Segment], a: float, b: float) -> list[Row]:
+        out = []
+        for s in covering(segs, a, b):
+            offset = (s.start // 86400) * 86400.0
+            out += [r for r in self.rows.get((s.path, offset), []) if a <= r.t <= b]
+        return sorted(out, key=lambda r: r.t)
+
+    def close(self) -> None:
+        for o in self.ocrs:
+            o.close()

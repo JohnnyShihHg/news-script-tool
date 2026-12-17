@@ -1,0 +1,636 @@
+"""Cut-point detection algorithms for SOT (2B head match / headline bar), BS/SOBS, and LIVE/4G."""
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from pathlib import Path
+
+from . import sources
+from .cut_config import DRAFT, Record
+from .headmatch import choose, corr, decode, earlier_repeat, find_head, tail_head_places
+from .index import Row
+from .locate import END_BEFORE_DISSOLVE, scene_peaks
+from .recording import NO_WINDOW, Segment, format_clock, open_range_args
+from .rundown import bar_score
+
+CHANGE_W, CHANGE_H = 160, 72    # upper 800 lines of the picture: no bars, no ticker
+CHANGE_FPS = 10
+PIXEL_DELTA = 14                # gray levels
+
+
+def _changes(segments: list[Segment], a: float, b: float, work: Path, ffmpeg: str) -> list[tuple[float, float]]:
+    """(time, share of pixels changed since the previous frame) at CHANGE_FPS."""
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", *open_range_args(segments, a, b, work), "-map", "0:v:0", "-an",
+            "-vf", f"bwdif=mode=send_frame:parity=tff,crop=1920:800:0:0,fps={CHANGE_FPS},scale={CHANGE_W}:{CHANGE_H},format=gray",
+            "-f", "rawvideo", "-"]
+    raw = subprocess.run(args, capture_output=True, creationflags=NO_WINDOW).stdout
+    size = CHANGE_W * CHANGE_H
+    out = []
+    prev = None
+    for i in range(len(raw) // size):
+        cur = raw[i * size:(i + 1) * size]
+        if prev is not None:
+            out.append((a + i / CHANGE_FPS, sum(abs(x - y) > PIXEL_DELTA for x, y in zip(cur, prev)) / size))
+        prev = cur
+    return out
+
+
+def change_runs(changes, cfg: dict) -> list[tuple[float, float, bool]]:
+    """(first frame, last frame, still picture before) of each whole-picture change."""
+    window = int(cfg["quiet_seconds"] * CHANGE_FPS)
+    out, i = [], 0
+    while i < len(changes):
+        if changes[i][1] < cfg["global_change"]:
+            i += 1
+            continue
+        first = i
+        while i + 1 < len(changes) and changes[i + 1][1] >= cfg["global_change"]:
+            i += 1
+        before = [c[1] for c in changes[max(first - window, 0):first]]
+        quiet = len(before) >= window // 2 and sum(before) / len(before) < cfg["quiet"]
+        out.append((changes[first][0], changes[i][0], quiet))
+        i += 1
+    return out
+
+
+@dataclass
+class Texts:
+    bars: list[str]                     # headline bar lines (T2 of [BAR...])
+    tops: list[str]                     # top-left titles (T2 of [天標...])
+
+
+def row_score(t: Texts, r: Row, cfg: dict) -> float:
+    """How much this keyframe's text says it is this story: the bar, or (weaker) the top-left title."""
+    sc = bar_score(t.bars, r.text) if r.text else 0.0
+    if t.tops and len(r.top) >= cfg["top_min_chars"]:
+        top = bar_score(t.tops, r.top)
+        if top >= cfg["top_match_min"]:
+            sc = max(sc, cfg["match_min"] + (top - cfg["top_match_min"]))
+    return sc
+
+
+def bar_chains(rows: list[Row], texts: Texts, others: list[Texts], cfg: dict) -> list[list[Row]]:
+    """Runs of keyframes whose headline bar is this story's (and not as much another written story's)."""
+    hits = []
+    for r in rows:
+        if not (r.text or r.top):
+            continue
+        sc = row_score(texts, r, cfg)
+        if sc < cfg["match_min"]:
+            continue
+        if any(row_score(ob, r, cfg) >= sc - cfg["match_margin"] for ob in others):
+            continue
+        hits.append(r)
+    chains: list[list[Row]] = []
+    for r in hits:
+        if chains and r.t - chains[-1][-1].t <= cfg["chain_gap"]:
+            chains[-1].append(r)
+        else:
+            chains.append([r])
+    return chains
+
+
+def title_rises(rows: list[Row], s: float, cfg: dict) -> bool:
+    """The top-left title or the location tag comes up at s: on screen just after it, nowhere just before it."""
+    before = [r for r in rows if s - cfg["rise_before"] <= r.t < s - 0.5]
+    after = [r for r in rows if s - 0.5 <= r.t <= s + cfg["rise_after"]]
+    if not after:
+        return False
+    top = lambda r: len(r.top) >= 3
+    if any(map(top, after)) and not any(map(top, before)):
+        return True
+    return any(r.blue_tag for r in after) and not any(r.blue_tag for r in before)
+
+
+EDGE_CELLS = [(x, y) for y in range(0, 14) for x in (0, 1, 30, 31)] + [(x, 0) for x in range(2, 30)]
+
+
+def edge_change(rows: list[Row], s: float, cfg: dict) -> float | None:
+    """Mean gray change of the picture's edges (32x18 thumb, above the bar) across a start; None when unknown."""
+    before = [r for r in rows if s - 2.2 <= r.t <= s - 0.3 and r.thumb]
+    after = [r for r in rows if s + 0.2 <= r.t <= s + cfg["edge_after"] and r.thumb]
+    if not before or not after:
+        return None
+    pb = bytes.fromhex(before[-1].thumb)
+    best = 0.0
+    for r in after:
+        pa = bytes.fromhex(r.thumb)
+        best = max(best, sum(abs(pb[y * 32 + x] - pa[y * 32 + x]) for x, y in EDGE_CELLS) / len(EDGE_CELLS))
+    return best
+
+
+def others_bar_after(rows: list[Row], s: float, texts: Texts, others: list[Texts], cfg: dict) -> bool:
+    """Just after s the bar row is another story's: its headline, or a reporter's sign-off (SOTs have none)."""
+    for r in rows:
+        if not s + 0.3 <= r.t <= s + cfg["others_after"]:
+            continue
+        if any(w in r.text for w in cfg["credit_words"]):
+            return True
+        if len(r.text) >= cfg["others_min_chars"]:
+            mine = bar_score(texts.bars, r.text) if texts.bars else 0.0
+            if any(ob.bars and bar_score(ob.bars, r.text) >= max(cfg["match_min"], mine + cfg["match_margin"])
+                   for ob in others):
+                return True
+    return False
+
+
+def bar_support(rows: list[Row], texts: Texts, t: float, cfg: dict) -> int:
+    """Keyframes showing this story's bar or 天標 in the half minute after t."""
+    return sum(1 for r in rows if t - 2.0 <= r.t <= t + cfg["head_support_seconds"]
+               and (r.text or r.top) and row_score(texts, r, cfg) >= cfg["match_min"])
+
+
+def bar_starts(rows: list[Row], texts: Texts, a: float, b: float, cfg: dict) -> list[float]:
+    """Where this story's bar (or 天標) comes up in [a, b]: the first keyframe of each run, at most three."""
+    out: list[float] = []
+    last = None
+    for r in rows:
+        if a <= r.t <= b and (r.text or r.top) and row_score(texts, r, cfg) >= cfg["match_min"]:
+            if last is None or r.t - last > 10.0:
+                out.append(r.t)
+            last = r.t
+    return out[:3]
+
+
+def _resolve_find_head():
+    # Honor mock.patch.object(auto, "find_head", ...) when news_cut.auto is loaded.
+    auto_mod = sys.modules.get("news_cut.auto")
+    return getattr(auto_mod, "find_head", find_head) if auto_mod is not None else find_head
+
+
+def cut_by_head(rec: Record, rows: list[Row], segs: list[Segment], tape: sources.Tape, texts: Texts,
+                hint_a: float, hint_b: float, claimed: dict[int, str], cfg: dict, early: bool = False) -> bool:
+    """Start from where ch04 shows the tape's first clean frame (2B scan). True when that settled it."""
+    find_head_fn = _resolve_find_head()
+
+    def _retry_head(work: Path, found: list, m, why: str, hi_b: float, extra: list[float], note: str):
+        if not extra:
+            return found, m, why
+        found = found + find_head_fn(rows, segs, hint_a, hi_b, tape.head, tape.head2, work, cfg["ffmpeg"], cfg, extra=extra)
+        found.sort(key=lambda x: -(max(x.score, x.score2) + min(x.score, x.score2) if x.score2 > -1 else 2 * x.score))
+        m2, _ = choose(found, tape.head2 is not None, lambda t: bar_support(rows, texts, t, cfg), cfg, rec.tape_seconds)
+        if m2 is not None:
+            rec.notes.append(note)
+            return found, m2, ""
+        return found, m, why
+
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+        found = find_head_fn(rows, segs, hint_a, hint_b, tape.head, tape.head2, work, cfg["ffmpeg"], cfg)
+        m, why = choose(found, tape.head2 is not None, lambda t: bar_support(rows, texts, t, cfg), cfg, rec.tape_seconds)
+        if m is None and tape.tail is not None and tape.tail_offset is not None and tape.tail_offset > 0:
+            # Opening shot missed ~1.5 s keyframes: back-project from steady reporter credit at tape tail.
+            tail_extra = tail_head_places(rows, hint_a, hint_b, tape.tail, tape.tail2,
+                                          tape.tail_offset, tape.head_offset, cfg)
+            found, m, why = _retry_head(work, found, m, why, hint_b, tail_extra, "首幀由片尾幀反推找到")
+        if m is None and cfg["head_bar_places"]:
+            # First shot shorter than keyframe spacing: probe frame-by-frame after bar appears (up to lead_max).
+            lead_span = max(20, min(int(cfg["lead_max"]), 60))
+            offsets = tuple(float(k) for k in range(4, lead_span + 1, 8))
+            max_t = rows[-1].t if (early and rows) else float("inf")
+            extra = [t + k for t in bar_starts(rows, texts, hint_a, hint_b, cfg) for k in offsets if t + k <= max_t]
+            found, m, why = _retry_head(work, found, m, why, hint_b + lead_span + 5.0, extra, "首幀在標題條出現後找到")
+        if m is not None and cfg["head_repeat"]:
+            lo = max(hint_a, m.t - max(cfg["head_cluster"], rec.tape_seconds - 5.0))
+            rep = earlier_repeat(segs, m.t, lo, tape.head, tape.head2, work, cfg["ffmpeg"], cfg)
+            if rep is not None and bar_support(rows, texts, rep.t, cfg) >= cfg["head_support_min"]:
+                rec.notes.append(f"帶子畫面重複播出，取第一次（原本 {format_clock(m.t)}）")
+                m = rep
+        if m is not None and early and bar_support(rows, texts, m.t, cfg) < cfg["head_support_min"]:
+            return False
+        if m is None:
+            rec.notes.append(f"帶子首幀在寫入時間附近的 ch04 {why}，改用標題條判斷")
+            return False
+        start = m.t - tape.head_offset
+        tail = cfg["tail_seconds"][0]
+        end = start + rec.tape_seconds - tail
+        rec.score = round(m.score, 3)
+        rec.notes.append(f"起點用帶子首幀比對（相似 {m.score:.2f}，1 秒後 {m.score2:.2f}）")
+        if cfg["end_snap"]:
+            lo, hi = end - cfg["end_snap_before"], end + cfg["end_snap_after"]
+            runs = change_runs(_changes(segs, lo - 1.2, hi + 0.2, work, cfg["ffmpeg"]), cfg)
+            cuts = [first - cfg["end_before_change"] for first, _, _ in runs if lo <= first - cfg["end_before_change"] <= hi]
+            if cuts:
+                snapped = min(cuts, key=lambda e: abs(e - end))
+                rec.picture_end = round(snapped, 3)
+                rec.notes.append(f"結尾對齊畫面切換（{snapped - end:+.1f} 秒）")
+                end = snapped
+    key = round(start)
+    if not cfg["length_min"] <= end - start <= cfg["length_max"]:
+        rec.reason = f"長度 {end - start:.0f} 秒不在合理範圍"
+    elif key in claimed:
+        rec.reason = f"這一段已經給了 {claimed[key]}"
+    else:
+        rec.start, rec.end, rec.tail = round(start, 3), round(end, 3), tail
+        rec.start_clock, rec.end_clock = format_clock(start), format_clock(end)
+        rec.package_t0 = key
+        claimed[key] = rec.slug
+    return True
+
+
+def skip_dissolve_head(rec: Record, segs: list[Segment], cfg: dict) -> None:
+    """Shift rec.start forward past studio-to-tape dissolve ghosting (comparing ch04 frames only)."""
+    if not cfg["head_clean"] or rec.start is None or rec.end is None:
+        return
+    fps = 30000 / 1001
+    n = int(cfg["head_clean_max_frames"])
+    s = rec.start
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        frames = decode(segs, s - 5 / fps, s + (n + 6) / fps, Path(td), cfg["ffmpeg"])
+    if not frames:
+        return
+    i0 = min(range(len(frames)), key=lambda i: abs(frames[i][0] - s))
+    if i0 < 3 or i0 + n + 3 >= len(frames):
+        return
+    pic = [f for _, f in frames]
+    f0 = pic[i0]
+    best = None
+    for back in (1, 3):                          # compare against frames 1 and 3 before start (dissolve may start early)
+        a = pic[i0 - back]
+        a0 = corr(f0, a)
+        if a0 < cfg["head_clean_prev"]:
+            continue
+        same = a0 >= 0.97                        # frame 0 is still pure studio, not a blend
+        drop = cfg["head_clean_drop_same"] if same else cfg["head_clean_drop"]
+        # Dissolves finish in <=3 frames; scanning further risks mis-shifting slow camera pans.
+        for k in range(1, (n if same else min(n, cfg["head_clean_dissolve_frames"])) + 1):
+            fk = pic[i0 + k]
+            sudden = corr(pic[i0 + max(k - 2, 0)], fk) < cfg["head_clean_sudden"]
+            if corr(fk, a) <= a0 - drop and sudden and corr(fk, pic[i0 + k + 1]) >= cfg["head_clean_steady"]:
+                best = k if best is None else min(best, k)
+                break
+    if best:
+        rec.start = round(frames[i0 + best][0], 3)
+        rec.start_clock = format_clock(rec.start)
+        rec.notes.append(f"開頭 {best} 格還是前一個畫面（主播溶接殘影），起點往後 {best} 格")
+
+
+def check_tail(rec: Record, segs: list[Segment], tape: sources.Tape, cfg: dict) -> None:
+    """Verify the tape's tail frame appears on ch04 around `rec.start + tape.tail_offset`; sets rec.check."""
+    if not cfg["tail_check"] or tape.tail is None or tape.tail_offset is None or rec.start is None:
+        return
+    exp = rec.start + tape.tail_offset
+    w = cfg["tail_check_window"]
+    try:
+        with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+            frames = decode(segs, exp - w, exp + w, Path(td), cfg["ffmpeg"])
+    except Exception:
+        frames = []
+    if not frames:
+        rec.notes.append("片尾幀檢查：讀不到 ch04 畫面")
+        return
+    near = [(corr(f, tape.tail), t) for t, f in frames if abs(t - exp) <= cfg["tail_shift_max"]]
+    good = [(s, t) for s, t in near if s >= cfg["tail_match_min"]]
+    if good:
+        s, t = min(good, key=lambda x: abs(x[1] - exp))
+        rec.check = "對上"
+        rec.notes.append(f"片尾幀對上（相似 {s:.2f}，偏 {t - exp:+.2f} 秒）")
+        return
+    s, t = max((corr(f, tape.tail), t) for t, f in frames)
+    rec.check = "對不上"
+    where = (f"最像的在 {t - exp:+.1f} 秒（{s:.2f}），起點可能偏了" if s >= cfg["tail_match_min"]
+             else f"前後 {w:g} 秒都找不到（最像 {s:.2f}），可能被切短或起點錯")
+    rec.notes.append(f"片尾幀對不上：{where}")
+
+
+def credit_spans(rows: list[Row], segs: list[Segment], tops: list[str], length: float,
+                 lo: float, hi: float, taken: list[tuple[float, float]], cfg: dict) -> list[tuple[float, float]]:
+    """Candidate spans for packages with no headline bar, anchored by ending reporter credit cards."""
+    runs: list[list[float]] = []
+    for r in rows:
+        if lo <= r.t <= hi and "報導" in r.bar + r.bar2 + r.credit:
+            if runs and r.t - runs[-1][-1] <= 4.0:
+                runs[-1].append(r.t)
+            else:
+                runs.append([r.t])
+    ffmpeg = cfg["ffmpeg"]
+    out = []
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+        for run in runs:
+            last = run[-1]
+            cuts = [first - cfg["end_before_change"]
+                    for first, _, _ in change_runs(_changes(segs, last - 1.0, last + 3.5, work, ffmpeg), cfg)
+                    if first >= last - 0.2]
+            end = cuts[0] if cuts else last + 0.3
+            start = end - length
+            if start < lo or any(min(b, end) - max(a, start) > 5.0 for a, b in taken):
+                continue
+            near = [abs(l + cfg["start_after_change"] - start)
+                    for _, l, _ in change_runs(_changes(segs, start - 4.0, start + 4.0, work, ffmpeg), cfg)]
+            if not near or min(near) > cfg["credit_start_agree"]:
+                continue
+            inside = [r for r in rows if start + 3.0 <= r.t <= end - 3.0]
+            foreign = [r for r in inside if len(r.top) >= 3 and not (tops and bar_score(tops, r.top) >= cfg["top_match_min"])]
+            if not inside or len(foreign) > cfg["credit_foreign_top_max"] * len(inside):
+                continue
+            out.append((round(start, 3), round(end, 3)))
+    return out
+
+
+def draft_points(rec: Record, hint: float, cfg: dict, span: tuple[float, float] | None = None) -> None:
+    """Fallback draft cut from credit span, first bar candidate, or write time (never claims segment)."""
+    start = rec.guess if rec.guess is not None else hint
+    length = (rec.tape_seconds - cfg["tail_seconds"][0]) if rec.tape_seconds > 0 else cfg["draft_live_seconds"]
+    if span is not None:
+        start, length = span[0], span[1] - span[0]
+    if length < 3.0:
+        return
+    why = rec.reason
+    rec.start, rec.end = round(start, 3), round(start + length, 3)
+    rec.start_clock, rec.end_clock = format_clock(rec.start), format_clock(rec.end)
+    rec.check, rec.reason = DRAFT, ""
+    src = "片尾記者字卡" if span is not None else ("標題條" if rec.guess is not None else "寫入時間")
+    rec.notes.append(f"草稿：自動找不到切點（{why}），從{src}推 {rec.start_clock[:8]} 起剪 {length:.0f} 秒，請在剪輯頁校正")
+
+
+def _pick_bar_chain(
+    rec: Record, rows: list[Row], texts: Texts, others: list[Texts], hint_a: float, hint_b: float, cfg: dict
+) -> list[Row] | None:
+    """Pick the unique bar chain in [hint_a, hint_b], or set `rec.reason` and return None."""
+    chains = [c for c in bar_chains(rows, texts, others, cfg)
+              if hint_a <= c[0].t <= hint_b and c[-1].t - c[0].t >= cfg["chain_min"]]
+    if not chains:
+        any_hit = any(row_score(texts, r, cfg) >= cfg["match_min"] for r in rows)
+        rec.reason = ("寫入時間附近的標題條和另一則寫入稿太像，分不出來" if any_hit
+                      else "寫入時間附近的 ch04 畫面找不到這則的標題條")
+        return None
+    chains.sort(key=lambda c: -(c[-1].t - c[0].t))
+    if len(chains) > 1 and chains[1][-1].t - chains[1][0].t >= 0.6 * (chains[0][-1].t - chains[0][0].t):
+        rec.reason = "寫入時間附近有兩段都是這則的標題條（重複播出），分不出來"
+        return None
+    return chains[0]
+
+
+def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, others: list[Texts],
+               hint_a: float, hint_b: float, claimed: dict[int, str], cfg: dict,
+               tape: sources.Tape | None = None, early: bool = False) -> None:
+    """Fill rec.start/end (by 2B first frame or headline bar + tape length), or rec.reason."""
+    if tape is not None and tape.head is not None and cfg["head_match"]:
+        if cut_by_head(rec, rows, segs, tape, texts, hint_a, hint_b, claimed, cfg, early):
+            return
+    if early:
+        return
+    chain = _pick_bar_chain(rec, rows, texts, others, hint_a, hint_b, cfg)
+    if chain is None:
+        return
+    # 天標 lingers longer than the bar, so derive b0..b1 from bar hits when available.
+    by_bar = [r for r in chain if r.text and bar_score(texts.bars, r.text) >= cfg["match_min"]]
+    span = by_bar if len(by_bar) >= 2 else chain
+    b0, b1 = span[0].t, span[-1].t
+    rec.score = round(max(row_score(texts, r, cfg) for r in chain), 2)
+    ffmpeg = cfg["ffmpeg"]
+    rec.guess = b0
+
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+
+        def try_lead(lead: float, slack: float = 0.0):
+            lo = b0 - cfg["start_before_bar"]
+            s_hi = min(b0 + lead, b1 + slack)
+            hi = s_hi + rec.tape_seconds + 3.0
+            runs = change_runs(_changes(segs, lo - 2.0, hi, work, ffmpeg), cfg)
+            starts = [(last + cfg["start_after_change"], quiet) for first, last, quiet in runs if lo <= last <= s_hi]
+            if cfg["start_quiet_only"]:
+                starts = [s for s in starts if s[1]]
+            starts = [(s, q) for s, q in starts if edge_change(rows, s, cfg) is None or edge_change(rows, s, cfg) >= cfg["edge_change_min"]]
+            starts = [(s, q) for s, q in starts if not others_bar_after(rows, s, texts, others, cfg)]
+            full_ends = [first - cfg["end_before_change"] for first, last, quiet in runs]
+            pairs = []
+            for tail in cfg["tail_seconds"]:
+                length = rec.tape_seconds - tail
+                for s, quiet in starts:
+                    want = s + length
+                    near = [e for e in full_ends if abs(e - want) <= cfg["end_agree"]]
+                    if not near:
+                        near = [t - END_BEFORE_DISSOLVE for t, _ in
+                                scene_peaks(segs, want - cfg["end_agree"] - 0.2, want + cfg["end_agree"] + 0.2,
+                                            "crop=1920:96:0:867", cfg["bar_peak"], work, ffmpeg)
+                                if abs(t - END_BEFORE_DISSOLVE - want) <= cfg["end_agree"]]
+                    if near:
+                        e = min(near, key=lambda e: abs(e - want))
+                        pairs.append((tail, s, e, quiet))
+                if pairs:
+                    break
+            return starts, pairs
+
+        starts, pairs = try_lead(cfg["lead_max"])
+        if (not pairs or pairs[0][0] != cfg["tail_seconds"][0]) and cfg["bar_last_slack"] > 0:
+            # Keyframes sample every 1.5 s: allow bar_last_slack past the last seen bar only if primary tail fits.
+            slack_starts, slack_pairs = try_lead(cfg["lead_max"], cfg["bar_last_slack"])
+            if slack_pairs and slack_pairs[0][0] == cfg["tail_seconds"][0]:
+                starts, pairs = slack_starts, slack_pairs
+        wide = False
+        if not pairs and cfg["draft_lead_max"] > cfg["lead_max"]:
+            # Long studio lead-in fallback: accept match as a draft for human confirmation.
+            wide_starts, wide_pairs = try_lead(cfg["draft_lead_max"])
+            if wide_pairs:
+                starts, pairs, wide = wide_starts, wide_pairs, True
+    if starts:
+        rec.guess = starts[0][0]
+    if not starts:
+        rec.reason = f"標題條在 {format_clock(b0)[:8]} 出現，附近沒有從棚內鏡頭切出去的畫面"
+        return
+    if not pairs:
+        rec.reason = (f"標題條在 {format_clock(b0)[:8]} 出現，但起點候選 {len(starts)} 個都找不到"
+                      f"相隔帶長（{rec.tape_seconds:.1f}−安全秒）的結尾切換")
+        return
+    distinct = sorted({round(p[1], 1) for p in pairs})
+    if distinct[-1] - distinct[0] > cfg["start_agree"] and cfg["rise_check"]:
+        risen = [p for p in pairs if title_rises(rows, p[1], cfg)]
+        if risen:
+            first = min(p[1] for p in risen)
+            pairs = [p for p in risen if p[1] - first <= cfg["start_agree"]]
+            rec.notes.append(f"{len(distinct)} 組切換對得上帶長，用最早出現天標/地點標的那組")
+            distinct = sorted({round(p[1], 1) for p in pairs})
+    if distinct[-1] - distinct[0] > cfg["start_agree"]:
+        rec.reason = "有好幾組畫面切換都對得上帶長：" + "、".join(format_clock(x)[:10] for x in distinct[:4])
+        return
+    tail, start, pic_end, quiet = min(pairs, key=lambda p: (not p[3], p[1]))
+    end = start + rec.tape_seconds - tail if cfg["end_from"] == "tape" else pic_end
+    rec.picture_end = round(pic_end, 3)
+    if tail != cfg["tail_seconds"][0]:
+        rec.notes.append(f"帶子尾端安全秒用 {tail:g} 秒才對得上")
+    if not quiet:
+        rec.notes.append("起點前的畫面不是靜止的棚內鏡頭")
+    if wide:
+        rec.notes.append(f"主播導言超過 {cfg['lead_max']:g} 秒，放寬到 {cfg['draft_lead_max']:g} 秒才找到起點")
+        rec.check = DRAFT
+    inside = sum(start - cfg["lead_max"] <= r.t <= end + 2 for r in chain) / len(chain)
+    key = round(start)
+    if inside < 0.8:
+        rec.reason = "標題條大多在剪輯範圍外，可能對錯段落"
+    elif not cfg["length_min"] <= end - start <= cfg["length_max"]:
+        rec.reason = f"長度 {end - start:.0f} 秒不在合理範圍"
+    elif key in claimed:
+        rec.reason = f"這一段已經給了 {claimed[key]}"
+    else:
+        rec.start, rec.end, rec.tail = round(start, 3), round(end, 3), tail
+        rec.start_clock, rec.end_clock = format_clock(start), format_clock(end)
+        rec.package_t0 = key
+        claimed[key] = rec.slug
+
+
+WEATHER_RE = re.compile(r"\d+\D{0,2}/\D{0,2}\d+")   # rotating temperature box in the bar row
+
+
+def _other_row(r: Row, texts: Texts, cfg: dict) -> bool:
+    """This keyframe's bar is clearly some other story's (not this one's, not the temperature box)."""
+    t = WEATHER_RE.sub("", r.text)
+    cjk = sum("一" <= c <= "鿿" for c in t)
+    return (len(t) >= cfg["others_min_chars"] and cjk >= 0.6 * len(t)
+            and row_score(texts, r, cfg) < cfg["match_min"])
+
+
+def cut_bs(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, hint_a: float, hint_b: float,
+           cfg: dict) -> None:
+    """Cut 專題/氣象 BS/SOBS (whole segment incl. anchor: cut after previous story -> cut before next bar)."""
+    hits = [r for r in rows if hint_a <= r.t <= hint_b and row_score(texts, r, cfg) >= cfg["match_min"]]
+    if not hits:
+        rec.reason = "寫入時間附近的 ch04 畫面找不到這則的標題條"
+        return
+    # Require 3 consecutive similar other bars so SOBS subtitle rows changing every 1-2 keyframes do not trigger.
+    other = set()
+    for i in range(len(rows) - 2):
+        w = rows[i:i + 3]
+        if all(_other_row(q, texts, cfg) for q in w) and \
+                all(SequenceMatcher(None, w[0].text, q.text).ratio() >= 0.6 for q in w[1:]):
+            other.add(w[0].t)
+    mid = (hint_a + hint_b) / 2
+    first = last = min(hits, key=lambda r: abs(r.t - mid))
+    for r in sorted(hits, key=lambda r: r.t):
+        if r.t < first.t and not any(r.t < t < first.t for t in other):
+            first = r
+        if r.t > last.t and not any(last.t < t < r.t for t in other):
+            last = r
+    rec.guess = first.t
+    rec.score = round(max(row_score(texts, r, cfg) for r in hits), 2)
+    prev = [r for r in rows if first.t - cfg["bs_search"] <= r.t < first.t
+            and (r.t in other or "報導" in r.bar + r.bar2 + r.credit)]
+    after = [r for r in rows if last.t < r.t <= last.t + cfg["bs_search"]]
+    nxt = [r for i, r in enumerate(after) if r.t in other
+           or (not r.has_bar and i + 1 < len(after) and not after[i + 1].has_bar)]
+    if not prev or not nxt:
+        rec.reason = f"專題 BS：前後 {cfg['bs_search']:.0f} 秒內找不到{'上一則的結尾' if not prev else '下一則的標題條'}"
+        return
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+        lo = prev[-1].t
+        cuts = _transitions(segs, lo, first.t + 0.1, work, cfg)
+        start = cuts[0][1] + 1 / 29.97 if cuts else lo + 1.5
+        hi = nxt[0].t
+        before = max([r.t for r in rows if last.t <= r.t < hi] + [last.t])
+        cuts = _transitions(segs, before, hi + 0.1, work, cfg)
+        end = cuts[-1][0] - 1 / 29.97 if cuts else before
+    if end - start < cfg["bs_min"]:
+        rec.reason = f"專題 BS：算出來只有 {end - start:.0f} 秒"
+        return
+    rec.start, rec.end = round(start, 3), round(end, 3)
+    rec.start_clock, rec.end_clock = format_clock(rec.start), format_clock(rec.end)
+    rec.notes.append(f"上一則結尾 {format_clock(lo)[:8]} 後切回棚 → 下一則標題條 {format_clock(hi)[:8]} 前，"
+                     f"{end - start:.0f} 秒" + ("" if cuts else "（結尾找不到切換，用最後一格）"))
+
+
+def _transitions(segs: list[Segment], lo: float, hi: float, work: Path, cfg: dict) -> list[tuple[float, float, float]]:
+    """Cuts and short dissolves/wipes in [lo, hi], every frame: (first new frame, last changing frame, peak)."""
+    if hi - lo < 0.1:
+        return []
+    frames = decode(segs, lo, hi, work, cfg["ffmpeg"])
+    diffs = [(t1, sum(abs(x - y) for x, y in zip(f0[:32 * 14], f1[:32 * 14])) / (32 * 14))
+             for (_, f0), (t1, f1) in zip(frames, frames[1:])]
+    out, i = [], 0
+    while i < len(diffs):
+        if diffs[i][1] < cfg["live_move"]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(diffs) and diffs[j + 1][1] >= cfg["live_move"]:
+            j += 1
+        run = diffs[i:j + 1]
+        if len(run) <= cfg["live_cut_frames"] and max(d for _, d in run) >= cfg["live_cut_min"]:
+            out.append((run[0][0], run[-1][0], max(d for _, d in run)))
+        i = j + 1
+    return out
+
+
+def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, others: list[Texts],
+             hint_a: float, hint_b: float, claimed: dict[int, str], cfg: dict, early: bool = False) -> None:
+    """Cut a LIVE/4G story by its bar chain (no tape): start at anchor/two-box exit, end before next bar."""
+    chain = _pick_bar_chain(rec, rows, texts, others, hint_a, hint_b, cfg)
+    if chain is None:
+        return
+    first, last = chain[0], chain[-1]
+    rec.guess = first.t
+    rec.score = round(max(row_score(texts, r, cfg) for r in chain), 2)
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        work = Path(td)
+        before = [r for r in rows if first.t - cfg["live_lead_search"] <= r.t < first.t and _other_row(r, texts, cfg)]
+        lo = before[-1].t if before else first.t - cfg["live_lead_search"]
+        cuts = _transitions(segs, lo, first.t + 0.1, work, cfg)
+        cut = cuts[-1] if cuts else None
+        start = cut[1] + 1 / 29.97 if cut else first.t
+        if cut is None:
+            rec.notes.append("找不到切進這則的畫面切換，起點用標題條第一次出現")
+        if cfg["live_start"] == "full":
+            new, why = None, ""
+            cred = next((r for r in rows if start <= r.t <= start + 60.0
+                         and any(w in r.credit for w in cfg["live_credit_words"])), None)
+            if cred is not None:
+                cuts = _transitions(segs, max(start + 1.0, cred.t - 4.6), cred.t + 0.1, work, cfg) if cred.t - start > 3.0 else []
+                new = cuts[-1][1] + 1 / 29.97 if cuts else start
+                why = f"記者署名在 {format_clock(cred.t)[:8]} 出現"
+            else:
+                o = [r.t for r in rows if first.t < r.t and _other_row(r, texts, cfg)]
+                lim = min([first.t + 60.0] + o)
+                lead = [r for r in rows if first.t - 40.0 <= r.t <= lim and (r.credit.startswith("BR") or r.dual)]
+                lead = [r for r in lead if not any(r.t < q < first.t for q in o)]
+                if lead:
+                    cuts = _transitions(segs, lead[-1].t, lead[-1].t + 4.0, work, cfg)
+                    if cuts:
+                        new = cuts[0][1] + 1 / 29.97
+                        why = f"雙框到 {format_clock(lead[-1].t)[:8]}"
+                else:
+                    cuts = _transitions(segs, start + 2.0, start + 30.0, work, cfg)
+                    if cuts:
+                        new = cuts[0][1] + 1 / 29.97
+                        why = "沒讀到雙框或署名，用開頭後第一個轉場，請留意"
+            if new is None:
+                rec.reason = "開頭 60 秒內看不到雙框導言結束或記者署名，分不出導言和正文"
+                return
+            if new != start:
+                rec.notes.append(f"跳過主播導言（{why}），從 {format_clock(new)[:8]} 開始")
+            start = new
+        # End: first other story's bar or genuinely empty bar row (ignore yellow bar misreads/weather box).
+        after = [r for r in rows if last.t < r.t <= last.t + cfg["live_tail_search"]
+                 and (_other_row(r, texts, cfg)
+                      or (not r.has_bar and not r.credit and row_score(texts, r, cfg) < cfg["match_min"]
+                          and all(len(WEATHER_RE.sub("", s)) < cfg["others_min_chars"] for s in (r.bar, r.bar2))))]
+        hi = after[0].t if after else last.t + 3.0
+        if early:
+            nxt = next((r for r in after if _other_row(r, texts, cfg)), None)
+            if (nxt is None or rows[-1].t < nxt.t + cfg["live_early_confirm"]
+                    or any(row_score(texts, r, cfg) >= cfg["match_min"] for r in rows if r.t > nxt.t)):
+                rec.reason = ""
+                return
+        # Start 1.6s before last.t because the bar may linger past the cut.
+        cuts = _transitions(segs, last.t - 1.6, hi + 0.1, work, cfg)
+    big = [c for c in cuts if c[2] >= cfg["live_cut_big"]]
+    cut = (big or cuts)[-1] if cuts else None
+    end = cut[0] if cut else last.t + 1.0
+    if cut is None:
+        rec.notes.append("找不到切出這則的畫面切換，終點用標題條最後一次出現")
+    rec.notes.append(f"連線：標題條 {format_clock(first.t)[:8]}–{format_clock(last.t)[:8]}")
+    key = round(start)
+    if not cfg["live_min"] <= end - start <= cfg["live_max"]:
+        rec.reason = f"長度 {end - start:.0f} 秒不在合理範圍"
+    elif key in claimed:
+        rec.reason = f"這一段已經給了 {claimed[key]}"
+    else:
+        rec.start, rec.end, rec.tail = round(start, 3), round(end, 3), 0.0
+        rec.start_clock, rec.end_clock = format_clock(start), format_clock(end)
+        rec.package_t0 = key
+        claimed[key] = rec.slug

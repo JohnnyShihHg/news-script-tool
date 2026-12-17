@@ -48,13 +48,43 @@ def corr(a: bytes, b: bytes) -> float:
     return sxy / math.sqrt(sxx * syy)
 
 
+def decode_gray(args: list[str], ffmpeg: str) -> list[bytes]:
+    """Decode ffmpeg input `args` to 32x18 gray frames."""
+    raw = subprocess.run(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", *args, "-map", "0:v:0", "-an",
+         "-fps_mode", "passthrough", "-vf", f"scale={W}:{H}:flags=area,format=gray", "-f", "rawvideo", "-"],
+        capture_output=True, creationflags=NO_WINDOW,
+    ).stdout
+    size = W * H
+    return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
+
+
 def decode(segs: list[Segment], a: float, b: float, work: Path, ffmpeg: str) -> list[tuple[float, bytes]]:
     """Every frame of ch04 in [a, b] as 32x18 gray, scaled the same way the scan scales the tape."""
-    args = [ffmpeg, "-hide_banner", "-loglevel", "error", *open_range_args(segs, a, b, work), "-map", "0:v:0", "-an",
-            "-vf", f"scale={W}:{H}:flags=area,format=gray", "-f", "rawvideo", "-"]
-    raw = subprocess.run(args, capture_output=True, creationflags=NO_WINDOW).stdout
-    size = W * H
-    return [(a + i / CH04_FPS, raw[i * size:(i + 1) * size]) for i in range(len(raw) // size)]
+    frames = decode_gray(open_range_args(segs, a, b, work), ffmpeg)
+    return [(a + i / CH04_FPS, f) for i, f in enumerate(frames)]
+
+
+def _coarse_places(
+    rows: list[Row], lo: float, hi: float, ref1: bytes, ref2: bytes | None, cfg: dict, shift: float = 0.0
+) -> list[float]:
+    """Top keyframe times in [lo, hi] matching ref1/ref2, shifted by `shift` and deduplicated within 4 s."""
+    coarse = []
+    for r in rows:
+        if lo <= r.t <= hi and r.thumb:
+            th = bytes.fromhex(r.thumb)
+            sc = max(corr(th, ref1), corr(th, ref2) if ref2 else -1.0)
+            if sc >= cfg["head_coarse_min"]:
+                coarse.append((sc, r.t))
+    coarse.sort(reverse=True)
+    places: list[float] = []
+    for _, t in coarse:
+        cand = t + shift
+        if all(abs(cand - p) > 4.0 for p in places):
+            places.append(cand)
+        if len(places) >= cfg["head_places"]:
+            break
+    return places
 
 
 @dataclass
@@ -69,22 +99,9 @@ def find_head(rows: list[Row], segs: list[Segment], a: float, b: float, head: by
               work: Path, ffmpeg: str, cfg: dict, extra: list[float] | None = None) -> list[HeadMatch]:
     """Every place in [a, b] that may show the tape's first clean frame, most alike first.
 
-    `extra`: look closer at these places only (instead of the keyframes that look alike): a first shot
-    shorter than the keyframe spacing may have no keyframe in it (12/06 韓星嗨盛夜)."""
-    coarse = []
-    for r in rows if extra is None else []:
-        if a <= r.t <= b and r.thumb:
-            th = bytes.fromhex(r.thumb)
-            sc = max(corr(th, head), corr(th, head2) if head2 else -1.0)
-            if sc >= cfg["head_coarse_min"]:
-                coarse.append((sc, r.t))
-    coarse.sort(reverse=True)
-    places: list[float] = []
-    for _, t in coarse:
-        if all(abs(t - p) > 4.0 for p in places):
-            places.append(t)
-        if len(places) >= cfg["head_places"]:
-            break
+    `extra`: search these specific places (when a short first shot falls between ~1.5 s keyframes).
+    """
+    places = _coarse_places(rows, a, b, head, head2, cfg) if extra is None else []
     for t in extra or []:
         if all(abs(t - p) > 4.0 for p in places):
             places.append(t)
@@ -97,11 +114,10 @@ def find_head(rows: list[Row], segs: list[Segment], a: float, b: float, head: by
         s1 = [corr(f, head) for _, f in frames]
         s2 = [corr(f, head2) for _, f in frames] if head2 else None
         cands = []
-        # placed by the first thumbnail; a held picture matches many frames in a row, the first of them is it
+        # Earliest frame of a held first shot; also check 2nd thumbnail in case frame 0 sits in a dissolve.
         best = max(s1)
         i = next(k for k, v in enumerate(s1) if v >= best - cfg["head_hold"])
         cands.append((i, False))
-        # placed by the second: the first may fall in a dissolve from the studio and look only half like it
         if s2:
             best2 = max(s2)
             j = next(k for k, v in enumerate(s2) if v >= best2 - cfg["head_hold"])
@@ -109,14 +125,10 @@ def find_head(rows: list[Row], segs: list[Segment], a: float, b: float, head: by
         for i, by2 in cands:
             t = frames[0][0] + i / CH04_FPS
             if not (0 <= i < len(frames)) or (s2 and not (0 <= i + step < len(frames))):
-                # placed by one thumbnail, but the other falls outside what was read: read around it again
-                # (12/05 追撞死故事: the first frame 0.3 s before the window, the place lost, a later repeat of
-                # the same shot taken instead)
+                # Re-decode locally if the paired thumbnail fell just outside the ±4.5 s window.
                 more = decode(segs, t - 1.5, t + 2.5, work, ffmpeg)
                 if more:
                     if by2:
-                        # placed by the second thumbnail: keep that place (12/06 警追逮毒駕: the first frame
-                        # a fade out of the virtual set, 0.60 alike; the second 1.00)
                         m2 = [corr(f, head2) for _, f in more]
                         best2 = max(m2)
                         k2 = next(k for k, v in enumerate(m2) if v >= best2 - cfg["head_hold"])
@@ -130,8 +142,7 @@ def find_head(rows: list[Row], segs: list[Segment], a: float, b: float, head: by
                     t = more[k][0]
                     sc2 = -1.0
                     if head2:
-                        # a held first picture: the earliest of the held frames is t, so the second thumbnail
-                        # may come up to the hold's length later than t + 1 s
+                        # Held first picture may push the 2nd thumbnail slightly past t + 1 s.
                         near = [corr(f, head2) for ft, f in more if -0.1 <= ft - (t + step / CH04_FPS) <= 0.3]
                         sc2 = max(near, default=-1.0)
                     found.append(HeadMatch(t, m1[k], sc2, -1.0))
@@ -145,43 +156,16 @@ def find_head(rows: list[Row], segs: list[Segment], a: float, b: float, head: by
 
 def tail_head_places(rows: list[Row], a: float, b: float, tail: bytes, tail2: bytes | None,
                      tail_offset: float, head_offset: float, cfg: dict) -> list[float]:
-    """Candidate head times back-projected from ch04 keyframes matching the 2B tail frame.
-
-    When a tape's opening shot moves too fast between 1.5 s keyframes AND the anchor's lead-in runs past
-    25 s (e.g. 12/17 槍殺遭棄屍1800: 32.7 s lead-in, fast handheld opening), coarse head search misses it,
-    while the steady reporter credit at the tail matches keyframes at ~0.99. Back-projecting by
-    (tail_offset - head_offset) lands within ~1 s of the real first frame for exact frame verification.
-    """
+    """Candidate head times back-projected by `(tail_offset - head_offset)` from ch04 keyframes matching the 2B tail."""
     delta = tail_offset - head_offset
     if delta <= 0:
         return []
-    t_lo, t_hi = a + delta - 5.0, b + delta + 5.0
-    coarse = []
-    for r in rows:
-        if t_lo <= r.t <= t_hi and r.thumb:
-            th = bytes.fromhex(r.thumb)
-            sc = max(corr(th, tail), corr(th, tail2) if tail2 else -1.0)
-            if sc >= cfg["head_coarse_min"]:
-                coarse.append((sc, r.t))
-    coarse.sort(reverse=True)
-    places: list[float] = []
-    for _, t_tail in coarse:
-        t_head = t_tail - delta
-        if all(abs(t_head - p) > 4.0 for p in places):
-            places.append(t_head)
-        if len(places) >= cfg["head_places"]:
-            break
-    return places
+    return _coarse_places(rows, a + delta - 5.0, b + delta + 5.0, tail, tail2, cfg, shift=-delta)
 
 
 def earlier_repeat(segs: list[Segment], t: float, lo: float, head: bytes, head2: bytes | None, work: Path,
                    ffmpeg: str, cfg: dict) -> HeadMatch | None:
-    """The earliest place in [lo, t − 2 s) showing the first frame and, a second later, the second one.
-
-    A tape made of a loop (SLIVE: the same 36 s of footage under the anchor two or three times) shows its
-    first shot again and again; the keyframes may catch only the last time (12/06 遊日韓暴雨: 17:42:52.7,
-    17:43:29.4 and 17:44:05.2 all 0.97/0.98, only the last on a keyframe). Every frame is read, so both
-    thumbnails must be clearly there."""
+    """Earliest occurrence in [lo, t - 2 s) matching both thumbnails (for looped tapes missed by keyframes)."""
     if t - lo < 3.0:
         return None
     frames = decode(segs, lo, t, work, ffmpeg)
@@ -205,10 +189,7 @@ def earlier_repeat(segs: list[Segment], t: float, lo: float, head: bytes, head2:
 
 
 def _repeat_by_second(frames, t: float, head: bytes, head2: bytes | None, step: int, cfg: dict) -> HeadMatch | None:
-    """The first frame under a transition (anchor dissolving into the tape), the one a second later clear.
-
-    12/10 大姐搶詐款: aired 18:04:42.35, the first frame only 0.71 there (dissolve) but the second 1.00 at
-    18:04:43.35; the same opening shot again at 18:06:14 matched both, and the clip was cut from there."""
+    """Match an earlier repeat via the 2nd thumbnail when frame 0 is still under a studio dissolve."""
     if head2 is None:
         return None
     for j in range(step, len(frames)):
@@ -241,20 +222,13 @@ def choose(found: list[HeadMatch], has_head2: bool, support, cfg: dict, tape_sec
     cluster = max(cfg["head_cluster"], tape_seconds - 5.0)
     ok = [m for m in found if good(m, has_head2, cfg)]
     if not ok and has_head2:
-        # Only when nothing passes as it is: the second thumbnail all but the same picture, the first frame a
-        # fade (out of the studio or a virtual-set window) that looks little like the tape's (12/06 韓星嗨盛夜
-        # 0.73/1.00, 警追逮毒駕 0.60/1.00). Not always: placed by a held second picture it lands up to 1 s early.
+        # Fallback: strong 2nd thumbnail when frame 0 is masked by a fade/wipe.
         ok = []
         for m in found:
             if m.score2 < cfg.get("head2_alone_min", 2.0):
                 continue
             if m.score < cfg["head2_match_min"]:
-                # the frame a second before is not the tape at all: a wipe out of the studio covered the tape's
-                # first moments, so the second picture comes less than a second after the first aired frame.
-                # Take the first thumbnail's own place just after it (12/06 情樺紅毯美: -0.15 at 21.7 in the
-                # wipe, the first thumbnail 0.89 at 22.0, the second 1.00 at 22.7).
-                # (12/08 仁勳沒被查: a moving first shot, the first thumbnail only 0.66 where it airs at 31.63,
-                # the second 0.8 s after it; 0.5 is still far above the -0.09 a second before)
+                # Studio wipe covered frame 0: prefer the 1st thumbnail's own match within 1 s after.
                 near = [n for n in found if 0 < n.t - m.t <= 1.0 and n.score >= cfg.get("head_near_min", 0.5)]
                 if near:
                     m = max(near, key=lambda n: n.score)

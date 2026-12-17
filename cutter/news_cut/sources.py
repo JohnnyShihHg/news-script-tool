@@ -58,14 +58,21 @@ QUIET_AFTER_SECONDS = 180    # 停擺結束後這麼久內的寫入，算停擺�
 DEFAULT_DAY_START = "02:00"
 
 
+def read_tool_config(config_path: Path | None = None) -> dict:
+    """Read the script tool's config.toml safely; returns {} when missing or invalid."""
+    import tomllib
+    path = config_path or (TOOL_DIR / "config" / "config.toml")
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def day_start(config_dir: Path | None = None) -> str:
     """播出日分界（"HH:MM"），跟文稿工具同一個設定（config.toml 的 inews.broadcast_day_start，預設 02:00）。"""
-    import tomllib
-    try:
-        path = Path(config_dir or TOOL_DIR / "config") / "config.toml"
-        text = str(tomllib.loads(path.read_text(encoding="utf-8")).get("inews", {}).get("broadcast_day_start", ""))
-    except (OSError, ValueError):
-        text = ""
+    cfg_path = (Path(config_dir) / "config.toml") if config_dir else None
+    text = str(read_tool_config(cfg_path).get("inews", {}).get("broadcast_day_start", ""))
     return text if re.fullmatch(r"\d\d:\d\d", text) else DEFAULT_DAY_START
 
 
@@ -75,9 +82,7 @@ def broadcast_day(when: datetime, start: str = DEFAULT_DAY_START) -> date:
 
 
 def log_lines(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> list[str]:
-    """播出日 `day` 的文稿工具日誌：inews-day.log 分界以後的行，加上 inews-(day+1).log 分界以前的行。
-    12/11：24 節 00:02 寫入的稿記在隔天的日誌，剪輯程式只讀當天的日誌，24 節從來沒剪過。
-    沒有時間戳的行（多行訊息的後續）跟著上一行走。"""
+    """Broadcast-day lines from `inews-day.log` (>= start) and `inews-(day+1).log` (< start; e.g. 24 節 after 00:00)."""
     start = start or day_start()
     out: list[str] = []
     for d, keep_before in ((day, False), (day + timedelta(days=1), True)):
@@ -118,8 +123,7 @@ def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -
         if st:
             t = datetime.strptime(st[1], "%Y-%m-%d %H:%M:%S")
             if last is not None and (t - last).total_seconds() >= QUIET_GAP_SECONDS:
-                # 文稿工具整段沒紀錄（12/14 13:18–13:42、12/11 19:15–19:24）：這段播出的稿恢復後才補寫，
-                # 寫入紀錄又沒有播出時間時，剪輯程式從空白開始找
+                # Tool pause >= QUIET_GAP_SECONDS: back-filled writes after resume search from gap_start.
                 gap_start, gap_end = last, t
             last = t
         sm = SECTION_RE.match(line)
@@ -188,9 +192,7 @@ def has_refresh_near(
 
 
 def extra_writes(day: date, root: Path) -> list[WriteEvent]:
-    """Stories to cut that this PC's log never shows written: `root/補剪/YYYYMMDD.txt`, one
-    `HH:MM:SS slug` per line (`#` comments). 12/09: two PCs auto-writing, the other one wrote three 1800
-    stories first, before the tool logged other PCs' writes. Kept apart from the tool's log on purpose."""
+    """Manual extra slugs in `root/補剪/YYYYMMDD.txt` (`HH:MM:SS slug`, `#` comments)."""
     path = Path(root) / "補剪" / f"{day:%Y%m%d}.txt"
     if not path.exists():
         return []
@@ -230,11 +232,8 @@ def _unescape(s: str) -> str:
 
 
 def _annotations() -> dict:
-    import tomllib
-    try:
-        return tomllib.loads((TOOL_DIR / "config" / "config.toml").read_text(encoding="utf-8")).get("annotations", {})
-    except (OSError, ValueError):
-        return {}
+    a = read_tool_config().get("annotations", {})
+    return a if isinstance(a, dict) else {}
 
 
 def _fold(s: str) -> str:
@@ -293,12 +292,7 @@ def headline(nsml: str) -> str:
 
 def _note_terms() -> list[tuple[list[str], str]]:
     """The script tool's own 編輯備註 rules (its config.toml), blocked kinds only: 勿上網, 版權問題."""
-    import tomllib
-    a = {}
-    try:
-        a = tomllib.loads((TOOL_DIR / "config" / "config.toml").read_text(encoding="utf-8")).get("annotations", {})
-    except (OSError, ValueError):
-        pass
+    a = _annotations()
     return [(a.get("no_upload_terms") or ["勿上網", "勿上YT", "勿YT", "不上YT", "不上網", "不po網", "版權勿上",
                                          "不要上網", "勿網", "網勿"], a.get("no_upload_label") or "(勿上網)"),
             (a.get("copyright_terms") or ["未授權", "不授權", "版權問題"], a.get("copyright_label") or "(版權問題)")]

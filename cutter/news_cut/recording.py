@@ -1,10 +1,13 @@
 """Access to the ch04 recording: 10-minute mp4 segments named with their start time."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # 位址不寫在程式裡（程式碼跟文稿工具一起公開）：由文稿工具「設定 → 剪輯」用環境變數帶進來，
@@ -22,6 +25,23 @@ SEEK_LEAD = 3.0               # joined reads start this far before the cut; more
 class Segment:
     path: Path
     start: float  # seconds since midnight, as named by the file
+
+
+def read_json_dict(path: Path) -> dict:
+    """Read a JSON object from `path` (UTF-8 / BOM tolerant); return {} if missing or invalid."""
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json(path: Path, obj, indent: int | None = 1) -> None:
+    """Write JSON atomically so readers never see a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=indent), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def parse_clock(text: str) -> float:
@@ -49,24 +69,66 @@ def segments_between(segments: list[Segment], start: float, end: float, length: 
     return [s for s in segments if s.start < end and s.start + length > start]
 
 
+def day_segments(day: date, root: str) -> list[Segment]:
+    """Segments of the day before, the day and the day after, timed from `day`'s midnight."""
+    out = []
+    for k in (-1, 0, 1):
+        d = day + timedelta(days=k)
+        out += [Segment(s.path, s.start + 86400 * k) for s in list_segments(d.isoformat(), root)]
+    return sorted(out, key=lambda s: s.start)
+
+
+def covering(segs: list[Segment], a: float, b: float) -> list[Segment]:
+    return [s for s in segs if s.start < b and s.start + 600 > a]
+
+
+def recording_ready(segs: list[Segment], a: float, b: float, day: date, now: datetime, settle: float) -> bool:
+    """Every second of [a, b] is in a finished segment file."""
+    chosen = covering(segs, a, b)
+    if not chosen or chosen[0].start > a or chosen[-1].start + 600 < b:
+        return False
+    midnight = datetime.combine(day, datetime.min.time())
+    return now >= midnight + timedelta(seconds=chosen[-1].start + 600 + settle)
+
+
+def ready_until(segs: list[Segment], a: float, day: date, now: datetime, settle: float) -> float | None:
+    """How far the recording is finished, without a gap, from a on; None when a itself is not yet."""
+    done = (now - datetime.combine(day, datetime.min.time())).total_seconds() - settle
+    end = None
+    later = sorted((s for s in segs if s.start + 600 > a), key=lambda s: s.start)
+    for i, s in enumerate(later):
+        if (end is None and s.start > a) or (end is not None and s.start > end + 1.0) or s.start + 600 > done:
+            break
+        end = s.start + 600
+        # Segments may overlap/start slightly early (e.g. 16:51:02 -> 17:01:00); cap at next start to avoid indexing a live file.
+        if i + 1 < len(later) and later[i + 1].start < end:
+            end = later[i + 1].start
+    return end
+
+
+def archive_old_clip(day_dir: Path, old_path: Path) -> Path | None:
+    """Move an existing clip into `<day_dir>/舊版/` with collision-safe timestamp suffix."""
+    if not old_path.exists():
+        return None
+    keep = day_dir / "舊版"
+    keep.mkdir(parents=True, exist_ok=True)
+    stamp = f"{datetime.now():%H%M%S}"
+    dest = keep / f"{old_path.stem}_{stamp}{old_path.suffix}"
+    n = 1
+    while dest.exists():
+        dest = keep / f"{old_path.stem}_{stamp}_{n}{old_path.suffix}"
+        n += 1
+    os.replace(old_path, dest)
+    return dest
+
+
 def concat_list(segments: list[Segment], lead: float = 0.0) -> str:
-    """Each file is cut where the next one starts (`outpoint`).
+    """Cut each 10-min segment at the next file's start (overlap of 2 frames at seams).
 
-    12/08 measured: every 10-minute file holds 17,984 frames = 600.066 s, and its last 2 frames are the
-    same picture as the next file's first 2. Joined whole, a clip crossing a seam showed 2 frames twice and
-    everything after the seam came 2 frames early. The file's named start is right (start_time 0, the next
-    file's first frame is the named time), so cutting at the next start keeps the joined timeline equal to
-    the clock. The cut sits half a frame early: the first overlapping frame is stamped 599.9994 s (0.6 ms
-    before the next file's start, the recorder's clock rounds), and it is the next file's frame 0.
-
-    - `inpoint 0`: without it the joiner shifts every file 21.3 ms late (the AAC encoder's 1024-sample
-      lead-in, which the single-file reader hides) — more than half a frame, so a cut took one frame early.
-    - `duration`: the next file starts at the clock difference, not at the (half-frame-early) outpoint.
-    Measured 12/08 frame by frame against each file read on its own: every frame in place across seams.
-
-    `lead` (12/09): the first file is read from this second on (`inpoint`), so the joined timeline starts
-    there. `-ss` on the joiner itself decodes the first file from its very start: 12:00:00–12:01:30 took
-    37 s instead of 9 s, every story crossing a seam."""
+    - `outpoint` sits HALF_FRAME early so the seam stays on the clock grid.
+    - `inpoint 0` prevents the 21.3 ms (1024-sample AAC lead-in) shift per segment.
+    - `lead` starts decoding the first segment from that offset instead of from 0.
+    """
     lines = ["ffconcat version 1.0\n"]
     for i, (s, nxt) in enumerate(zip(segments, segments[1:] + [None])):
         start = lead if i == 0 else 0.0
@@ -76,32 +138,35 @@ def concat_list(segments: list[Segment], lead: float = 0.0) -> str:
     return "".join(lines)
 
 
-def keyframe_before(path: Path, t: float, ffmpeg: str = "") -> float:
-    """Time of the last keyframe at or before `t` in one segment file (0 when none or unreadable).
-
-    The joiner reads a file from the keyframe before its `inpoint` and counts time from there, so an
-    inpoint between keyframes moved the whole clip by up to a GOP (12/09 measured 26 and 14 frames)."""
-    if t <= 0:
-        return 0.0
+def ffprobe_keyframes(path: Path, ffmpeg: str = "", read_intervals: str = "", *, check: bool = False) -> list[float]:
+    """Return keyframe pts_time values for `path` using the sibling ffprobe binary."""
     # read at call time: auto.load_config fills it from config.json when the tool did not pass one
     ff = ffmpeg or os.environ.get("NEWS_CUT_FFMPEG", "") or DEFAULT_FFMPEG
     probe = "ffprobe" if ff == "ffmpeg" else str(Path(ff).with_name("ffprobe.exe"))
+    cmd = [probe, "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey"]
+    if read_intervals:
+        cmd += ["-read_intervals", read_intervals]
+    cmd += ["-show_entries", "frame=pts_time", "-of", "csv=p=0", str(path)]
+    r = subprocess.run(cmd, capture_output=True, text=True, check=check, creationflags=NO_WINDOW)
+    return [float(x) for raw in r.stdout.split() if (x := raw.strip(",")).replace(".", "", 1).isdigit()]
+
+
+def keyframe_before(path: Path, t: float, ffmpeg: str = "") -> float:
+    """Time of the last keyframe at or before `t` in one segment file (0 when none or unreadable).
+
+    Joiner reads from the keyframe before `inpoint`, so mid-GOP inpoints shift the clip by up to a GOP.
+    """
+    if t <= 0:
+        return 0.0
     try:
-        r = subprocess.run([probe, "-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey",
-                            "-read_intervals", f"{max(t - 10, 0):.3f}%{t + 0.001:.3f}", "-show_entries", "frame=pts_time",
-                            "-of", "csv=p=0", str(path)], capture_output=True, text=True, creationflags=NO_WINDOW)
+        keys = [p for p in ffprobe_keyframes(path, ffmpeg, f"{max(t - 10, 0):.3f}%{t + 0.001:.3f}") if p <= t]
     except OSError:
         return 0.0
-    keys = [float(x) for raw in r.stdout.split() if (x := raw.strip(",")).replace(".", "", 1).isdigit() and float(x) <= t]
     return max(keys) if keys else 0.0
 
 
 def frame_time(segments: list[Segment], t: float) -> float:
-    """`t` moved onto the nearest recorded frame: the frame `open_range_args` starts a clip at.
-
-    Each file restarts its frames at its named second, so the grid is the file's, not the day's.
-    Across a seam the next file's grid is 0.6 ms off the previous one's (see `concat_list`), far below
-    half a frame, so times past a seam may be counted on the first file's grid."""
+    """`t` snapped onto the nearest recorded frame in the segment's own grid."""
     chosen = segments_between(segments, t, t + FRAME)
     if not chosen:
         return t
@@ -110,12 +175,10 @@ def frame_time(segments: list[Segment], t: float) -> float:
 
 def open_range_args(segments: list[Segment], start: float, end: float, work: Path,
                     skip_ahead: bool = False, ffmpeg: str = "") -> list[str]:
-    """ffmpeg input args reading [start, end] (recording seconds), across segment files.
+    """ffmpeg input args reading [start, end] (recording seconds) frame-exactly across segment files.
 
-    Frame-exact (12/08): the clip starts at the recorded frame nearest `start` and holds
-    round((end − start) / FRAME) frames. Both cuts sit half a frame before a frame, never on one:
-    `-ss 3.000` against a frame stamped 3.0003 used to drop or keep it by rounding luck, so the
-    same request could come out a frame early in one place and a frame late in another."""
+    Both cuts sit HALF_FRAME before a frame so rounding jitter never drops or adds a boundary frame.
+    """
     chosen = segments_between(segments, start, end)
     if not chosen:
         raise FileNotFoundError(f"no recording covers {format_clock(start)}-{format_clock(end)}")
@@ -127,10 +190,7 @@ def open_range_args(segments: list[Segment], start: float, end: float, work: Pat
         return ["-ss", f"{seek:.6f}", "-t", f"{length:.6f}", "-i", str(chosen[0].path)]
     work.mkdir(parents=True, exist_ok=True)
     listing = work / f"range_{int(start * 1000)}.ffconcat"
-    # Start the first file SEEK_LEAD s before the cut (whole seconds back to the file start), and seek the
-    # rest exactly with -ss: the same frames as joining from 0, without decoding the minutes before.
-    # The picture is identical frame for frame; audio sits within ~6-7 ms (0.2 frame, well within broadcast
-    # lip-sync tolerance), saving 10-30 s of redundant decode whenever a clip crosses a 10-minute seam.
+    # Start SEEK_LEAD s before cut (aligned to keyframe) to avoid decoding earlier minutes across seams.
     lead = keyframe_before(chosen[0].path, seek - SEEK_LEAD, ffmpeg) if skip_ahead else 0.0
     listing.write_text(concat_list(chosen, lead), encoding="utf-8")
     return ["-f", "concat", "-safe", "0", "-ss", f"{seek - lead:.6f}", "-t", f"{length:.6f}", "-i", str(listing)]

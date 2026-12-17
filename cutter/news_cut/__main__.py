@@ -19,9 +19,14 @@ from .render import render, safe_name
 DEFAULT_BAR = os.environ.get("NEWS_CUT_BAR", "")   # 文稿工具設定帶進來（程式碼公開，不寫死路徑）
 
 
+def _load_root_cfg() -> tuple[Path, dict]:
+    from .auto import DEFAULTS, load_config
+    root = Path(DEFAULTS["output_root"])
+    return root, load_config(root)
+
+
 def check_machine() -> dict:
-    """這台能不能跑自動剪輯（12/09：剪輯程式跟著文稿工具裝到別台）。每項 {name, ok, need, detail}；
-    need＝缺了就不能啟動（2B、rundown 缺了只是剪得少，照樣可以跑）。"""
+    """這台能不能跑自動剪輯。每項 {name, ok, need, detail}；need＝缺了就不能啟動。"""
     from datetime import date
     from .auto import DEFAULTS, day_segments, load_config
     from . import sources
@@ -137,9 +142,8 @@ def main() -> int:
     ev.add_argument("--group", type=int, default=0, help="只輸出第幾支（1 起算；0＝全部）")
     a = p.parse_args()
     if a.cmd == "marks":
-        from .auto import DEFAULTS, load_config
         from . import review
-        cfg = load_config(Path(DEFAULTS["output_root"]))
+        _, cfg = _load_root_cfg()
         try:
             emit({"ok": True, **review.preview_marks(Path(a.clip), cfg["ffmpeg"])})
             return 0
@@ -148,9 +152,9 @@ def main() -> int:
             return 1
     if a.cmd in ("preview", "thumbs"):
         from datetime import date
-        from .auto import DEFAULTS, day_segments, load_config
+        from .auto import day_segments
         from . import review
-        cfg = load_config(Path(DEFAULTS["output_root"]))
+        root, cfg = _load_root_cfg()
         def sec(x: str) -> float:
             return parse_clock(x) if ":" in x else float(x)
         try:
@@ -158,7 +162,7 @@ def main() -> int:
             # 監看已經轉好的預覽檔（proxy.py）涵蓋這段就從那裡做：解 540p 比解 1080i 原檔快很多
             from .proxy import swap
             lo, hi = sec(a.a), sec(a.b)
-            fast = swap(segs, Path(DEFAULTS["output_root"]), lo, hi)
+            fast = swap(segs, root, lo, hi)
             src = fast or segs
             if a.cmd == "preview":
                 from .recording import FRAME, frame_time

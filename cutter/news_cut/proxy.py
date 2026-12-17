@@ -11,17 +11,16 @@
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
 import threading
 import time
 import traceback
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 
-from .recording import NO_WINDOW, Segment
+from .recording import NO_WINDOW, Segment, parse_clock, read_json_dict
 
 PROXY_DIR = "proxy"
 ALIVE_FILE = "app-alive.json"
@@ -39,15 +38,14 @@ def proxy_path(root: Path, seg: Segment) -> Path:
 def app_alive(root: Path, now: float | None = None) -> bool:
     """文稿工具開著（剪輯功能開著時每 30 秒寫一次 app-alive.json）。"""
     try:
-        at = float(json.loads((Path(root) / ALIVE_FILE).read_text(encoding="utf-8"))["at"])
-    except (OSError, ValueError, KeyError, TypeError):
+        at = float(read_json_dict(Path(root) / ALIVE_FILE)["at"])
+    except (ValueError, KeyError, TypeError):
         return False
     return (now if now is not None else time.time()) - at <= ALIVE_SECONDS
 
 
 def _secs(hhmm: str) -> int:
-    h, m = hhmm.split(":")[:2]
-    return int(h) * 3600 + int(m) * 60
+    return int(parse_clock(hhmm))
 
 
 def wanted(segs: list[Segment], root: Path, since: str, watch_from: str, watch_until: str,

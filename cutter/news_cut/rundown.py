@@ -1,7 +1,6 @@
 """Per-show rundown data: for each story its slug, style, tape length and what the cards say.
 
 Production source is the JSON that the script tool writes (`rundown/YYYYMMDD.json`, read only).
-`rundown_xml.py` gives the same records from the newsorder XML, for testing past days only.
 The card parsing follows `core/src/rundown.rs` in nst-dev, so both sources agree.
 """
 from __future__ import annotations
@@ -9,12 +8,17 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from pathlib import Path
+
+from .locate import normalize, similarity
 
 BAR_CUE = re.compile(r"^\[bar(?:_[^\]]*)?\]", re.I)
 SUPER_CUE = re.compile(r"^\[super[右大][^\]]*\]", re.I)
 CREDIT_WORDS = ("記者", "推播")
+FILLER = ("東森新聞APP", "東森新聞app")     # appended to every 推播, says nothing about the story
 DEFAULT_DIR = Path(os.environ.get("APPDATA", "")) / "ebc" / "news-script-tool" / "rundown"
 
 
@@ -90,18 +94,90 @@ def load_json(path: Path) -> dict[str, list[RundownStory]]:
     return shows
 
 
-def load_day(date: str, folder: Path = DEFAULT_DIR) -> dict[str, list[RundownStory]]:
-    """`date` is YYYY-MM-DD."""
-    return load_json(Path(folder) / (date.replace("-", "") + ".json"))
-
-
-def stories_near(shows: dict[str, list[RundownStory]], hint_seconds: float, hours: float = 1.5) -> list[RundownStory]:
-    """Stories of the shows whose name (HHMM) is within `hours` of the time, plus nothing else."""
-    out = []
-    for show, items in shows.items():
-        if not show.isdigit() or len(show) != 4:
-            continue
-        t = int(show[:2]) * 3600 + int(show[2:]) * 60
-        if abs(t - hint_seconds) <= hours * 3600:
-            out += items
+def story_bars(r: RundownStory | None, extra: str = "") -> list[str]:
+    out = [b for b in (r.bars if r else []) if not any(f in b for f in FILLER)]
+    if extra and extra not in out:
+        out.append(extra)
     return out
+
+
+def bar_score(bars: list[str], text: str) -> float:
+    return max((similarity(b, text) for b in bars), default=0.0)
+
+
+def pick_version(shows: dict[str, list[RundownStory]], slug: str, hint: float) -> tuple[RundownStory | None, list[str]]:
+    """The entry of the show that was on at the doc time; if it has no bars, borrow from the same slug elsewhere."""
+    notes: list[str] = []
+    key = normalize(slug)
+    found = [x for v in shows.values() for x in v if normalize(x.slug) == key]
+    if not found:
+        return None, ["rundown 找不到這個 slug"]
+
+    def start(x: RundownStory) -> float:
+        return int(x.show[:2]) * 3600 + int(x.show[2:]) * 60 if x.show.isdigit() and len(x.show) == 4 else 1e9
+
+    before = [x for x in found if start(x) <= hint + 600]
+    primary = max(before, key=start) if before else min(found, key=start)
+    if primary.bars:
+        return primary, notes
+    donors = [x for x in found if x.bars]
+    if not donors:
+        return primary, ["rundown 這則沒有任何標題字卡"]
+    merged = RundownStory(**{**primary.__dict__, "bars": donors[0].bars})
+    for d in donors[1:]:
+        merged.bars = merged.bars + [b for b in d.bars if b not in merged.bars]
+    merged.credit = merged.credit or donors[0].credit
+    notes.append(f"{primary.show} 節沒有標題字卡，用其他節同 slug 的")
+    return merged, notes
+
+
+def load_rundowns(day: date) -> dict[date, dict[str, list[RundownStory]]]:
+    out = {}
+    for d in (day - timedelta(days=1), day):
+        path = DEFAULT_DIR / f"{d:%Y%m%d}.json"
+        if path.exists():
+            out[d] = load_json(path)
+    return out
+
+
+def load_tops(day: date, root: Path, refresh_minutes: float, log, url: str = "") -> dict[str, list[str]]:
+    """slug -> 天標 lines, from the rundown XML of the day and the day before."""
+    import urllib.request
+    import xml.etree.ElementTree as ET
+    out: dict[str, list[str]] = {}
+    for d in (day - timedelta(days=1), day):
+        path = root / "rundown_xml" / f"{d:%Y%m%d}RunDown.xml"
+        stale = bool(url) and (not path.exists() or (d >= date.today() - timedelta(days=1) and
+                 time.time() - path.stat().st_mtime > refresh_minutes * 60))
+        if stale:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with urllib.request.urlopen(url.format(d=f"{d:%Y%m%d}"), timeout=60) as r:
+                    data = r.read()
+                path.write_bytes(data)
+            except Exception as e:
+                log(f"rundown XML {d} 讀取失敗：{e}")
+        if not path.exists():
+            continue
+        try:
+            root_el = ET.parse(path).getroot()
+        except ET.ParseError as e:
+            log(f"rundown XML {d} 格式錯誤：{e}")
+            continue
+        for rd in root_el.findall("RUNDOWN"):
+            for n in rd.findall("NEWS"):
+                slug = (n.findtext("TITLE") or "").strip()
+                tops = parse_script((n.findtext("CONTENT") or "").splitlines())["tops"]
+                if slug and tops:
+                    out.setdefault(slug, [])
+                    out[slug] += [t for t in tops if t not in out[slug]]
+    return out
+
+
+def find_story(rundowns, slug: str, day: date, hint: float) -> tuple[RundownStory | None, list[str]]:
+    for d, shows in sorted(rundowns.items(), reverse=True):
+        h = hint + (day - d).days * 86400
+        r, notes = pick_version(shows, slug, h)
+        if r is not None:
+            return r, notes
+    return None, ["rundown 找不到這個 slug"]

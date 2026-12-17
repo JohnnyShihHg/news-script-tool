@@ -8,7 +8,6 @@ The watch handles requests before each round; done ones move to requests\\YYYYMM
 """
 from __future__ import annotations
 
-import json
 import re
 import os
 import shutil
@@ -19,20 +18,12 @@ from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .recording import (FRAME, NO_WINDOW, concat_list, format_clock, frame_time, open_range_args,
-                        segments_between)
+from .recording import (FRAME, NO_WINDOW, archive_old_clip, concat_list, format_clock, frame_time, open_range_args,
+                        read_json_dict, segments_between, write_json)
 from .render import has_nvenc, render, safe_name
 
 HUMAN = "人工"                 # Record.check of a clip cut by hand: never recomputed
 PREVIEW_DIR = Path(tempfile.gettempdir()) / "news-cut-preview"
-
-
-def write_json(path: Path, obj) -> None:
-    """Write whole or not at all: a reader never sees half a file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def load_reviews(root: Path, day: date) -> dict[str, dict]:
@@ -40,11 +31,9 @@ def load_reviews(root: Path, day: date) -> dict[str, dict]:
     folder = root / "review" / f"{day:%Y%m%d}"
     if folder.is_dir():
         for p in folder.glob("*.json"):
-            try:
-                o = json.loads(p.read_text(encoding="utf-8-sig"))
+            o = read_json_dict(p)
+            if "slug" in o:
                 out[o["slug"]] = o
-            except (OSError, ValueError, KeyError):
-                continue          # being written right now: read next round
     return out
 
 
@@ -53,10 +42,9 @@ def _pending(folder: Path) -> list[tuple[Path, dict]]:
     for p in sorted(folder.glob("*.json")):
         if p.name.endswith((".result.json", ".wait.json")):
             continue
-        try:
-            out.append((p, json.loads(p.read_text(encoding="utf-8-sig"))))
-        except (OSError, ValueError):
-            continue
+        o = read_json_dict(p)
+        if o:
+            out.append((p, o))
     return out
 
 
@@ -118,10 +106,8 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
             old = Path(rec.output) if rec.output else None
             before = f"{rec.start_clock}–{rec.end_clock}" if rec.start is not None else "沒有成品"
             try:
-                if old and old.exists():
-                    keep = root / f"{day:%m%d}" / "舊版"
-                    keep.mkdir(parents=True, exist_ok=True)
-                    os.replace(old, keep / f"{old.stem}_{datetime.now():%H%M%S}{old.suffix}")
+                if old:
+                    archive_old_clip(root / f"{day:%m%d}", old)
                 render(segs, start, end, cfg["bar_png"], out, cfg["ffmpeg"])
             except Exception as e:  # noqa: BLE001 — reported back to the page and the log
                 _finish(p, {"ok": False, "error": f"出片失敗：{e}"})
@@ -155,12 +141,8 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
 
 
 def _gray_frames(args: list[str], ffmpeg: str) -> list[bytes]:
-    from .headmatch import H, W
-    raw = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", *args, "-map", "0:v:0", "-an",
-                          "-fps_mode", "passthrough", "-vf", f"scale={W}:{H}:flags=area,format=gray",
-                          "-f", "rawvideo", "-"], capture_output=True, creationflags=NO_WINDOW).stdout
-    n = W * H
-    return [raw[i:i + n] for i in range(0, len(raw) - n + 1, n)]
+    from .headmatch import decode_gray
+    return decode_gray(args, ffmpeg)
 
 
 def frame_check(segs, start: float, frames: int, out: Path, ffmpeg: str, near: int = 3) -> dict:
@@ -211,10 +193,7 @@ def promote_confirmed(root: Path, state: dict[str, dict], reviews: dict[str, dic
         dest = day_dir / src.parent.name / src.name
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.exists():
-                keep = day_dir / "舊版"
-                keep.mkdir(parents=True, exist_ok=True)
-                os.replace(dest, keep / f"{dest.stem}_{datetime.now():%H%M%S}{dest.suffix}")
+            archive_old_clip(day_dir, dest)
             os.replace(src, dest)
         except OSError as e:
             if str(src) not in _MOVE_FAILED:
@@ -256,8 +235,7 @@ def old_clip_days(root: Path, keep: int, today: date) -> list[Path]:
 
 
 def cleanup(root: Path, keep_days: int = 7, clip_keep_days: int = 0, log=None) -> None:
-    """Old versions after keep_days, preview files after a day, whole day folders after clip_keep_days
-    (12/10 使用者決定保留 3 天：確認過的已複製到上傳資料夾，E 槽這份只是備份)."""
+    """Purge old versions (>keep_days), stale preview temp dirs (>1d), and old day folders (>clip_keep_days)."""
     for folder in old_clip_days(root, clip_keep_days, date.today()):
         try:
             shutil.rmtree(folder)
@@ -280,18 +258,10 @@ def cleanup(root: Path, keep_days: int = 7, clip_keep_days: int = 0, log=None) -
 # ---------------------------------------------------------------- for the page's timeline
 
 def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
-    """Clip of ch04 [a, b] with sound, every frame kept (stepped frame by frame on the page), 960x540.
+    """960x540 deinterlaced all-keyframe (`-g 1`) preview clip of [a, b] with audio for exact frame stepping.
 
-    12/08 (0.4.1 feedback, "畫質太低"): 480x270 straight from the interlaced picture showed combing on every
-    movement. Now deinterlaced one frame per frame (bwdif send_frame: same frame count, same frame times)
-    and 960x540.
-
-    Decoding the 1080i recording is what takes the time (12/08: 130 s → 7.7 s with NVENC, 17 s with
-    x264+yadif; 12 s → 2.8 s), so the page asks for the edges first and the whole range after.
-
-    Every frame is a keyframe (`-g 1`) and frames pass through untouched, so the page's seek lands on the
-    exact frame, never on a nearby keyframe (spec §4.4.1). Its frame 0 is `frame_time(segs, a)`, stamped 0 s
-    (setpts: the read starts half a frame early, which used to stamp frame 0 at 0.033 s)."""
+    Frame 0 is `frame_time(segs, a)` stamped at 0 s (`setpts` trims the half-frame pre-seek offset).
+    """
     if not 0.5 <= b - a <= 1200:
         raise ValueError(f"預覽範圍 {b - a:.1f} 秒不在 0.5～1200 秒")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -311,11 +281,7 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
 
 
 def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
-    """Same clip as `preview`, cut out of the watch's preview files (proxy.py) without encoding (12/09).
-
-    Those files are 960x540, deinterlaced and every frame a keyframe, so the joiner's `inpoint` lands on the
-    exact frame (`round((a - start) / FRAME)`, as `open_range_args`) and nothing has to be decoded: well
-    under a second instead of 5-9 s. Same frame count; frame 0 is `frame_time(segs, a)`."""
+    """Fast `-c copy` cut of `preview` from pre-transcoded all-keyframe proxy files (no re-encode)."""
     if not 0.5 <= b - a <= 1200:
         raise ValueError(f"預覽範圍 {b - a:.1f} 秒不在 0.5～1200 秒")
     chosen = segments_between(proxy_segs, a, b)
@@ -373,11 +339,7 @@ def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3) -> dict:
 
 
 def thumbs(segs, a: float, b: float, count: int, out_dir: Path, ffmpeg: str) -> list[dict]:
-    """About `count` pictures evenly over [a, b] (192x108 jpg) and their times: 0001.jpg…, times.json.
-
-    Picked by frame number (every k-th recorded frame), so each time in times.json is the exact time of
-    the frame in the picture. The old way took keyframes only for wide ranges and labelled them with the
-    evenly spaced time asked for, up to 0.75 s away from the picture (12/08)."""
+    """Extract ~`count` 192x108 jpgs every k-th recorded frame over [a, b] and write exact timestamps to times.json."""
     if not 0.5 <= b - a <= 1800 or not 1 <= count <= 200:
         raise ValueError("縮圖範圍或張數不合理")
     out_dir.mkdir(parents=True, exist_ok=True)

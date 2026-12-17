@@ -1,0 +1,246 @@
+"""Watch loop, heartbeat status file, and multi-day CLI runner."""
+from __future__ import annotations
+
+import os
+import threading
+import time
+import traceback
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from . import sources
+from .cut_config import (CUTTABLE, DEFAULTS, DONE, Logger, NOCLIP, SKIP, WAIT,
+                         day_clock, load_config, load_state, state_path)
+from .index import Index
+from .recording import day_segments, read_json_dict, write_json
+from .review import apply_requests, cleanup, load_reviews, promote_confirmed
+
+WATCH_STATUS = "watch.json"      # the script tool's 剪輯 page reads this: is the watch running?
+WATCH_STOP = "watch.stop"        # the page drops this to ask the watch to stop after the current round
+WATCH_BEAT_SECONDS = 15
+WATCH_FRESH_SECONDS = 60         # older status means watch is gone (crashed, killed, PC off)
+WATCH_LOOKBACK_MINUTES = 10      # look back before show hour start to catch just-aired stories
+
+
+def run_days(days: list[date], redo: bool, render_override: bool | None = None, only: set[str] | None = None) -> None:
+    from .auto import process_day
+    root = Path(DEFAULTS["output_root"])
+    cfg = load_config(root)
+    if render_override is not None:
+        cfg["render"] = render_override
+    log = Logger(root)
+    index = Index(root / "cache", cfg["ffmpeg"], cfg["index_threads"], log, cfg["ocr_workers"])
+    try:
+        for d in days:
+            log(f"處理 {d}")
+            recs = process_day(d, cfg, index, log, datetime.now(), redo, only)
+            log(f"{d} 完成：" + "、".join(f"{s} {sum(r.status == s for r in recs.values())}"
+                                         for s in (DONE, CUTTABLE, NOCLIP, WAIT, SKIP)))
+    finally:
+        index.close()
+
+
+def watch_status(root: Path) -> dict:
+    return read_json_dict(root / WATCH_STATUS)
+
+
+def watch_since(prev: dict, started: datetime, watch_from: str, day0: date | None = None) -> str:
+    """Start clock for watch: current show hour minus lookback (>= watch_from), or reuse crashed run's `since`."""
+    day0 = day0 or started.date()
+    if prev.get("state") == "running" and prev.get("day") == day0.isoformat() and prev.get("since"):
+        return str(prev["since"])
+    t = started.replace(minute=0, second=0, microsecond=0) - timedelta(minutes=WATCH_LOOKBACK_MINUTES)
+    own = "00:00" if t < datetime.combine(day0, datetime.min.time()) else day_clock(t, day0)[:5]
+    return max(own, watch_from) if watch_from else own
+
+
+def _hhmm(text: str) -> timedelta:
+    t = datetime.strptime(text, "%H:%M")
+    return timedelta(hours=t.hour, minutes=t.minute)
+
+
+def watch_end(day0: date, since: str, until: str) -> datetime | None:
+    """Return watch stop datetime; until <= since means next calendar morning (e.g. 07:00 -> 01:00)."""
+    if not until:
+        return None
+    end = datetime.combine(day0, datetime.min.time()) + _hhmm(until)
+    return end + timedelta(days=1) if watch_crosses_midnight(since, until) else end
+
+
+def watch_crosses_midnight(since: str, until: str) -> bool:
+    return bool(since and until and until <= since)
+
+
+def _other_watch_exists(status: dict) -> bool:
+    """On the same PC check whether that PID is still alive (run_watch.cmd restarts within 10s before beat expires)."""
+    if status.get("host") != os.environ.get("COMPUTERNAME", "") or os.name != "nt":
+        return True
+    import ctypes
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x00100000, False, int(status.get("pid") or 0))   # SYNCHRONIZE
+    if not h:
+        return False
+    try:
+        return k.WaitForSingleObject(h, 0) == 0x102                    # WAIT_TIMEOUT = still running
+    finally:
+        k.CloseHandle(h)
+
+
+def watch_alive(status: dict, now: float | None = None) -> bool:
+    """Running = says so and its heartbeat is fresh."""
+    fresh = (now or time.time()) - float(status.get("beat", 0)) < WATCH_FRESH_SECONDS
+    return status.get("state") == "running" and fresh
+
+
+class _Status:
+    """Writes root/watch.json every WATCH_BEAT_SECONDS from a thread, whole or not at all."""
+
+    def __init__(self, root: Path, base: dict):
+        self.root, self.info, self._stop = root, dict(base), threading.Event()
+        self.write()
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+
+    def write(self, **changes) -> None:
+        self.info.update(changes, beat=time.time())
+        try:
+            write_json(self.root / WATCH_STATUS, self.info, indent=None)
+        except OSError:
+            pass                         # page marks stopped after 60s; watch keeps running
+
+    def _run(self) -> None:
+        while not self._stop.wait(WATCH_BEAT_SECONDS):
+            self.write()
+
+    def close(self, **changes) -> None:
+        self._stop.set()
+        self.write(**changes)
+
+
+def watch() -> None:
+    from .auto import process_day
+    root = Path(DEFAULTS["output_root"])
+    log = Logger(root)
+    # Ignore console signals so watch stops only via watch.stop (between rounds) or process termination.
+    import signal
+    for sig in ("SIGINT", "SIGBREAK"):
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), signal.SIG_IGN)
+    other = watch_status(root)
+    if watch_alive(other) and other.get("pid") != os.getpid() and _other_watch_exists(other):
+        log(f"同步模式沒有啟動：已經有一個在跑（{other.get('host', '?')} pid {other.get('pid')}，{other.get('started', '')} 開始）")
+        return
+    stop_flag = root / WATCH_STOP
+    if stop_flag.exists():
+        stop_flag.unlink()
+    cfg0 = load_config(root)
+    started = datetime.now()
+    # Pin broadcast day (02:00 boundary) at startup so 00:03 restarts stay on the 24-show day.
+    day_start = sources.day_start()
+    day0 = sources.broadcast_day(started, day_start)
+    since = watch_since(other, started, cfg0["watch_from"], day0)
+    status = _Status(root, {"state": "running", "pid": os.getpid(), "host": os.environ.get("COMPUTERNAME", ""),
+                            "started": f"{started:%Y-%m-%d %H:%M:%S}", "day": day0.isoformat(), "since": since,
+                            "from": cfg0["watch_from"], "until": cfg0["watch_until"], "round": "", "ended": "",
+                            "reason": ""})
+    log(f"同步模式啟動（補 {since} 之後寫入的稿）")
+    index = None
+    from . import proxy
+    from .render import has_nvenc
+    previews = proxy.Worker(root, day0, since, load_config, day_segments, has_nvenc, log)
+    previews.start()
+    try:
+        (root / "delivered" / "active.json").unlink()
+    except OSError:
+        pass
+    try:
+        while True:
+            cfg = load_config(root)                # re-read every round for live parameter tuning
+            if index is None or index.threads != cfg["index_threads"] or index.ocr_workers != cfg["ocr_workers"]:
+                if index:
+                    index.close()
+                index = Index(root / "cache", cfg["ffmpeg"], cfg["index_threads"], log, cfg["ocr_workers"])
+            now = datetime.now()
+            recs = {}
+            try:
+                apply_requests(root, cfg, log, now)
+            except Exception:
+                log(f"人工重剪處理失敗\n{traceback.format_exc()}")
+            if now.minute == 0 and now.second < cfg["poll_seconds"] + 5:
+                try:
+                    cleanup(root, cfg["old_keep_days"], cfg["clip_keep_days"], log)
+                except OSError:
+                    log(f"清理舊版失敗\n{traceback.format_exc()}")
+            for d in ((day0,) if cfg["watch_until"] else (sources.broadcast_day(now, day_start),)):
+                try:
+                    segs = day_segments(d, cfg["recording_root"])
+                    done = (now - datetime.combine(d, datetime.min.time())).total_seconds()
+                    index.ensure([s for s in segs if done - 1800 <= s.start + 600 + cfg["recording_settle_seconds"] <= done
+                                  and s.start + 600 > 0])
+                except Exception:
+                    log(f"預先索引 {d} 失敗\n{traceback.format_exc()}")
+                try:
+                    # Convert post-midnight watch_until (e.g. 01:00 -> 25:00) to match day_clock during grace period.
+                    crosses = watch_crosses_midnight(cfg["watch_from"], cfg["watch_until"])
+                    if crosses and ":" in cfg["watch_until"]:
+                        uh, um = cfg["watch_until"].split(":")[:2]
+                        eff_until = f"{int(uh) + 24:02d}:{um}"
+                    else:
+                        eff_until = cfg["watch_until"]
+                    recs = process_day(d, cfg, index, log, now, since=max(since, cfg["watch_from"]),
+                                       until=eff_until)
+                except Exception:
+                    log(f"處理 {d} 失敗\n{traceback.format_exc()}")
+                try:
+                    # Also deliver yesterday so morning reviews of the 24-show are not missed.
+                    from . import deliver
+                    for d_chk in (d - timedelta(days=1), d):
+                        if d_chk != d and not state_path(root, d_chk).exists():
+                            continue
+                        st, rv = load_state(root, d_chk), load_reviews(root, d_chk)
+                        if promote_confirmed(root, st, rv, log):
+                            write_json(state_path(root, d_chk), st)
+                        deliver.run(root, d_chk, st, rv, cfg["deliver_root"], log)
+                except Exception:
+                    log(f"複製到上傳資料夾失敗\n{traceback.format_exc()}")
+            status.write(round=f"{datetime.now():%H:%M:%S}", **{"from": cfg["watch_from"], "until": cfg["watch_until"]})
+            end = watch_end(day0, cfg["watch_from"], cfg["watch_until"])
+            if end and now >= end:
+                waiting = [r.slug for r in recs.values() if r.status == WAIT]
+                if not waiting or now >= end + timedelta(minutes=cfg["watch_grace_minutes"]):
+                    reason = f"同步模式結束（作業到 {cfg['watch_until']}）" + (f"，還在等待：{'、'.join(waiting)}" if waiting else "")
+                    log(reason)
+                    status.info["reason"] = reason
+                    return
+            wake_flag = root / "delivered" / ".wake"
+            for _ in range(max(int(cfg["poll_seconds"]), 1)):
+                if stop_flag.exists():
+                    break
+                if wake_flag.exists():
+                    try:
+                        wake_flag.unlink()
+                    except OSError:
+                        pass
+                    break
+                time.sleep(1)
+            if stop_flag.exists():
+                status.info["reason"] = "從剪輯頁停止"
+                log("同步模式結束（從剪輯頁停止）")
+                return
+    except BaseException as e:
+        status.info["reason"] = f"出錯停止：{e!r}"
+        raise
+    finally:
+        previews.stop.set()
+        try:
+            (root / "delivered" / "active.json").unlink()
+        except OSError:
+            pass
+        status.close(state="stopped", ended=f"{datetime.now():%Y-%m-%d %H:%M:%S}")
+        if stop_flag.exists():
+            try:
+                stop_flag.unlink()
+            except OSError:
+                pass
+        if index:
+            index.close()
