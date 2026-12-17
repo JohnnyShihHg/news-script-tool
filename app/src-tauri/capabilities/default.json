@@ -68,6 +68,7 @@
     "allow-cut-evening",
     "allow-cut-marks",
     "allow-cut-runtime-status",
-    "allow-cut-runtime-install"
+    "allow-cut-runtime-install",
+    "allow-cut-notify"
   ]
 }

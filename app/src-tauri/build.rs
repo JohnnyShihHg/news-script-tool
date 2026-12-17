@@ -66,6 +66,7 @@ fn main() {
             "cut_marks",
             "cut_runtime_status",
             "cut_runtime_install",
+            "cut_notify",
         ])),
     )
     .expect("failed to run tauri-build");

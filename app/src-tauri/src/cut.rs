@@ -80,9 +80,23 @@ fn load_day(root: &Path, day: &str) -> Result<serde_json::Value, String> {
         }
     }
     let (pending, results) = load_requests(root, day);
+    let delivered_dir = root.join("delivered");
+    let delivered = read_json(&delivered_dir.join(format!("{day}.json")))
+        .ok()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let delivering = read_json(&delivered_dir.join("active.json"))
+        .ok()
+        .filter(|v| v.is_object())
+        .unwrap_or(serde_json::Value::Null);
+    let deliver_enabled = read_json(&root.join("config.json"))
+        .ok()
+        .and_then(|v| v.get("deliver_root").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()))
+        .unwrap_or(false);
     Ok(serde_json::json!({
         "root": root.display().to_string(), "state": state, "reviews": reviews,
         "pending": pending, "results": results,
+        "delivered": delivered, "delivering": delivering, "deliver_enabled": deliver_enabled,
     }))
 }
 
@@ -104,11 +118,15 @@ fn save_review(
     let dir = root.join("review").join(day);
     let path = dir.join(format!("{}.json", safe_file_stem(slug)));
     if verdict.is_empty() {
-        return match std::fs::remove_file(&path) {
+        let res = match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("刪不掉 {}：{e}", path.display())),
         };
+        if res.is_ok() {
+            wake_deliver(root);
+        }
+        return res;
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("建立 {} 失敗：{e}", dir.display()))?;
     let body = serde_json::json!({ "slug": slug, "verdict": verdict, "by": by, "at": at });
@@ -118,7 +136,17 @@ fn save_review(
         serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("寫入 {} 失敗：{e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("寫入 {} 失敗：{e}", path.display()))
+    std::fs::rename(&tmp, &path).map_err(|e| format!("寫入 {} 失敗：{e}", path.display()))?;
+    wake_deliver(root);
+    Ok(())
+}
+
+/// 通知背景自動剪輯程式提早醒來處理剛變更的審查／搬移（不擋主流程）。
+fn wake_deliver(root: &Path) {
+    let dir = root.join("delivered");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join(".wake"), "1");
+    }
 }
 
 /// 路徑要真的存在、在 root 底下（解開 `..` 和捷徑之後），才放行。
@@ -802,13 +830,91 @@ fn watch_view(root: &Path, now_secs: f64) -> serde_json::Value {
     let said_running = status.get("state").and_then(|s| s.as_str()) == Some("running");
     let running = said_running && now_secs - beat < WATCH_FRESH_SECONDS;
     let stopping = running && root.join("watch.stop").exists();
+    let delivered_dir = root.join("delivered");
+    let deliver_alerts = read_json(&delivered_dir.join("alert.json"))
+        .ok()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let delivering = read_json(&delivered_dir.join("active.json"))
+        .ok()
+        .filter(|v| v.is_object())
+        .unwrap_or(serde_json::Value::Null);
     serde_json::json!({
         "running": running,
         "stopping": stopping,
         // 說在跑但很久沒更新：多半是當掉或被直接結束，畫面提示一下
         "lost": said_running && !running,
         "status": status,
+        "deliver_alerts": deliver_alerts,
+        "delivering": delivering,
     })
+}
+
+/// 透過 Windows 原生 WinRT Toast Notification（右下角系統通知＋通知中心）提醒搬移異常／滿碟，
+/// 僅限主視窗呼叫；標題與內文透過環境變數傳入並跳脫 XML，避免任何命令注入風險。
+#[tauri::command]
+pub fn cut_notify(window: tauri::Window, title: String, body: String) -> Result<(), String> {
+    require_main_window(&window)?;
+    let title = title.trim().to_string();
+    let body = body.trim().to_string();
+    if title.is_empty() && body.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::spawn(move || {
+            if let Err(e) = send_windows_toast(&title, &body) {
+                eprintln!("[剪輯] Windows 系統通知失敗：{e}");
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (&title, &body);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn send_windows_toast(title: &str, body: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$appId = 'tw.ebc.news-script-tool'
+$regPath = "HKCU:\Software\Classes\AppUserModelId\$appId"
+if (-not (Test-Path $regPath)) {
+  New-Item -Path $regPath -Force | Out-Null
+  New-ItemProperty -Path $regPath -Name 'DisplayName' -Value '新聞文稿整理工具' -PropertyType String -Force | Out-Null
+}
+[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+[void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+$t = [System.Security.SecurityElement]::Escape($env:NST_TOAST_TITLE)
+$b = [System.Security.SecurityElement]::Escape($env:NST_TOAST_BODY)
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml("<toast><visual><binding template=`"ToastGeneric`"><text>$t</text><text>$b</text></binding></visual></toast>")
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+"#;
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            SCRIPT,
+        ])
+        .env("NST_TOAST_TITLE", title)
+        .env("NST_TOAST_BODY", body)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("啟動 PowerShell 失敗：{e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(stderr.trim().to_string());
+    }
+    Ok(())
 }
 
 fn now_secs() -> f64 {
@@ -1505,5 +1611,46 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn load_day_and_watch_view_expose_delivery_progress_alerts_and_wake_flag() {
+        let root = temp_root("deliver-state");
+        std::fs::create_dir_all(root.join("delivered")).unwrap();
+        std::fs::write(
+            root.join("config.json"),
+            r#"{"deliver_root":"\\\\nas\\upload"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("delivered").join("20261217.json"),
+            r#"{"合成稿1800":{"status":"error","error_kind":"disk_full","error":"空間不足"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("delivered").join("active.json"),
+            r#"{"day":"20261217","slug":"合成進行1800","percent":45}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("delivered").join("alert.json"),
+            r#"{"20261217|合成稿1800":{"slug":"合成稿1800","error_kind":"disk_full","error":"空間不足"}}"#,
+        )
+        .unwrap();
+
+        let day = load_day(&root, "20261217").unwrap();
+        assert_eq!(day["deliver_enabled"], true);
+        assert_eq!(day["delivered"]["合成稿1800"]["error_kind"], "disk_full");
+        assert_eq!(day["delivering"]["percent"], 45);
+
+        let w = watch_view(&root, 1000.0);
+        assert_eq!(w["deliver_alerts"]["20261217|合成稿1800"]["error_kind"], "disk_full");
+        assert_eq!(w["delivering"]["slug"], "合成進行1800");
+
+        // 存審查結果應自動觸發 .wake 喚醒旗標
+        save_review(&root, "20261217", "合成喚醒1800", "對", "PC1", "2026-12-17T18:40:00").unwrap();
+        assert!(root.join("delivered").join(".wake").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

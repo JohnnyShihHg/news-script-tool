@@ -1727,12 +1727,205 @@
     return m ? m[1] : "";
   }
 
+  /** 搬移進度超過幾毫秒沒更新就視為卡住（例如網芳掛住或寫爆無回應）。 */
+  const CUT_DELIVER_STALL_MS = 25_000;
+
+  /**
+   * 單則影片目前的搬移（複製到上傳資料夾）狀態。
+   * 回傳 `{ kind, busy, alert, percent, folder, errorKind, tag, rightBtn, text, key }`。
+   * kind：`"none" | "queued" | "copying" | "retrying" | "stalled" | "error" | "done" | "skipped"`。
+   */
+  function cutDeliverState(slug, rec, review, opts) {
+    const o = opts || {};
+    const day = o.day || "";
+    const nowMs = Number.isFinite(o.nowMs) ? o.nowMs : Date.now();
+    const vouched = Boolean(
+      rec &&
+        rec.status === "已剪輯" &&
+        rec.output &&
+        Number.isFinite(rec.start) &&
+        (rec.check === "人工" || review?.verdict === "對"),
+    );
+    const act = o.delivering;
+    const active =
+      act && act.slug === slug && (!day || !act.day || act.day === day) ? act : null;
+    if (active) {
+      const pct = Number.isFinite(active.percent) ? Math.max(0, Math.min(100, Math.round(active.percent))) : 0;
+      const folder = String(active.folder || "");
+      const updatedMs = Number.isFinite(active.updated_at) ? active.updated_at * 1000 : 0;
+      if (updatedMs > 0 && nowMs - updatedMs >= CUT_DELIVER_STALL_MS) {
+        const secs = Math.max(1, Math.round((nowMs - updatedMs) / 1000));
+        return {
+          kind: "stalled",
+          busy: true,
+          alert: true,
+          percent: pct,
+          folder,
+          errorKind: "stalled",
+          tag: "搬移卡住",
+          rightBtn: "⚠ 搬移卡住（重試搬移中）",
+          text: `搬移至 ${folder || "上傳資料夾"} 超過 ${secs} 秒無進度，請檢查對方空間或連線`,
+          key: `${slug}|stalled|${active.started_at || ""}`,
+        };
+      }
+      if (active.retrying) {
+        return {
+          kind: "retrying",
+          busy: true,
+          alert: false,
+          percent: pct,
+          folder,
+          errorKind: "",
+          tag: pct > 0 ? `重試搬移 ${pct}%` : "重試搬移中",
+          rightBtn: pct > 0 ? `↻ 重試搬移中 ${pct}%` : "↻ 重試搬移中…",
+          text: `正在重試搬移至 ${folder || "上傳資料夾"}（${pct}%）`,
+          key: "",
+        };
+      }
+      return {
+        kind: "copying",
+        busy: true,
+        alert: false,
+        percent: pct,
+        folder,
+        errorKind: "",
+        tag: pct > 0 ? `搬移中 ${pct}%` : "搬移中",
+        rightBtn: pct > 0 ? `🚚 搬移中 ${pct}%` : "🚚 搬移中…",
+        text: `正在搬移至 ${folder || "上傳資料夾"}（${pct}%）`,
+        key: "",
+      };
+    }
+
+    const entry = (o.delivered || {})[slug];
+    if (entry && entry.status === "error") {
+      const errKind = String(entry.error_kind || "io_error");
+      const folder = String(entry.folder || "");
+      const msg = String(entry.error || "搬移失敗，背景重試中");
+      const tag = errKind === "disk_full" ? "空間不足" : errKind === "missing_dir" ? "無目標夾" : "搬移失敗";
+      const rightBtn = errKind === "disk_full" ? "⚠ 空間不足（重試搬移中）" : "⚠ 搬移失敗（重試搬移中）";
+      return {
+        kind: "error",
+        busy: true,
+        alert: true,
+        percent: 0,
+        folder,
+        errorKind: errKind,
+        tag,
+        rightBtn,
+        text: msg,
+        key: `${slug}|${errKind}|${entry.first_at || msg}`,
+      };
+    }
+    if (entry && (entry.status === "skipped" || entry.skipped)) {
+      return {
+        kind: "skipped",
+        busy: false,
+        alert: false,
+        percent: 100,
+        folder: String(entry.folder || ""),
+        errorKind: "",
+        tag: "",
+        rightBtn: "",
+        text: String(entry.skipped || "目標資料夾已有同名檔，未覆蓋"),
+        key: "",
+      };
+    }
+    if (entry && entry.stamp) {
+      return {
+        kind: "done",
+        busy: false,
+        alert: false,
+        percent: 100,
+        folder: String(entry.folder || ""),
+        errorKind: "",
+        tag: "",
+        rightBtn: "",
+        text: entry.dest ? `已搬移至 ${entry.dest}` : "已搬移至上傳資料夾",
+        key: "",
+      };
+    }
+    if (vouched && o.deliverEnabled) {
+      return {
+        kind: "queued",
+        busy: true,
+        alert: false,
+        percent: 0,
+        folder: "",
+        errorKind: "",
+        tag: "搬移中",
+        rightBtn: "🚚 搬移中…",
+        text: "已確認，等待背景搬移至上傳資料夾…",
+        key: "",
+      };
+    }
+    return { kind: "none", busy: false, alert: false, percent: 0, folder: "", errorKind: "", tag: "", rightBtn: "", text: "", key: "" };
+  }
+
+  /**
+   * 彙整所有需要跳 Windows 系統通知／頂部警示條的搬移異常（滿碟、寫入失敗、搬移卡住）。
+   * 同時相容 `cut_load_day`（當天 delivered + delivering）與 `cut_watch_status`（全域 alert.json + delivering）。
+   */
+  function cutDeliverAlerts({ delivered, delivering, watchAlerts, nowMs } = {}) {
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const bySlug = new Map();
+    const pushAlert = (slug, errorKind, folder, error, key) => {
+      if (!slug || bySlug.has(slug)) return;
+      const title =
+        errorKind === "disk_full"
+          ? "⚠ 剪輯搬移失敗：對方資料夾空間不足"
+          : errorKind === "stalled"
+            ? "⚠ 剪輯搬移卡住"
+            : "⚠ 剪輯搬移失敗";
+      const body = `${slug}：${error}`;
+      bySlug.set(slug, { key, slug, errorKind, folder, title, body, error });
+    };
+
+    if (delivering && delivering.slug) {
+      const updatedMs = Number.isFinite(delivering.updated_at) ? delivering.updated_at * 1000 : 0;
+      if (updatedMs > 0 && now - updatedMs >= CUT_DELIVER_STALL_MS) {
+        const secs = Math.max(1, Math.round((now - updatedMs) / 1000));
+        const folder = String(delivering.folder || "");
+        const msg = `搬移至 ${folder || "上傳資料夾"} 超過 ${secs} 秒無進度，請檢查對方空間或網路`;
+        pushAlert(delivering.slug, "stalled", folder, msg, `${delivering.slug}|stalled|${delivering.started_at || ""}`);
+      }
+    }
+    for (const [slug, entry] of Object.entries(delivered || {})) {
+      if (!entry || entry.status !== "error") continue;
+      const errKind = String(entry.error_kind || "io_error");
+      const msg = String(entry.error || "搬移失敗，背景將自動重試");
+      pushAlert(slug, errKind, String(entry.folder || ""), msg, `${slug}|${errKind}|${entry.first_at || msg}`);
+    }
+    for (const item of Object.values(watchAlerts || {})) {
+      if (!item || !item.slug) continue;
+      const errKind = String(item.error_kind || "io_error");
+      const msg = String(item.error || "搬移失敗，背景將自動重試");
+      pushAlert(item.slug, errKind, String(item.folder || ""), msg, `${item.slug}|${errKind}|${item.first_at || msg}`);
+    }
+    return [...bySlug.values()];
+  }
+
+  /** 「確認沒問題（對）」按鈕在搬移中／重試中／失敗時的動態文字。 */
+  function cutRightButtonText(right, deliver) {
+    if (!right) return "✓ 確認沒問題";
+    if (deliver && deliver.rightBtn) return deliver.rightBtn;
+    return "✓ 已確認（撤回）";
+  }
+
   /**
    * 一則的狀態標籤 {text, kind}。
    * 人工看過（按過對、人工重剪）一律算「已確認」，不管片尾檢查原本怎麼說。
+   * 若正在搬移／重試搬移／滿碟失敗，優先顯示搬移狀態讓左側 slug 欄位一眼看得出。
    * 待確認＝片尾幀對不上，或沒有 2B 帶子（LIVE、只靠標題條），跟剪輯程式放「待確認」資料夾的條件一致。
    */
-  function cutLabel(rec, review) {
+  function cutLabel(rec, review, deliver) {
+    if (deliver) {
+      if (deliver.kind === "error" || deliver.kind === "stalled") {
+        return { text: deliver.tag || "搬移失敗", kind: "deliver-err" };
+      }
+      if (deliver.kind === "copying" || deliver.kind === "retrying" || deliver.kind === "queued") {
+        return { text: deliver.tag || "搬移中", kind: "moving" };
+      }
+    }
     const status = rec && rec.status;
     if (status === "已剪輯") {
       const verdict = review && review.verdict;
@@ -2464,6 +2657,10 @@
     cutDayKey,
     cutDefaultDay,
     cutShowHour,
+    CUT_DELIVER_STALL_MS,
+    cutDeliverState,
+    cutDeliverAlerts,
+    cutRightButtonText,
     cutLabel,
     cutRows,
     cutAiredAt,

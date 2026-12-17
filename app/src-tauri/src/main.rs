@@ -2834,7 +2834,8 @@ fn main() {
             cut::cut_evening,
             cut::cut_marks,
             cutter::cut_runtime_status,
-            cutter::cut_runtime_install
+            cutter::cut_runtime_install,
+            cut::cut_notify
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

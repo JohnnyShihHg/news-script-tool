@@ -2079,6 +2079,10 @@ def watch() -> None:
     previews = proxy.Worker(root, day0, since, load_config, day_segments, has_nvenc, log)
     previews.start()
     try:
+        (root / "delivered" / "active.json").unlink()
+    except OSError:
+        pass
+    try:
         while True:
             cfg = load_config(root)                # re-read every round: parameters can be tuned while running
             if index is None or index.threads != cfg["index_threads"] or index.ocr_workers != cfg["ocr_workers"]:
@@ -2139,8 +2143,15 @@ def watch() -> None:
                     status.info["reason"] = reason
                     return
             # stop asked from the 剪輯 page: only between rounds, so no clip is left half written
+            wake_flag = root / "delivered" / ".wake"
             for _ in range(max(int(cfg["poll_seconds"]), 1)):
                 if stop_flag.exists():
+                    break
+                if wake_flag.exists():
+                    try:
+                        wake_flag.unlink()
+                    except OSError:
+                        pass
                     break
                 time.sleep(1)
             if stop_flag.exists():
@@ -2152,6 +2163,10 @@ def watch() -> None:
         raise
     finally:
         previews.stop.set()               # 做到一半的預覽檔留 .part，下次開頭清掉
+        try:
+            (root / "delivered" / "active.json").unlink()
+        except OSError:
+            pass
         status.close(state="stopped", ended=f"{datetime.now():%Y-%m-%d %H:%M:%S}")
         if stop_flag.exists():
             try:

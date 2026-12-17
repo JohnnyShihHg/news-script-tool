@@ -1045,7 +1045,7 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(320px, 2fr) minmax(360px, 3fr);
+  grid-template-columns: clamp(300px, 26vw, 370px) minmax(0, 1fr);
   gap: 12px;
   padding: 12px 16px;
 }
@@ -1069,6 +1069,7 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   border-bottom: 1px solid var(--border);
 }
 .cut-row {
+  position: relative;
   display: grid;
   grid-template-columns: 3.2em 1fr auto auto;
   gap: 8px;
@@ -1084,6 +1085,27 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 }
 .cut-row:hover { background: var(--subtle); }
 .cut-row.selected { background: var(--sel); }
+@keyframes cutRowBusySlide {
+  0% { background-position: 0 0; }
+  100% { background-position: 32px 0; }
+}
+.cut-row.cut-row-busy::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 2px;
+  height: 3px;
+  border-radius: 999px;
+  background: repeating-linear-gradient(-45deg, var(--accent) 0 8px, color-mix(in srgb, var(--accent) 45%, #fff) 8px 16px);
+  background-size: 32px 32px;
+  animation: cutRowBusySlide 1s linear infinite;
+}
+.cut-row.cut-row-alert { background: color-mix(in srgb, var(--danger-bg) 60%, transparent); }
+.cut-row.cut-row-alert.cut-row-busy::after {
+  background: repeating-linear-gradient(-45deg, var(--danger) 0 8px, color-mix(in srgb, var(--danger) 40%, #fff) 8px 16px);
+  background-size: 32px 32px;
+}
 .cut-slug { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cut-tag {
   display: inline-block;
@@ -1097,7 +1119,11 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 .cut-tag.cut-pending { background: var(--warn-bg); color: var(--warn); }
 .cut-tag.cut-done, .cut-tag.cut-plain { background: var(--ok-bg); color: var(--ok); }
 .cut-tag.cut-reviewed { background: var(--info-bg); color: var(--accent); }
+.cut-tag.cut-moving { background: var(--warn-bg); color: var(--warn); font-weight: 600; }
+.cut-tag.cut-deliver-err { background: var(--danger-bg); color: var(--danger); font-weight: 600; }
 .cut-tag.cut-noclip { background: var(--danger-bg); color: var(--danger); }
+#cutRightBtn.deliver-moving { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); font-weight: 600; }
+#cutRightBtn.deliver-err { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); font-weight: 600; }
 .cut-detail {
   min-height: 0;
   overflow-y: auto;

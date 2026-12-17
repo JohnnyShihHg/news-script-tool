@@ -8,19 +8,30 @@ Where it goes depends on when it aired (seconds from the day's midnight):
 
 Never overwrites a file it did not put there: people drop their own cuts in the same folders under the
 same title. What was copied is kept in delivered\\YYYYMMDD.json so a re-cut replaces our earlier copy.
+
+Progress and errors are persisted for the 剪輯 page:
+  - delivered\\active.json：目前正在搬移的進度（分塊寫入定期更新，結束必清）
+  - delivered\\YYYYMMDD.json：每則已搬移／略過／失敗（如對方滿碟）紀錄
+  - delivered\\alert.json：目前尚未解除的搬移錯誤摘要（背景輪詢跳 Windows 系統通知用）
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
-from datetime import date, timedelta
+import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .review import HUMAN, write_json
 
 SPLIT = 14 * 3600          # 14:00: before → that day's 晚播, after → next day's 早播
 DONE = "已剪輯"
+CHUNK_BYTES = 1024 * 1024          # 1 MB per read/write chunk for responsive progress & cancellation
+PROGRESS_INTERVAL = 0.5            # write active.json at most twice a second
+FREE_MARGIN_BYTES = 16 * 1024 * 1024  # keep 16 MB safety headroom on destination volume
+DISK_FULL_WINERRORS = {39, 112, 1295, 1816}  # HANDLE_DISK_FULL, DISK_FULL, NOT_ENOUGH_QUOTA
 _MISSING: set[str] = set()
 
 
@@ -30,9 +41,9 @@ def target_folder(base: Path, day: date, start: float) -> Path:
     return base / f"{day + timedelta(days=1):%m%d}早播"
 
 
-def vouched(rec: dict, review: dict | None) -> str:
+def vouched(rec: dict | None, review: dict | None) -> str:
     """Why a person stands behind this clip ("" = not yet)."""
-    if rec.get("status") != DONE or not rec.get("output") or rec.get("start") is None:
+    if not rec or rec.get("status") != DONE or not rec.get("output") or rec.get("start") is None:
         return ""
     if rec.get("check") == HUMAN:
         return "人工重剪"
@@ -56,7 +67,8 @@ def plan(recs: dict[str, dict], reviews: dict[str, dict], ledger: dict[str, dict
         dest = target_folder(base, day, float(rec["start"])) / Path(rec["output"]).name
         prev_entry = ledger.get(slug, {})
         out.append({"slug": slug, "src": rec["output"], "dest": str(dest), "stamp": stamp, "why": why,
-                    "ours": prev_entry.get("dest") == str(dest) and not prev_entry.get("skipped")})
+                    "ours": prev_entry.get("dest") == str(dest) and not prev_entry.get("skipped")
+                    and prev_entry.get("status") != "error"})
     return out
 
 
@@ -68,35 +80,275 @@ def _stamp(path: str) -> str:
     return f"{st.st_size}:{int(st.st_mtime)}"
 
 
-def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], base_dir: str, log) -> int:
+def _free_bytes(path: Path) -> int | None:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def _remove_quiet(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def clear_active(root: Path) -> None:
+    _remove_quiet(root / "delivered" / "active.json")
+
+
+def _classify_error(exc: BaseException, dest_dir: Path) -> tuple[str, str]:
+    eno = getattr(exc, "errno", None)
+    werr = getattr(exc, "winerror", None)
+    if eno == errno.ENOSPC or werr in DISK_FULL_WINERRORS:
+        return "disk_full", f"上傳資料夾（{dest_dir.name}）空間已滿，搬移中斷，請清理空間"
+    if isinstance(exc, PermissionError) or eno == errno.EACCES or werr == 5:
+        return "permission", f"沒有寫入上傳資料夾（{dest_dir.name}）的權限"
+    if isinstance(exc, FileNotFoundError) or werr in {2, 3, 53, 64, 67, 1231}:
+        return "path_error", f"找不到或連不上上傳資料夾（{dest_dir}）"
+    return "io_error", f"搬移失敗（{dest_dir.name}）：{exc}"
+
+
+def _now_iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _record_error(ledger: dict[str, dict], slug: str, job: dict, dest: Path,
+                  kind: str, message: str, ts: float, *,
+                  free_bytes: int | None = None, need_bytes: int | None = None) -> tuple[dict, bool]:
+    prev = ledger.get(slug, {})
+    same_err = prev.get("status") == "error" and prev.get("error_kind") == kind and prev.get("error") == message
+    first_at = prev.get("first_at") if same_err and prev.get("first_at") else _now_iso(ts)
+    attempts = int(prev.get("attempts", 0)) + 1 if prev.get("status") == "error" else 1
+    entry: dict = {
+        "src": job["src"],
+        "dest": job["dest"],
+        "folder": dest.parent.name,
+        "why": job["why"],
+        "status": "error",
+        "error_kind": kind,
+        "error": message,
+        "first_at": first_at,
+        "at": _now_iso(ts),
+        "updated_at": ts,
+        "attempts": attempts,
+    }
+    if free_bytes is not None:
+        entry["free_bytes"] = free_bytes
+    if need_bytes is not None:
+        entry["need_bytes"] = need_bytes
+    ledger[slug] = entry
+    return entry, not same_err
+
+
+def _sync_alerts(root: Path, day: date, ledger: dict[str, dict]) -> None:
+    alert_path = root / "delivered" / "alert.json"
+    day_key = f"{day:%Y%m%d}"
+    try:
+        alerts = json.loads(alert_path.read_text(encoding="utf-8"))
+        if not isinstance(alerts, dict):
+            alerts = {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        alerts = {}
+    prefix = f"{day_key}|"
+    for k in [k for k in alerts if k.startswith(prefix)]:
+        slug = k[len(prefix):]
+        if ledger.get(slug, {}).get("status") != "error":
+            alerts.pop(k, None)
+    for slug, entry in ledger.items():
+        if entry.get("status") == "error":
+            alerts[f"{day_key}|{slug}"] = {
+                "day": day_key,
+                "slug": slug,
+                "folder": entry.get("folder", ""),
+                "dest": entry.get("dest", ""),
+                "error_kind": entry.get("error_kind", "io_error"),
+                "error": entry.get("error", ""),
+                "first_at": entry.get("first_at", ""),
+                "at": entry.get("at", ""),
+                "updated_at": entry.get("updated_at", 0.0),
+                "attempts": entry.get("attempts", 1),
+            }
+    if alerts:
+        write_json(alert_path, alerts)
+    else:
+        _remove_quiet(alert_path)
+
+
+def _copy_with_progress(src: Path, tmp: Path, active_path: Path, meta: dict, *,
+                        chunk_bytes: int = CHUNK_BYTES, now_fn=time.time) -> int:
+    total = src.stat().st_size
+    started = float(now_fn())
+    last_write = started
+    copied = 0
+
+    def emit(now_ts: float) -> None:
+        pct = 100 if total <= 0 else min(100, int(copied * 100 // total))
+        write_json(active_path, {
+            **meta,
+            "copied": copied,
+            "total": total,
+            "percent": pct,
+            "started_at": started,
+            "updated_at": now_ts,
+        })
+
+    emit(started)
+    try:
+        with src.open("rb") as fin, tmp.open("wb") as fout:
+            while True:
+                buf = fin.read(chunk_bytes)
+                if not buf:
+                    break
+                fout.write(buf)
+                copied += len(buf)
+                now_ts = float(now_fn())
+                if now_ts - last_write >= PROGRESS_INTERVAL or copied >= total:
+                    emit(now_ts)
+                    last_write = now_ts
+            fout.flush()
+    except BaseException:
+        _remove_quiet(tmp)
+        raise
+    return copied
+
+
+def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], base_dir: str, log, *,
+        free_of=_free_bytes, margin_bytes: int = FREE_MARGIN_BYTES,
+        chunk_bytes: int = CHUNK_BYTES, now_fn=time.time) -> int:
     """Copy what `plan` asks for. Returns how many were copied."""
     if not base_dir:
         return 0
     base = Path(base_dir)
     path = root / "delivered" / f"{day:%Y%m%d}.json"
+    active_path = root / "delivered" / "active.json"
     try:
         ledger = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+        if not isinstance(ledger, dict):
+            ledger = {}
+    except (FileNotFoundError, json.JSONDecodeError):
         ledger = {}
+
+    # 若使用者撤回「對」或該則已不符交片資格，清掉先前遺留的搬移失敗告警
+    stale_errors = [
+        slug for slug, entry in list(ledger.items())
+        if entry.get("status") == "error" and not vouched(recs.get(slug), reviews.get(slug))
+    ]
+    if stale_errors:
+        for slug in stale_errors:
+            ledger.pop(slug, None)
+        write_json(path, ledger)
+        _sync_alerts(root, day, ledger)
+
     copied = 0
+    full_dirs: dict[Path, str] = {}
+    day_key = f"{day:%Y%m%d}"
     for job in plan(recs, reviews, ledger, base, day, _stamp):
+        slug = job["slug"]
         dest = Path(job["dest"])
-        entry = {"src": job["src"], "dest": job["dest"], "stamp": job["stamp"], "why": job["why"]}
+        prev = ledger.get(slug, {})
+        ts = float(now_fn())
         if dest.exists() and not job["ours"]:
             # someone already put a clip with this title there: theirs wins, say so once
-            entry["skipped"] = "資料夾裡已有同名檔（不是自動剪輯放的），不覆蓋"
-            log(f"沒有複製到上傳資料夾 {job['slug']}：{dest.parent.name} 已有同名檔，不覆蓋")
-        else:
-            if not dest.parent.is_dir():
-                if str(dest.parent) not in _MISSING:          # said once; tried again every round
-                    _MISSING.add(str(dest.parent))
-                    log(f"沒有複製到上傳資料夾 {job['slug']}：{dest.parent} 不存在（資料夾由人建立，建好後自動補）")
-                continue
-            tmp = dest.with_name(dest.name + ".part")
-            shutil.copyfile(job["src"], tmp)
+            ledger[slug] = {
+                "src": job["src"],
+                "dest": job["dest"],
+                "folder": dest.parent.name,
+                "stamp": job["stamp"],
+                "why": job["why"],
+                "status": "skipped",
+                "at": _now_iso(ts),
+                "skipped": "資料夾裡已有同名檔（不是自動剪輯放的），不覆蓋",
+            }
+            log(f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 已有同名檔，不覆蓋")
+            write_json(path, ledger)
+            _sync_alerts(root, day, ledger)
+            continue
+
+        if not dest.parent.is_dir():
+            msg = f"上傳資料夾不存在（{dest.parent}），建好後將自動重試搬移"
+            if str(dest.parent) not in _MISSING:          # said once; tried again every round
+                _MISSING.add(str(dest.parent))
+                log(f"沒有複製到上傳資料夾 {slug}：{dest.parent} 不存在（資料夾由人建立，建好後自動補）")
+            _record_error(ledger, slug, job, dest, "missing_dir", msg, ts)
+            write_json(path, ledger)
+            _sync_alerts(root, day, ledger)
+            continue
+
+        _MISSING.discard(str(dest.parent))
+        src_path = Path(job["src"])
+        try:
+            need_bytes = src_path.stat().st_size
+        except OSError as exc:
+            kind, msg = _classify_error(exc, dest.parent)
+            _, is_new = _record_error(ledger, slug, job, dest, kind, msg, ts)
+            if is_new:
+                log(f"複製到上傳資料夾失敗 {slug}：{msg}")
+            write_json(path, ledger)
+            _sync_alerts(root, day, ledger)
+            continue
+
+        if dest.parent in full_dirs:
+            msg = full_dirs[dest.parent]
+            _, is_new = _record_error(ledger, slug, job, dest, "disk_full", msg, ts, need_bytes=need_bytes)
+            if is_new:
+                log(f"複製到上傳資料夾失敗 {slug}：{msg}")
+            write_json(path, ledger)
+            _sync_alerts(root, day, ledger)
+            continue
+
+        free = free_of(dest.parent)
+        if free is not None and free < need_bytes + margin_bytes:
+            free_mb = free / (1024 * 1024)
+            need_mb = (need_bytes + margin_bytes) / (1024 * 1024)
+            msg = f"上傳資料夾（{dest.parent.name}）空間不足（剩 {free_mb:.0f} MB，需要約 {need_mb:.0f} MB）"
+            full_dirs[dest.parent] = msg
+            _, is_new = _record_error(ledger, slug, job, dest, "disk_full", msg, ts,
+                                      free_bytes=free, need_bytes=need_bytes)
+            if is_new:
+                log(f"複製到上傳資料夾失敗 {slug}：{msg}")
+            write_json(path, ledger)
+            _sync_alerts(root, day, ledger)
+            continue
+
+        tmp = dest.with_name(dest.name + ".part")
+        retrying = prev.get("status") == "error"
+        meta = {
+            "day": day_key,
+            "slug": slug,
+            "dest": job["dest"],
+            "folder": dest.parent.name,
+            "retrying": retrying,
+        }
+        try:
+            _copy_with_progress(src_path, tmp, active_path, meta, chunk_bytes=chunk_bytes, now_fn=now_fn)
             os.replace(tmp, dest)
-            copied += 1
-            log(f"已複製到上傳資料夾 {job['slug']}（{job['why']}）→ {dest}")
-        ledger[job["slug"]] = entry
+        except OSError as exc:
+            _remove_quiet(tmp)
+            kind, msg = _classify_error(exc, dest.parent)
+            if kind == "disk_full":
+                full_dirs[dest.parent] = msg
+            _, is_new = _record_error(ledger, slug, job, dest, kind, msg, float(now_fn()), need_bytes=need_bytes)
+            if is_new:
+                log(f"複製到上傳資料夾失敗 {slug}：{msg}")
+            write_json(path, ledger)
+            _sync_alerts(root, day, ledger)
+            continue
+        finally:
+            clear_active(root)
+
+        ledger[slug] = {
+            "src": job["src"],
+            "dest": job["dest"],
+            "folder": dest.parent.name,
+            "stamp": job["stamp"],
+            "why": job["why"],
+            "status": "ok",
+            "at": _now_iso(float(now_fn())),
+        }
+        copied += 1
+        log(f"已複製到上傳資料夾 {slug}（{job['why']}）→ {dest}")
         write_json(path, ledger)
+        _sync_alerts(root, day, ledger)
     return copied

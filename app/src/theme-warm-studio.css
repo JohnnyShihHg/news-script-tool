@@ -80,6 +80,11 @@
   box-shadow: 0 2px 6px rgba(217, 107, 43, 0.12);
 }
 
+[data-theme="warm-studio"] .cut-row.cut-row-alert {
+  background: #fff6f5;
+  border-color: #e4a39d;
+}
+
 [data-theme="warm-studio"] .cut-row.cut-row-busy::after {
   content: "";
   position: absolute;
@@ -93,6 +98,11 @@
   animation: warmStudioStripes 1s linear infinite;
 }
 
+[data-theme="warm-studio"] .cut-row.cut-row-alert.cut-row-busy::after {
+  background: repeating-linear-gradient(-45deg, #c93b2b 0 8px, #f2a69c 8px 16px);
+  background-size: 32px 32px;
+}
+
 [data-theme="warm-studio"] .cut-tag {
   padding: 2px 9px;
   font-weight: 600;
@@ -103,15 +113,30 @@
   color: #2563eb;
 }
 
+[data-theme="warm-studio"] .cut-tag.cut-moving {
+  background: #fdece2;
+  color: #c0581c;
+}
+
+[data-theme="warm-studio"] .cut-tag.cut-deliver-err {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
 /* 右側詳情區：柔和卡片容器 */
+[data-theme="warm-studio"] .cut-split {
+  padding: 8px 14px;
+  gap: 10px;
+}
+
 [data-theme="warm-studio"] .cut-detail {
   background: var(--bg);
   border-radius: 12px;
-  padding: 10px 14px;
+  padding: 8px 14px 10px;
 }
 
 [data-theme="warm-studio"] .cut-head {
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 
 /* 四階段視覺進度條卡片（輸出中／等待中／異常時顯示於操作列下方，平時隱藏讓 720p 一頁看齊） */
@@ -323,8 +348,31 @@
 
 [data-theme="warm-studio"] .cut-editor .cut-video,
 [data-theme="warm-studio"] .cut-detail > .cut-video {
-  max-height: clamp(200px, 40vh, 520px);
+  max-height: clamp(160px, calc(100vh - 425px), 600px);
   object-fit: contain;
+}
+
+[data-theme="warm-studio"] .cut-transport {
+  gap: 8px;
+  padding: 4px 10px;
+  min-height: 32px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+}
+
+[data-theme="warm-studio"] .cut-tc {
+  font-size: 15px;
+}
+
+[data-theme="warm-studio"] .cut-io {
+  gap: 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+[data-theme="warm-studio"] .cut-frame-note {
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 [data-theme="warm-studio"] .cut-tl-h {
@@ -367,20 +415,24 @@
   background: var(--panel);
   border-top: 1px solid var(--border);
   color: var(--muted);
-  padding: 7px 12px;
-  font-size: 12px;
+  padding: 5px 10px;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 主操作按鈕列：綠色確認、暖橘重新出片、白色卡片輔助鍵 */
 [data-theme="warm-studio"] .cut-actions {
   flex-wrap: wrap;
-  gap: 8px;
-  margin: 8px 0 10px;
+  gap: 6px;
+  margin: 6px 0 8px;
 }
 
 [data-theme="warm-studio"] .cut-actions button {
   border-radius: 9px;
-  padding: 7px 14px;
+  padding: 6px 11px;
+  font-size: 13px;
   font-weight: 600;
   background: #ffffff;
   border: 1px solid var(--border);

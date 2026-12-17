@@ -2951,3 +2951,93 @@ test("cutProgressState：依重剪請求與剪輯狀態回傳對應四階段步�
   assert.equal(L.cutProgressState({ status: "不處理", reason: "TEL" }, null, null).kind, "idle");
   assert.equal(L.cutProgressState(null, null, null).kind, "idle");
 });
+
+test("cutDeliverState／cutDeliverAlerts／cutRightButtonText：搬移進度、滿碟告警與左側標籤切換", () => {
+  const rec = { status: "已剪輯", check: "對上", output: "E:\\cut\\a.mp4", start: 64800 };
+  const rev = { verdict: "對" };
+  const nowMs = 1_797_504_000_000;
+
+  // 未啟用 deliver_root：維持 none，不顯示搬移中
+  const off = L.cutDeliverState("合成A1800", rec, rev, { day: "20261217", deliverEnabled: false, nowMs });
+  assert.equal(off.kind, "none");
+  assert.equal(L.cutRightButtonText(true, off), "✓ 已確認（撤回）");
+
+  // 已按對、剛排進搬移佇列
+  const queued = L.cutDeliverState("合成A1800", rec, rev, { day: "20261217", deliverEnabled: true, nowMs });
+  assert.equal(queued.kind, "queued");
+  assert.equal(queued.busy, true);
+  assert.deepEqual(L.cutLabel(rec, rev, queued), { text: "搬移中", kind: "moving" });
+  assert.equal(L.cutRightButtonText(true, queued), "🚚 搬移中…");
+
+  // 正在複製中（45%）
+  const copying = L.cutDeliverState("合成A1800", rec, rev, {
+    day: "20261217",
+    deliverEnabled: true,
+    delivering: { day: "20261217", slug: "合成A1800", folder: "1218早播", percent: 45, updated_at: nowMs / 1000 - 2 },
+    nowMs,
+  });
+  assert.equal(copying.kind, "copying");
+  assert.deepEqual(L.cutLabel(rec, rev, copying), { text: "搬移中 45%", kind: "moving" });
+  assert.equal(L.cutRightButtonText(true, copying), "🚚 搬移中 45%");
+
+  // 滿碟失敗後重試中（retrying: true）
+  const retrying = L.cutDeliverState("合成A1800", rec, rev, {
+    day: "20261217",
+    deliverEnabled: true,
+    delivering: { day: "20261217", slug: "合成A1800", folder: "1218早播", percent: 30, retrying: true, updated_at: nowMs / 1000 - 1 },
+    nowMs,
+  });
+  assert.equal(retrying.kind, "retrying");
+  assert.deepEqual(L.cutLabel(rec, rev, retrying), { text: "重試搬移 30%", kind: "moving" });
+  assert.equal(L.cutRightButtonText(true, retrying), "↻ 重試搬移中 30%");
+
+  // 搬移超過 25 秒無進度 → stalled 並進入告警
+  const stalled = L.cutDeliverState("合成A1800", rec, rev, {
+    day: "20261217",
+    deliverEnabled: true,
+    delivering: { day: "20261217", slug: "合成A1800", folder: "1218早播", percent: 60, started_at: 100, updated_at: nowMs / 1000 - 40 },
+    nowMs,
+  });
+  assert.equal(stalled.kind, "stalled");
+  assert.equal(stalled.alert, true);
+  assert.deepEqual(L.cutLabel(rec, rev, stalled), { text: "搬移卡住", kind: "deliver-err" });
+
+  // 對方滿碟錯誤 → 紅標「空間不足」＋「對」按鈕顯示重試搬移中
+  const diskFull = L.cutDeliverState("合成A1800", rec, rev, {
+    day: "20261217",
+    deliverEnabled: true,
+    delivered: {
+      合成A1800: { status: "error", error_kind: "disk_full", folder: "1218早播", error: "空間不足（剩 5 MB）", first_at: "2026-12-17T18:35:00" },
+    },
+    nowMs,
+  });
+  assert.equal(diskFull.kind, "error");
+  assert.equal(diskFull.alert, true);
+  assert.deepEqual(L.cutLabel(rec, rev, diskFull), { text: "空間不足", kind: "deliver-err" });
+  assert.equal(L.cutRightButtonText(true, diskFull), "⚠ 空間不足（重試搬移中）");
+
+  // 搬移完成後回到「已確認」
+  const done = L.cutDeliverState("合成A1800", rec, rev, {
+    day: "20261217",
+    deliverEnabled: true,
+    delivered: { 合成A1800: { status: "ok", stamp: "100:1", dest: "\\\\nas\\1218早播\\a.mp4" } },
+    nowMs,
+  });
+  assert.equal(done.kind, "done");
+  assert.equal(done.busy, false);
+  assert.deepEqual(L.cutLabel(rec, rev, done), { text: "已確認", kind: "reviewed" });
+
+  // cutDeliverAlerts 去重並合併 delivered／watchAlerts／stalled delivering
+  const alerts = L.cutDeliverAlerts({
+    delivered: { 合成A1800: { status: "error", error_kind: "disk_full", error: "空間不足", first_at: "t1" } },
+    watchAlerts: {
+      "20261217|合成A1800": { slug: "合成A1800", error_kind: "disk_full", error: "空間不足", first_at: "t1" },
+      "20261217|合成B1800": { slug: "合成B1800", error_kind: "io_error", error: "連線中斷", first_at: "t2" },
+    },
+    delivering: { slug: "合成C1800", folder: "1218早播", started_at: 1, updated_at: nowMs / 1000 - 35 },
+    nowMs,
+  });
+  assert.equal(alerts.length, 3);
+  assert.deepEqual(alerts.map((a) => a.slug), ["合成C1800", "合成A1800", "合成B1800"]);
+  assert.ok(alerts[1].title.includes("空間不足"));
+});

@@ -94,6 +94,9 @@ const {
   activityPausesAuto,
   cutDayKey,
   cutDefaultDay,
+  cutDeliverState,
+  cutDeliverAlerts,
+  cutRightButtonText,
   cutLabel,
   cutRows,
   cutStats,
@@ -4074,9 +4077,11 @@ window.addEventListener("beforeunload", () => { if (evSaveTimer) saveEveningNow(
 // 判斷（分組、標籤、統計）都在 logic.js 的 cutRows／cutLabel／cutStats。
 
 const CUT_RELOAD_MS = 20000;
-/** 有重剪需求在等結果時，每 3 秒看一次（§3.2）。 */
+/** 有重剪需求或搬移進行中時，每 3 秒看一次（§3.2）。 */
 const CUT_RELOAD_PENDING_MS = 3000;
-let cutDay = { state: {}, reviews: {}, root: "", pending: [], results: {} };
+/** 同一筆搬移異常 10 分鐘內不重複跳 Windows 系統通知。 */
+const CUT_DELIVER_RENOTIFY_MS = 10 * 60 * 1000;
+let cutDay = { state: {}, reviews: {}, root: "", pending: [], results: {}, delivered: {}, delivering: null, deliverEnabled: false };
 let cutFilter = "all";
 let cutSelected = "";
 /** 右邊目前畫的那一則（slug + 內容），內容沒變就不重畫，播到一半的影片不會被打斷。 */
@@ -4084,6 +4089,9 @@ let cutShownSig = "";
 let cutTimer = null;
 let cutLoading = false;
 let cutReloadQueued = false;
+/** 已跳過 Windows 系統通知的搬移異常（key -> 上次通知時間 ms），用來去重。 */
+const cutDeliverAlertSeen = new Map();
+let cutMsgIsDeliverAlert = false;
 
 function scheduleCutWatchBgPoll() {
   clearTimeout(cutWatchBgTimer);
@@ -4129,11 +4137,73 @@ function cutOnShow(visible) {
   loadCutDay();
 }
 
-/** 只在這頁開著、視窗看得到時才重讀；有重剪在等結果就讀快一點。 */
+function cutDeliverFor(slug, rec, nowMs = Date.now()) {
+  const day = cutDayKey(el("cutDate").value);
+  return cutDeliverState(slug, rec, cutDay.reviews[slug], {
+    day,
+    delivered: cutDay.delivered,
+    delivering: cutDay.delivering,
+    deliverEnabled: cutDay.deliverEnabled,
+    nowMs,
+  });
+}
+
+function cutHasActiveDeliver() {
+  if (cutDay.delivering && cutDay.delivering.slug) return true;
+  const nowMs = Date.now();
+  for (const [slug, rec] of Object.entries(cutDay.state || {})) {
+    if (cutDeliverFor(slug, rec, nowMs).busy) return true;
+  }
+  return false;
+}
+
+/** 偵測搬移失敗（如對方資料夾空間不足）或搬移卡住：跳 Windows 系統通知並更新頁首警示。 */
+function syncCutDeliverAlerts() {
+  const nowMs = Date.now();
+  const alerts = cutDeliverAlerts({
+    delivered: cutDay.delivered,
+    delivering: cutDay.delivering,
+    watchAlerts: cutWatch?.deliver_alerts,
+    nowMs,
+  });
+  const liveKeys = new Set(alerts.map((a) => a.key));
+  for (const k of [...cutDeliverAlertSeen.keys()]) {
+    if (!liveKeys.has(k)) cutDeliverAlertSeen.delete(k);
+  }
+  let fired = false;
+  for (const a of alerts) {
+    const prev = cutDeliverAlertSeen.get(a.key) || 0;
+    if (!prev || nowMs - prev >= CUT_DELIVER_RENOTIFY_MS) {
+      cutDeliverAlertSeen.set(a.key, nowMs);
+      fired = true;
+      logDecision(`[剪輯] 搬移警示：${a.body}`);
+      invoke("cut_notify", { title: a.title, body: a.body }).catch((err) =>
+        logDecision(`[剪輯] Windows 系統通知送出失敗：${err}`),
+      );
+    }
+  }
+  if (fired) {
+    flashTaskbar();
+    reviewBeep();
+  }
+  if (viewMode === "cut") {
+    if (alerts.length) {
+      const head = alerts[0].body;
+      const more = alerts.length > 1 ? `（另有 ${alerts.length - 1} 則搬移異常）` : "";
+      cutMsg(`⚠ ${head}${more} — 背景將自動重試搬移`, "error");
+      cutMsgIsDeliverAlert = true;
+    } else if (cutMsgIsDeliverAlert) {
+      cutMsg("");
+      cutMsgIsDeliverAlert = false;
+    }
+  }
+}
+
+/** 只在這頁開著、視窗看得到時才重讀；有重剪或搬移在跑就讀快一點。 */
 function cutScheduleReload() {
   if (cutTimer) clearTimeout(cutTimer);
   if (viewMode !== "cut") return;
-  const wait = cutDay.pending.length || cutWatchBusy() ? CUT_RELOAD_PENDING_MS : CUT_RELOAD_MS;
+  const wait = cutDay.pending.length || cutWatchBusy() || cutHasActiveDeliver() ? CUT_RELOAD_PENDING_MS : CUT_RELOAD_MS;
   cutTimer = setTimeout(() => {
     if (document.hidden) cutScheduleReload();
     else loadCutDay();
@@ -4157,13 +4227,18 @@ async function loadCutDay() {
       root: data.root,
       pending: data.pending || [],
       results: data.results || {},
+      delivered: data.delivered || {},
+      delivering: data.delivering || null,
+      deliverEnabled: Boolean(data.deliver_enabled),
     };
     cutLogNewResults(before, cutDay.results);
+    cutMsgIsDeliverAlert = false;
     cutMsg(data.state ? "" : `${el("cutDate").value} 還沒有自動剪輯的紀錄。`);
     const now = new Date();
     el("cutUpdated").textContent = now.toTimeString().slice(0, 8);
   } catch (err) {
-    cutDay = { state: {}, reviews: {}, root: "", pending: [], results: {} };
+    cutDay = { state: {}, reviews: {}, root: "", pending: [], results: {}, delivered: {}, delivering: null, deliverEnabled: false };
+    cutMsgIsDeliverAlert = false;
     cutMsg(`⚠ 讀不到自動剪輯資料：${err}（設定 → 剪輯 可以改資料夾）`, "error");
   } finally {
     cutLoading = false;
@@ -4174,6 +4249,7 @@ async function loadCutDay() {
   }
   renderCut();
   await loadCutWatch();
+  syncCutDeliverAlerts();
   cutScheduleReload();
 }
 
@@ -4185,10 +4261,14 @@ let cutWatchStartingUntil = 0;
 async function loadCutWatch() {
   try {
     cutWatch = await invoke("cut_watch_status");
+    if (cutWatch && cutWatch.delivering !== undefined) {
+      cutDay.delivering = cutWatch.delivering || null;
+    }
   } catch (err) {
     // 單次暫時性讀檔錯誤不把運作中旗標翻成 false，避免誤停僅比對並重開協作視窗搶焦點。
     cutWatch = { error: String(err), running: Boolean(cutWatch?.running) };
   }
+  syncCutDeliverAlerts();
   await syncInewsRefreshLoop("偵測到自動剪輯運作中");
 }
 
@@ -4306,22 +4386,56 @@ function renderCut() {
     list.innerHTML = `<div class="empty-state">${cutFilter === "all" ? "沒有稿。" : "這個篩選沒有稿。"}</div>`;
   } else {
     const pendingSlugs = new Set((cutDay.pending || []).map((p) => p.slug));
+    const nowMs = Date.now();
     list.innerHTML = rows
       .map((r) => {
         if (r.type === "divider") return `<div class="cut-divider">==== ${escapeHtml(r.hour || "？")} ====</div>`;
         const secs = cutSeconds(r.rec);
-        const busy = pendingSlugs.has(r.slug) || r.rec.status === "等待中";
-        return `<button class="cut-row${r.slug === cutSelected ? " selected" : ""}${busy ? " cut-row-busy" : ""}" data-slug="${escapeHtml(r.slug)}">
+        const deliver = cutDeliverFor(r.slug, r.rec, nowMs);
+        const rowLabel = cutLabel(r.rec, cutDay.reviews[r.slug], deliver);
+        const busy = pendingSlugs.has(r.slug) || r.rec.status === "等待中" || deliver.busy;
+        const rowTitle = deliver.text ? ` title="${escapeHtml(deliver.text)}"` : "";
+        return `<button class="cut-row${r.slug === cutSelected ? " selected" : ""}${busy ? " cut-row-busy" : ""}${deliver.alert ? " cut-row-alert" : ""}" data-slug="${escapeHtml(r.slug)}"${rowTitle}>
           <span class="mono" title="${escapeHtml(`寫入 ${r.written}`)}">${escapeHtml(cutClock(r.rec.start_clock || r.written))}</span>
           <span class="cut-slug">${escapeHtml(r.slug)}</span>
           <span class="mono muted">${secs === null ? "" : `${secs}s`}</span>
-          <span class="cut-tag cut-${r.label.kind}">${escapeHtml(r.label.text)}</span>
+          <span class="cut-tag cut-${rowLabel.kind}">${escapeHtml(rowLabel.text)}</span>
         </button>`;
       })
       .join("");
   }
   renderCutDetail();
+  renderCutDeliverUi();
   renderCutRequestNote();
+}
+
+/** 僅更新目前選取那則的搬移按鈕文字與狀態標籤，不重畫影片播放器（避免中斷播放）。 */
+function renderCutDeliverUi() {
+  const rec = cutDay.state[cutSelected];
+  if (!rec) return;
+  const review = cutDay.reviews[cutSelected];
+  const right = review?.verdict === "對";
+  const deliver = cutDeliverFor(cutSelected, rec);
+  const label = cutLabel(rec, review, deliver);
+  const headTag = el("cutHeadTag");
+  if (headTag) {
+    headTag.className = `cut-tag cut-${label.kind}`;
+    headTag.textContent = label.text;
+    headTag.title = deliver.text || "";
+  }
+  const btn = el("cutRightBtn");
+  if (btn) {
+    btn.textContent = cutRightButtonText(right, deliver);
+    btn.classList.toggle("deliver-moving", right && (deliver.kind === "queued" || deliver.kind === "copying" || deliver.kind === "retrying"));
+    btn.classList.toggle("deliver-err", right && deliver.alert);
+    btn.title = deliver.text || (right ? "撤回「已確認」" : "這則剪得對（記進正確率）");
+  }
+  const kv = el("cutDeliverKv");
+  if (kv) {
+    kv.classList.toggle("hidden", !deliver.text);
+    const val = el("cutDeliverVal");
+    if (val) val.textContent = deliver.text || "";
+  }
 }
 
 function renderCutDetail() {
@@ -4389,18 +4503,18 @@ function renderCutDetail() {
           </div>
           <div class="cut-tl-head" id="cutTlHead"><span></span></div>
         </div>
-        <div class="cut-hint">↑↓ 跳切點　← → 一格　Shift＋← → 一秒　I／O 設起點／終點　空白 播放　滾輪 左右移　Ctrl＋滾輪 縮放（縮到底再滾自動擴大範圍）</div>
+        <div class="cut-hint">↑↓ 跳切點　← → 一格　Shift＋← → 一秒　I／O 設起訖　空白 播放　滾輪 左右移　Ctrl＋滾輪 縮放／擴大範圍</div>
       </div>`
     : "";
   box.innerHTML = `
     <div class="cut-head">
       <h3>${escapeHtml(cutSelected)}</h3>
-      <span class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
+      <span id="cutHeadTag" class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
     </div>
     ${cutEdit ? editor : video}
     <div class="cut-actions">
       <button id="cutRightBtn" class="${right ? "" : "primary"}" ${rec.status === "已剪輯" ? "" : "disabled"}
-        title="${right ? "撤回「已確認」" : "這則剪得對（記進正確率）"}">${right ? "✓ 已確認（撤回）" : "✓ 確認沒問題"}</button>
+        title="${right ? "撤回「已確認」" : "這則剪得對（記進正確率）"}">${escapeHtml(cutRightButtonText(right, cutDeliverFor(cutSelected, rec)))}</button>
       ${cutEdit ? `<button id="cutRecutBtn" title="用時間軸上的起訖重新輸出影片（舊成品搬到 舊版\\）">▶ 重新輸出影片</button>
       <button id="cutUndoBtn" title="起訖回到目前成品的位置">↺ 還原起訖</button>
       <button id="cutWidenBtn" title="時間軸前後各多 30 秒（起點錯很多時用）">↔ 擴大範圍</button>
@@ -4420,12 +4534,14 @@ function renderCutDetail() {
       ${kv("2B 帶子", rec.tape_file)}
       ${kv("片尾檢查", rec.check)}
       ${kv("人工確認", review ? `${review.verdict}（${review.by || "?"} ${String(review.at || "").slice(11, 16)}）` : "")}
+      <div id="cutDeliverKv" class="cut-kv hidden"><small>上傳搬移</small><span id="cutDeliverVal"></span></div>
       ${kv("成品", rec.output)}
     </div>
     ${notes.length ? `<ul class="cut-notes">${notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>` : ""}`;
   el("cutRightBtn").addEventListener("click", () => cutSaveVerdict(cutSelected, right ? "" : "對"));
   el("cutRevealBtn").addEventListener("click", () => cutReveal(rec.output));
   if (cutEdit) cutWireTimeline(rec);
+  renderCutDeliverUi();
   renderCutRequestNote();
 }
 
