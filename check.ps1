@@ -12,6 +12,7 @@
 #      ＋ logic.test.js、lookup.test.js：有 Node 用 node --check／node --test，沒有就退回 Edge 測試頁
 #   6. 瀏覽器測試頁（Edge／Chrome headless，需要 DOM）：
 #      fake-quill.html（寫入／校正腳本 golden test）、守門員 fake-stale.html 每個 mode
+#   7. 剪輯程式（Python）：每個 .py 的語法＋cutter/tests（unittest，全部 mock）
 #
 # 這台電腦預設的 gnu 工具鏈編不過，有裝 stable-x86_64-pc-windows-msvc 就用它。
 
@@ -427,6 +428,49 @@ if (-not $browser) {
       $v = [System.Net.WebUtility]::HtmlDecode([regex]::Match($retryDom, '<pre id="verdict">([^<]*)</pre>').Groups[1].Value)
     }
     if ($v -like "PASS*") { Pass "守門員 $file $v" } else { Fail "守門員 ${page}：$v" }
+  }
+}
+
+# ---------------------------------------------------------------- 剪輯程式（Python）
+# 0.4.26 起有 cutter/tests（全部用 mock，不碰錄影、ffmpeg、網路），以前 check 完全沒跑 Python。
+# 找 Python：CHECK_PYTHON → py -3 → PATH 上的 python → %LOCALAPPDATA%\Python\pythoncore-*。
+# 找不到：GitHub Actions（CI=true）直接失敗；本機只提醒，免得沒裝 Python 的電腦整個 check 過不了。
+Step "剪輯程式（Python 語法＋cutter/tests）"
+$py = @()
+if ($env:CHECK_PYTHON) { $py = @($env:CHECK_PYTHON) }
+elseif (Get-Command py -ErrorAction SilentlyContinue) { $py = @((Get-Command py).Source, "-3") }
+elseif (Get-Command python -ErrorAction SilentlyContinue) { $py = @((Get-Command python).Source) }
+else {
+  $found = Get-ChildItem "$env:LOCALAPPDATA\Python\pythoncore-*\python.exe" -ErrorAction SilentlyContinue |
+    Sort-Object FullName -Descending | Select-Object -First 1
+  if ($found) { $py = @($found.FullName) }
+}
+if (-not $py.Count) {
+  if ($env:CI) { Fail "找不到 Python，剪輯程式沒檢查到（CI 一定要跑）" }
+  else { $notes.Add("找不到 Python，這次沒檢查剪輯程式（cutter）。設 CHECK_PYTHON=python.exe 的路徑可以指定") }
+} else {
+  $pyExe = $py[0]; $pyArgs = @($py | Select-Object -Skip 1)
+  $env:PYTHONUTF8 = "1"
+  $env:PYTHONDONTWRITEBYTECODE = "1"
+  # 語法：每個檔都編一次（不寫 .pyc），import 不到的檔測試抓不到，這裡先擋
+  $bad = @()
+  foreach ($f in Get-ChildItem cutter -Recurse -Filter *.py) {
+    $msg = @(& $pyExe @pyArgs -c "import ast,sys; ast.parse(open(sys.argv[1],encoding='utf-8').read(), sys.argv[1])" $f.FullName 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) { $bad += "$($f.FullName.Substring($root.Length + 1))：$($msg | Select-Object -Last 1)" }
+  }
+  if ($bad.Count) { Fail ("Python 語法錯誤：`n  " + ($bad -join "`n  ")) } else { Pass "Python 語法" }
+  Push-Location (Join-Path $root "cutter")
+  try {
+    $out = @(& $pyExe @pyArgs -m unittest discover -s tests 2>&1 | ForEach-Object { "$_" })
+    $exit = $LASTEXITCODE
+  } finally { Pop-Location }
+  $ran = [regex]::Match(($out -join "`n"), '(?m)^Ran (\d+) test')
+  $count = 0; if ($ran.Success) { $count = [int]$ran.Groups[1].Value }
+  if ($exit -ne 0 -or $count -eq 0) {
+    $tail = $out | Where-Object { $_ -match "FAIL|ERROR|Error|assert|Traceback" } | Select-Object -First 30
+    Fail "cutter/tests：exit $exit、跑了 $count 個`n$($tail -join "`n")"
+  } else {
+    Pass "cutter/tests：$count 通過"
   }
 }
 
