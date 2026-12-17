@@ -1,0 +1,153 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>fake room</title>
+<!-- 守門員 2.0.0 房間抽屜、兩步驟搬家（含 Quill Delta 與便條紙）、視覺化留房測試頁：
+     ?mode=drawer    #toolbar 出現「☰ 房間」按鈕，點擊可開關原本隱藏的 .sidebar 抽屜
+     ?mode=migrate   新空房（updates:[], nextCursor:0）自動帶入暫存的 Quill Delta 與便條紙、清除草稿、顯示步驟 2 橫幅
+     ?mode=stay      偵測到 [MOVED:helper4-20261217] 出現視覺化倒數橫幅，按「先留在舊房查看」不跳轉，按「解除搬家通知」清掉標記
+     ?mode=nonempty  目標房已有內容時拒絕覆蓋並顯示警告 -->
+<style>
+  .topbar { display: none; }
+  .sidebar { display: none; }
+</style>
+<header class="topbar">
+  <input id="documentTitle" value="小幫手4號" />
+  <span id="statusText">已同步</span>
+</header>
+<div id="syncStatusBadgeText">已同步</div>
+<aside class="sidebar">
+  <div class="group"><input id="roomInput" /><button id="joinBtn">進入</button></div>
+</aside>
+<div id="toolbar">
+  <button id="saveBtn">儲存</button>
+</div>
+<div id="editor"><div class="ql-editor"></div></div>
+<textarea id="sideNoteInput"></textarea>
+<script>
+  const params = new URLSearchParams(location.search);
+  const mode = params.get("mode") || "drawer";
+  const roomName = params.get("room") || (mode === "migrate" || mode === "nonempty" ? "helper4-20261217" : "helper4-blank-room-20260724");
+  localStorage.setItem("collabWordRoom", roomName);
+  window.__collabGuardTestConfig = {
+    coldBackfill: mode === "migrate",
+    roomMoveCountdownSeconds: 4,
+    backfillTimeoutSeconds: 2,
+  };
+  window.confirm = () => true;
+  window.alert = (m) => { window.__alerts = (window.__alerts || []).concat(m); };
+
+  const editorEl = document.querySelector(".ql-editor");
+  if (mode === "nonempty") editorEl.textContent = "既有重要新聞內容";
+
+  const fakeQuill = {
+    _delta: mode === "nonempty" ? { ops: [{ insert: "既有重要新聞內容\n" }] } : { ops: [] },
+    getContents() { return this._delta; },
+    getText() { return this._delta.ops.map((o) => (typeof o.insert === "string" ? o.insert : "")).join(""); },
+    setContents(delta) {
+      window.__setContentsCalls = (window.__setContentsCalls || 0) + 1;
+      this._delta = delta;
+      editorEl.textContent = this.getText();
+    },
+    setText(text) {
+      this._delta = { ops: [{ insert: text }] };
+      editorEl.textContent = text;
+    },
+  };
+  window.Quill = { find: (node) => (node && node.id === "editor" ? fakeQuill : null) };
+
+  window.__sideNoteInputEvents = 0;
+  document.getElementById("sideNoteInput").addEventListener("input", () => {
+    window.__sideNoteInputEvents += 1;
+  });
+
+  if (mode === "migrate" || mode === "nonempty") {
+    sessionStorage.setItem(
+      "collabGuardMigrateDraft",
+      JSON.stringify({
+        fromRoom: "helper4-blank-room-20260724",
+        toRoom: roomName,
+        delta: { ops: [{ insert: "18:00 搬家測試標題\n", attributes: { header: 2 } }, { insert: "搬家測試內文\n" }] },
+        plainText: "18:00 搬家測試標題\n搬家測試內文\n",
+        sideNote: "便條紙備忘內容",
+        createdAt: Date.now(),
+      }),
+    );
+  }
+  if (mode === "stay") {
+    document.getElementById("documentTitle").value = "小幫手4號 [MOVED:helper4-20261217]";
+    document.title = "小幫手4號 [MOVED:helper4-20261217]";
+    window.__titleInputEvents = 0;
+    document.getElementById("documentTitle").addEventListener("input", () => {
+      window.__titleInputEvents += 1;
+    });
+  }
+
+  window.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("/api/sync")) {
+      // 模擬全新空白房間回應：updates 空、nextCursor=0、snapshotCursor=0
+      return new Response(
+        JSON.stringify({ updates: [], nextCursor: 0, snapshotCursor: 0, hasMore: false }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 200 });
+  };
+  setInterval(() => {
+    window.fetch(`/api/sync?room=x&after=0`).catch((e) => console.warn(e));
+  }, 500);
+</script>
+<script src="../collab-guard.user.js"></script>
+<pre id="verdict">judging…</pre>
+<script>
+  (function () {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const show = (text) => { document.getElementById("verdict").textContent = text; window.__verdict = text; };
+    (async () => {
+      await wait(1600);
+      const checks = [];
+      if (mode === "drawer") {
+        const btn = document.getElementById("collabGuardDrawerBtn");
+        const sb = document.querySelector(".sidebar");
+        checks.push([!!btn && btn.parentElement.id === "toolbar", "上方工具列出現「☰ 房間」按鈕"]);
+        checks.push([!sb.classList.contains("cg-drawer-open"), "初始側欄收合"]);
+        btn.click();
+        checks.push([sb.classList.contains("cg-drawer-open"), "點漢堡按鈕打開側欄抽屜"]);
+        checks.push([/^helper4-\d{8}/.test(document.getElementById("collabGuardNewRoomInput")?.value || ""), "自動帶入今天建議房名"]);
+        btn.click();
+        checks.push([!sb.classList.contains("cg-drawer-open"), "再點一次收合側欄"]);
+      } else if (mode === "migrate") {
+        await wait(2000);
+        const banner = document.getElementById("collabGuardRoomBanner");
+        checks.push([window.__collabGuard.coldBackfillDone === true, "全新空白房間開頁補讀正常完成"]);
+        checks.push([window.__setContentsCalls === 1, `自動帶入 Quill Delta 一次（實際 ${window.__setContentsCalls}）`]);
+        checks.push([fakeQuill.getText().includes("18:00 搬家測試標題"), "新房已寫入搬家全文"]);
+        checks.push([document.getElementById("sideNoteInput").value === "便條紙備忘內容", "右側便條紙一併帶入"]);
+        checks.push([window.__sideNoteInputEvents >= 1, "便條紙觸發 input 事件同步"]);
+        checks.push([sessionStorage.getItem("collabGuardMigrateDraft") === null, "草稿帶入後立即清除不重複貼"]);
+        checks.push([!!banner && /步驟 2/.test(banner.textContent), "顯示步驟 2 確認通知橫幅"]);
+      } else if (mode === "stay") {
+        const banner = document.getElementById("collabGuardRoomBanner");
+        const stayBtn = [...(banner?.querySelectorAll("button") || [])].find((b) => /先留在舊房查看/.test(b.textContent));
+        checks.push([!!stayBtn, "偵測到搬家標記時出現視覺化倒數與「先留在舊房查看」按鈕"]);
+        if (stayBtn) stayBtn.click();
+        await wait(200);
+        checks.push([sessionStorage.getItem("collabGuardStayRoom") === roomName, "點按鈕後記下留在舊房（不靠 URL 參數）"]);
+        const clearBtn = [...(banner?.querySelectorAll("button") || [])].find((b) => /解除搬家通知/.test(b.textContent));
+        checks.push([!!clearBtn, "留房橫幅提供「解除搬家通知」按鈕"]);
+        if (clearBtn) clearBtn.click();
+        await wait(200);
+        checks.push([document.getElementById("documentTitle").value === "小幫手4號", "解除後清掉 [MOVED:...] 標記"]);
+        checks.push([window.__titleInputEvents >= 1, "解除後觸發 input 事件同步"]);
+      } else if (mode === "nonempty") {
+        await wait(1500);
+        const banner = document.getElementById("collabGuardRoomBanner");
+        checks.push([!window.__setContentsCalls, "已有內容的目標房絕不覆蓋"]);
+        checks.push([fakeQuill.getText().includes("既有重要新聞內容"), "原本內容完好保留"]);
+        checks.push([!!banner && /已經有內容/.test(banner.textContent), "顯示不覆蓋警告橫幅"]);
+      }
+      const bad = checks.filter(([ok]) => !ok).map(([, what]) => what);
+      show(bad.length ? `FAIL ${mode}：${bad.join("、")}` : `PASS ${mode}`);
+    })().catch((e) => show(`FAIL ${mode}：例外 ${e}`));
+  })();
+</script>

@@ -23,6 +23,54 @@ const COLLAB_WINDOW_LABEL: &str = "collab";
 /// 每個協作操作的流水號，用來確認回覆屬於哪一次請求。
 static NEXT_COLLAB_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const COLLAB_URL: &str = "https://small-helper-4-20260724.ebclan1.chatgpt.site/helper4";
+const DEFAULT_COLLAB_ROOM: &str = "helper4-blank-room-20260724";
+
+/// 正規化小幫手房間名稱（跟小幫手前端 normalizeRoom 規則一致：空白轉 `-`，僅保留英數字／底線／`-`／中文）。
+fn normalize_collab_room(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+            continue;
+        }
+        let ok = ch.is_ascii_alphanumeric()
+            || ch == '_'
+            || ch == '-'
+            || ('\u{4e00}'..='\u{9fa5}').contains(&ch);
+        if ok {
+            out.push(ch);
+            prev_dash = ch == '-';
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// 依設定的房間名稱組出小幫手網址；一律帶 `?room=` 明確指定房間，避免視窗殘留的
+/// `localStorage.collabWordRoom` 在切回預設房間時把頁面拉回舊房。
+fn build_collab_url(room: &str) -> Result<tauri::Url, String> {
+    let mut url = tauri::Url::parse(COLLAB_URL).map_err(|e| e.to_string())?;
+    let norm = normalize_collab_room(room);
+    let effective = if norm.is_empty() { DEFAULT_COLLAB_ROOM } else { norm.as_str() };
+    url.query_pairs_mut().append_pair("room", effective);
+    Ok(url)
+}
+
+fn collab_url_room(url: &tauri::Url) -> String {
+    let raw = url
+        .query_pairs()
+        .find(|(k, _)| k == "room")
+        .map(|(_, v)| normalize_collab_room(&v))
+        .unwrap_or_default();
+    if raw == DEFAULT_COLLAB_ROOM {
+        String::new()
+    } else {
+        raw
+    }
+}
 
 /// 拿鎖，而且不怕「毒化」。
 ///
@@ -1453,9 +1501,33 @@ struct CompareDto {
 }
 
 #[tauri::command]
-async fn open_collab_window(window: tauri::Window, app: tauri::AppHandle) -> Result<bool, String> {
+async fn open_collab_window(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
     require_main_window(&window)?;
+    let configured_room = lock_or_recover(&state.config).inews.collab_room.clone();
+    let target_url = build_collab_url(&configured_room)?;
+    let target_room = collab_url_room(&target_url);
     if let Some(w) = app.get_webview_window(COLLAB_WINDOW_LABEL) {
+        let current_room = w.url().ok().map(|u| collab_url_room(&u)).unwrap_or_default();
+        if current_room != target_room {
+            if let Some(dir) = inews_log_dir() {
+                let display = if target_room.is_empty() { DEFAULT_COLLAB_ROOM } else { target_room.as_str() };
+                inews::append_log(&dir, &format!("[協作] 協作視窗切換房間 → {display}"));
+            }
+            let persist_js = if target_room.is_empty() {
+                "try { localStorage.removeItem('collabWordRoom'); } catch (e) { console.warn(e); }".to_string()
+            } else {
+                format!(
+                    "try {{ localStorage.setItem('collabWordRoom', {}); }} catch (e) {{ console.warn(e); }}",
+                    serde_json::to_string(&target_room).unwrap_or_else(|_| "\"\"".into())
+                )
+            };
+            let _ = w.eval(&persist_js);
+            w.navigate(target_url).map_err(|e| e.to_string())?;
+        }
         w.show().map_err(|e| e.to_string())?;
         w.set_focus().map_err(|e| e.to_string())?;
         return Ok(false);
@@ -1463,14 +1535,18 @@ async fn open_collab_window(window: tauri::Window, app: tauri::AppHandle) -> Res
     *lock_or_recover(&app.state::<AppState>().collab_page) =
         CollabPage { opened_at: Some(std::time::Instant::now()), ..Default::default() };
     if let Some(dir) = inews_log_dir() {
+        let display = if target_room.is_empty() { DEFAULT_COLLAB_ROOM } else { target_room.as_str() };
         inews::append_log(
             &dir,
-            &format!("[協作] 開啟協作工具視窗（WebView2 {}，App {}）", webview_version_text(), app.package_info().version),
+            &format!(
+                "[協作] 開啟協作工具視窗（房間 {display}，WebView2 {}，App {}）",
+                webview_version_text(),
+                app.package_info().version
+            ),
         );
     }
-    let url = tauri::Url::parse(COLLAB_URL).map_err(|e| e.to_string())?;
     let reset_file = collab_cache_reset_file().filter(|f| f.exists());
-    let mut builder = tauri::WebviewWindowBuilder::new(&app, COLLAB_WINDOW_LABEL, tauri::WebviewUrl::External(url));
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, COLLAB_WINDOW_LABEL, tauri::WebviewUrl::External(target_url));
     if let Some(f) = &reset_file {
         builder = builder.initialization_script(COLLAB_CLEAR_CACHE_SCRIPT);
         let why = std::fs::read_to_string(f).unwrap_or_default();
@@ -1620,7 +1696,9 @@ async fn collab_reset_cache(
 
 /// 守門員在 App 協作視窗裡的設定（v0.3.32，守門員 1.4.0）：專用視窗縮小時也補讀 ——
 /// 「背景分頁不補」是為了 Chrome 節流的分頁，App 的協作視窗縮小了照樣要給 App 讀。
-const COLLAB_GUARD_CONFIG_SCRIPT: &str = "window.__collabGuardConfig = { backfillWhenHidden: true };";
+/// 2.0.0：autoFollowRoomMove 讓 App 協作視窗收到舊房 [MOVED:新房名] 通知時自動跟隨切換。
+const COLLAB_GUARD_CONFIG_SCRIPT: &str =
+    "window.__collabGuardConfig = { backfillWhenHidden: true, autoFollowRoomMove: true };";
 
 /// 協作視窗裡記下使用者最後一次操作的時間（v0.3.15，操作中暫停用）。
 const COLLAB_ACTIVITY_SCRIPT: &str = r#"
@@ -1641,7 +1719,10 @@ const COLLAB_IDLE_SCRIPT: &str = r#"
   var out = String(secs);
   var g = window.__collabGuard;
   // 守門員 1.6.0：最後一次看到「已同步」、最後一次推送成功的時間（毫秒），給「被刪除不重寫」判斷。
-  if (g && (g.syncedAt || g.pushedAt)) out += ',' + (g.syncedAt || 0) + ',' + (g.pushedAt || 0);
+  // 守門員 2.0.0：第 4 欄帶目前房間名稱，讓 App 在協作視窗跟隨搬家時同步更新設定。
+  if (g && (g.syncedAt || g.pushedAt || g.room)) {
+    out += ',' + (g.syncedAt || 0) + ',' + (g.pushedAt || 0) + ',' + (g.room || '');
+  }
   if (g && g.autoReload) {
     out += '|' + JSON.stringify(g.autoReload);
     g.autoReload = null;
@@ -1661,10 +1742,11 @@ struct CollabIdle {
     idle: Option<u64>,
     synced_at: Option<u64>,
     pushed_at: Option<u64>,
+    room: Option<String>,
 }
 
-/// `COLLAB_IDLE_SCRIPT` 的回覆：`秒數[,已同步時間,推送時間]`，後面可能接 `|守門員自動重整紀錄(JSON)`
-/// （v0.3.42 起有自動重整紀錄，1.6.0 起有兩個時間）。
+/// `COLLAB_IDLE_SCRIPT` 的回覆：`秒數[,已同步時間,推送時間[,房間名稱]]`，後面可能接 `|守門員自動重整紀錄(JSON)`
+/// （v0.3.42 起有自動重整紀錄，1.6.0 起有兩個時間，2.0.0 起有房間名稱）。
 fn split_idle_reply(text: &str) -> (CollabIdle, Option<String>) {
     let text = text.trim();
     let (head, report) = match text.split_once('|') {
@@ -1676,7 +1758,11 @@ fn split_idle_reply(text: &str) -> (CollabIdle, Option<String>) {
     let time = |s: Option<&str>| s.and_then(|s| s.parse::<u64>().ok()).filter(|&t| t > 0);
     let synced_at = time(parts.next());
     let pushed_at = time(parts.next());
-    (CollabIdle { idle, synced_at, pushed_at }, report)
+    let room = parts
+        .next()
+        .map(normalize_collab_room)
+        .filter(|s| !s.is_empty());
+    (CollabIdle { idle, synced_at, pushed_at, room }, report)
 }
 
 /// 守門員卡在「待同步」自動重整的那一行決策紀錄（v0.3.42）。11/20 App 寫進去的稿別人看不到，
@@ -1710,13 +1796,30 @@ mod idle_reply_tests {
     }
 
     #[test]
+    fn idle_reply_and_collab_url_handle_room_names() {
+        let (st, _) = split_idle_reply("12,1000,2000,helper4-20261217");
+        assert_eq!(st.idle, Some(12));
+        assert_eq!(st.synced_at, Some(1000));
+        assert_eq!(st.pushed_at, Some(2000));
+        assert_eq!(st.room.as_deref(), Some("helper4-20261217"));
+
+        assert_eq!(normalize_collab_room(" helper4 2026/12/17 "), "helper4-20261217");
+        let u_def = build_collab_url("").unwrap();
+        assert_eq!(u_def.as_str(), format!("{COLLAB_URL}?room={DEFAULT_COLLAB_ROOM}"));
+        assert_eq!(collab_url_room(&u_def), "");
+        assert_eq!(build_collab_url(DEFAULT_COLLAB_ROOM).unwrap().as_str(), u_def.as_str());
+        let u = build_collab_url("helper4-20261217").unwrap();
+        assert_eq!(collab_url_room(&u), "helper4-20261217");
+    }
+
+    #[test]
     fn the_idle_reply_carries_the_guard_sync_times() {
         // 守門員 1.6.0：秒數後面接「已同步時間,推送時間」，可能再接自動重整紀錄。
         let (idle, report) = split_idle_reply("7,1795000001000,1795000000500");
-        assert_eq!(idle, CollabIdle { idle: Some(7), synced_at: Some(1795000001000), pushed_at: Some(1795000000500) });
+        assert_eq!(idle, CollabIdle { idle: Some(7), synced_at: Some(1795000001000), pushed_at: Some(1795000000500), room: None });
         assert_eq!(report, None);
         let (idle, report) = split_idle_reply(r#"3,1795000001000,0|{"status":"待同步 1 筆"}"#);
-        assert_eq!(idle, CollabIdle { idle: Some(3), synced_at: Some(1795000001000), pushed_at: None });
+        assert_eq!(idle, CollabIdle { idle: Some(3), synced_at: Some(1795000001000), pushed_at: None, room: None });
         assert!(report.unwrap().contains("待同步"));
     }
 }

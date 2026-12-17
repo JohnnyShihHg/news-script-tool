@@ -2850,3 +2850,21 @@ test("otherWrittenEntries：排除較早節次重播（docInShow: false）與暫
   const entries = L.otherWrittenEntries(items, new Set(), new Set(), slugOf);
   assert.deepEqual(entries.map((e) => e.showKey), ["1500|合成當節新稿1500"]);
 });
+
+test("協作房間工具函式：正規化、顯示標籤、建議房名、跟隨搬家同步判斷", () => {
+  assert.equal(L.normalizeCollabRoom("  helper4 2026/12/17  "), "helper4-20261217");
+  assert.equal(L.normalizeCollabRoom("中文房名 01"), "中文房名-01");
+  assert.equal(L.collabRoomLabel(""), "預設");
+  assert.equal(L.collabRoomLabel(L.DEFAULT_COLLAB_ROOM), "預設");
+  assert.equal(L.collabRoomLabel("helper4-20261217"), "helper4-20261217");
+
+  const d = new Date(2026, 11, 17, 16, 0, 0);
+  assert.equal(L.suggestCollabRoom("", d), "helper4-20261217");
+  assert.equal(L.suggestCollabRoom("helper4-20261217", d), "helper4-20261217-2");
+  assert.equal(L.suggestCollabRoom("helper4-20261217-2", d), "helper4-20261217-3");
+
+  assert.equal(L.syncObservedCollabRoom("", L.DEFAULT_COLLAB_ROOM), null, "預設房對預設房不重寫");
+  assert.equal(L.syncObservedCollabRoom("", "helper4-20261217"), "helper4-20261217", "跟隨搬家到新房時同步");
+  assert.equal(L.syncObservedCollabRoom("helper4-20261217", "helper4-20261217"), null, "相同房間不重複寫");
+  assert.equal(L.syncObservedCollabRoom("helper4-20261217", L.DEFAULT_COLLAB_ROOM), "", "搬回預設房清成空字串");
+});

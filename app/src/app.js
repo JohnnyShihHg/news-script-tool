@@ -4,6 +4,11 @@ const { listen } = window.__TAURI__.event;
 // this file keeps only wiring, rendering and IPC. See app/tests/logic.test.js.
 const {
   statusBarView,
+  DEFAULT_COLLAB_ROOM,
+  normalizeCollabRoom,
+  collabRoomLabel,
+  suggestCollabRoom,
+  syncObservedCollabRoom,
   itemFromDto,
   sortByTime,
   rundownRows,
@@ -1039,6 +1044,26 @@ document.addEventListener("click", (e) => {
   });
 });
 el("openCollabBtn").addEventListener("click", () => openCollab());
+el("collabRoomMenu").addEventListener("toggle", () => {
+  if (!el("collabRoomMenu").open) return;
+  el("collabRoomInput").value = inewsCfg.collab_room;
+});
+el("collabRoomTodayBtn").addEventListener("click", () => {
+  el("collabRoomInput").value = suggestCollabRoom(inewsCfg.collab_room);
+});
+el("collabRoomDefaultBtn").addEventListener("click", async () => {
+  el("collabRoomInput").value = "";
+  await applyCollabRoomChange("", true);
+});
+el("collabRoomApplyBtn").addEventListener("click", async () => {
+  await applyCollabRoomChange(el("collabRoomInput").value, true);
+});
+el("collabRoomInput").addEventListener("keydown", async (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    await applyCollabRoomChange(el("collabRoomInput").value, true);
+  }
+});
 el("compareBtn").addEventListener("click", compareWithCollabDoc);
 el("writeBackBtn").addEventListener("click", writeBackToCollab);
 
@@ -1136,6 +1161,7 @@ let inewsCfg = {
   observe_only: false,
   divider_format: "==== {hh} ====",
   divider_position: "after",
+  collab_room: "",
 };
 /** 自動剪輯運作中、但「自動刷新」開關關閉時，由剪輯自動帶起的僅比對模式是否啟動中。 */
 let cutObserveActive = false;
@@ -1376,8 +1402,45 @@ let inewsBusy = false;
 /** Keyword runs that hit the per-minute cap (or left entries over) wait this long. */
 let keywordCooldownUntil = 0;
 
+function renderCollabRoomUi() {
+  const lbl = el("collabRoomLabel");
+  if (lbl) lbl.textContent = collabRoomLabel(inewsCfg.collab_room);
+  const sum = el("collabRoomSummary");
+  if (sum) {
+    const shown = normalizeCollabRoom(inewsCfg.collab_room) || DEFAULT_COLLAB_ROOM;
+    sum.title = `目前協作工具房間：${shown}（點此切換）`;
+  }
+}
+
+let collabRoomSaving = false;
+/** 手動從 App 切換房間後 15 秒內不接受舊頁面回報的房名覆蓋，避免導頁中競態彈回舊房。 */
+let collabRoomChangedAt = 0;
+async function applyCollabRoomChange(rawRoom, openAfter) {
+  if (collabRoomSaving) return;
+  collabRoomSaving = true;
+  try {
+    const norm = normalizeCollabRoom(rawRoom);
+    const nextVal = norm === DEFAULT_COLLAB_ROOM ? "" : norm;
+    const cfg = await invoke("get_config");
+    cfg.inews.collab_room = nextVal;
+    await invoke("save_config", { config: cfg });
+    collabRoomChangedAt = Date.now();
+    applyInewsConfig(cfg);
+    el("collabRoomMenu").open = false;
+    const display = nextVal || DEFAULT_COLLAB_ROOM;
+    logDecision(`[協作] 設定協作工具房間 → ${display}`);
+    inewsStatus(`已切換協作工具房間為「${collabRoomLabel(nextVal)}」（${display}）。`);
+    if (openAfter) await openCollab();
+  } catch (err) {
+    inewsStatus(`⚠ 切換協作房間失敗：${err}`, "error");
+  } finally {
+    collabRoomSaving = false;
+  }
+}
+
 function applyInewsConfig(config) {
   inewsCfg = { ...inewsCfg, ...(config.inews ?? {}) };
+  renderCollabRoomUi();
   keywordCsvLine = config.output?.keyword_csv_line !== false;
   if (Number.isFinite(config.output?.keyword_count) && config.output.keyword_count >= 1) {
     keywordCount = Math.floor(config.output.keyword_count);
@@ -1614,6 +1677,24 @@ async function operatingPause() {
   try {
     const r = await invoke("collab_idle_seconds");
     if (r?.syncedAt || r?.pushedAt) guardSync = { syncedAt: r.syncedAt ?? 0, pushedAt: r.pushedAt ?? 0 };
+    const syncedRoom =
+      Date.now() - collabRoomChangedAt > 15_000
+        ? syncObservedCollabRoom(inewsCfg.collab_room, r?.room)
+        : null;
+    if (syncedRoom !== null && !collabRoomSaving) {
+      collabRoomSaving = true;
+      try {
+        const cfg = await invoke("get_config");
+        cfg.inews.collab_room = syncedRoom;
+        await invoke("save_config", { config: cfg });
+        applyInewsConfig(cfg);
+        logDecision(`[協作] 偵測到協作視窗已跟隨搬家至「${r.room}」，已同步更新房間設定`);
+      } catch (syncErr) {
+        logDecision(`[協作] 同步更新房間設定失敗：${syncErr}`);
+      } finally {
+        collabRoomSaving = false;
+      }
+    }
     if (!busy) busy = r?.idle != null && r.idle * 1000 < PAUSE_IDLE_MS;
   } catch (err) {
     // 問不到協作視窗就當作沒在操作（跟以前一樣）。
@@ -2946,6 +3027,8 @@ ${sec("sources", "帳號與來源", `
 ${sec("write", "寫入與比對", `
             ${check("inews.auto_write", s.auto_write, "全自動寫入協作文件（不勾＝等你按「確認寫入」）")}
             ${check("inews.observe_only", s.observe_only, "僅刷新比對、不寫入（別台寫入、本機剪輯用：只抓 iNEWS 並比對記 [別台寫入]，不寫入、不校正時間、不產生關鍵字）")}
+            ${text("協作工具房間名稱（留空＝預設房間）", "inews.collab_room", s.collab_room)}
+            <div class="muted">也可以直接從文稿上方「房間 ▾」快速切換；小幫手發起全員搬家後 App 會自動跟隨並更新這裡。</div>
             ${check("inews.auto_date_header", s.auto_date_header, "沒有今天的日期分隔線時自動補上")}
             ${check("inews.cross_day_title_match", s.cross_day_title_match,"前一天 slug＋標題相同、有處理標記才算重播")}
             ${check("inews.include_floated", s.include_floated, "也匯入 float 列")}
@@ -3381,8 +3464,14 @@ async function openSettings() {
       const newFolder = updated.import?.default_folder ?? "";
       applyEveningConfig(updated);
       applyCutConfig(updated);
+      const prevCollabRoom = normalizeCollabRoom(inewsCfg.collab_room);
       // 新的間隔、寫入模式、分隔線馬上生效，不用重開自動刷新。
       applyInewsConfig(updated);
+      if (normalizeCollabRoom(inewsCfg.collab_room) !== prevCollabRoom) {
+        collabRoomChangedAt = Date.now();
+        logDecision(`[協作] 設定變更協作房間 → ${normalizeCollabRoom(inewsCfg.collab_room) || DEFAULT_COLLAB_ROOM}`);
+        await openCollab();
+      }
       await syncInewsRefreshLoop("設定已更新");
       if (!currentFolder && newFolder) await importFolder(newFolder);
       else if (newFolder !== currentFolder) setCurrentFolder(newFolder);

@@ -50,6 +50,19 @@
         <button id="genAllKeywordsBtn" disabled>產生關鍵字</button>
         <button id="rundownSearchBtn" title="搜尋今天 App 讀過的 rundown slug（唯讀）">搜尋 rundown</button>
         <button id="openCollabBtn">開啟協作工具</button>
+        <details id="collabRoomMenu" class="more collab-room-menu">
+          <summary id="collabRoomSummary" title="設定或切換協作工具（小幫手）的房間">房間：<span id="collabRoomLabel">預設</span> ▾</summary>
+          <div class="menu collab-room-pop">
+            <span class="menu-head">協作工具（小幫手）房間</span>
+            <input type="text" id="collabRoomInput" class="collab-room-input" placeholder="留空＝預設房間" autocomplete="off" />
+            <div class="collab-room-actions">
+              <button type="button" id="collabRoomTodayBtn">填入今天</button>
+              <button type="button" id="collabRoomDefaultBtn">恢復預設</button>
+              <button type="button" id="collabRoomApplyBtn" class="primary">套用並切換</button>
+            </div>
+            <div class="collab-room-hint">小幫手搬家通知全員後，App 也會自動跟隨並同步更新這個設定。</div>
+          </div>
+        </details>
         <span class="toolbar-sep"></span>
         <section id="summary" class="summary hidden">
           <button class="stat stat-all" data-filter="all">全部</button>

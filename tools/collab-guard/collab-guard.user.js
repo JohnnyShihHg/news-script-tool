@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      1.9.1
-// @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去。只讀不改文件內容。
+// @version      2.0.0
+// @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
 // @run-at       document-idle
@@ -24,6 +24,9 @@
 // 限流一個會閃的渲染函式、把被程式拉走的捲動位置拉回來。
 (function () {
   "use strict";
+
+  // 2.0.0：背景通知舊房用的隱藏 iframe 跑乾淨的原頁面，不載入守門員介面與自動跳轉。
+  if (window.self !== window.top && window.name === "collabGuardNotifyFrame") return;
 
   const CONFIG = {
     pushEverySeconds: 10,      // 多久補送一次
@@ -57,6 +60,9 @@
     compactLineButtons: true,  // 行動作按鈕縮小，比較容易塞進左邊空白不蓋到文字
     keepLineButtonsOffText: true, // 行動作列蓋到文字時往左挪開
     fixOutlineCollapse: true,  // 修他「文件分頁」漢堡收合後寬度沒縮的 bug
+    enableRoomTools: true,     // 上方工具列放「☰ 房間」按鈕打開隱藏側欄，並提供兩步驟搬家與跟隨跳轉（2.0.0）
+    roomMoveCountdownSeconds: 5, // 偵測到房間搬家通知時，Chrome 端倒數幾秒後自動跳轉（期間可按「先留在舊房查看」）
+    autoFollowRoomMove: false, // App 協作視窗設 true：無人看守時偵測到搬家通知直接跟隨跳轉（沒在寫入、沒待同步才跳）
   };
   // 測試頁用：在載入腳本前設定 window.__collabGuardTestConfig 就能把秒數調短。
   if (window.__collabGuardTestConfig) Object.assign(CONFIG, window.__collabGuardTestConfig);
@@ -67,7 +73,58 @@
   // 1.6.0：syncedAt＝最後一次看到頁面寫「已同步」（而且沒有收不到別人內容）的時間，
   // pushedAt＝最後一次推送成功的時間（毫秒）。App 用來判斷自己寫的稿有沒有真的推上伺服器：
   // 推上去之後才從文件消失的，是有人刪掉的，不再自動重寫（使用者 11/28 決定）。
-  const publicState = { version: "1.9.1", coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const DEFAULT_COLLAB_ROOM = "helper4-blank-room-20260724";
+  const MOVED_TAG_RE = /\[MOVED:([^\]]+)\]/;
+  const MIGRATE_DRAFT_KEY = "collabGuardMigrateDraft";
+  const PENDING_NOTIFY_KEY = "collabGuardPendingNotify";
+  const BOUNCE_NOTIFY_KEY = "collabGuardBounceNotify";
+  const STAY_ROOM_KEY = "collabGuardStayRoom";
+  const LAST_MIGRATION_KEY = "collabGuardLastMigration";
+
+  function normalizeRoomName(value) {
+    return String(value || "")
+      .trim()
+      .replace(/\s+/g, "-")
+      .replace(/[^\w\u4e00-\u9fa5-]/g, "");
+  }
+
+  function getCurrentRoom() {
+    let fromUrl = "";
+    try {
+      fromUrl = new URLSearchParams(location.search).get("room") || "";
+    } catch (e) {
+      /* 測試頁或特殊網址取不到 search 參數時退回 localStorage */
+    }
+    let fromStorage = "";
+    try {
+      fromStorage = localStorage.getItem("collabWordRoom") || "";
+    } catch (e) {
+      /* 儲存被封鎖時退回預設房名 */
+    }
+    return normalizeRoomName(fromUrl || fromStorage) || DEFAULT_COLLAB_ROOM;
+  }
+
+  function buildRoomUrl(room) {
+    const url = new URL(location.href);
+    url.searchParams.set("room", room);
+    return url.toString();
+  }
+
+  function suggestNextRoom(currentRoom) {
+    const d = new Date();
+    const ymd =
+      `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+    const base = `helper4-${ymd}`;
+    if (currentRoom !== base) {
+      const m = currentRoom.match(new RegExp(`^${base}-(\\d+)$`));
+      if (m) return `${base}-${Number(m[1]) + 1}`;
+      return base;
+    }
+    return `${base}-2`;
+  }
+
+  const currentRoom = getCurrentRoom();
+  const publicState = { version: "2.0.0", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -726,7 +783,14 @@
 
   function noteIncoming(payload, url, turn) {
     if (turn) {
-      const ok = Array.isArray(payload?.updates) && payload.updates.length > 0;
+      // 2.0.0：全新空白房間的伺服器回應是 updates:[], nextCursor:0, snapshotCursor:0，不算失敗。
+      const emptyNewRoom =
+        Array.isArray(payload?.updates) &&
+        payload.updates.length === 0 &&
+        Number(payload?.nextCursor || 0) === 0 &&
+        Number(payload?.snapshotCursor || 0) === 0 &&
+        !payload?.hasMore;
+      const ok = (Array.isArray(payload?.updates) && payload.updates.length > 0) || emptyNewRoom;
       if (ok && payload?.hasMore) {
         // 補讀結果分頁回傳中（hasMore: true）：等最後一頁回來才算完成，避免提早亮 coldBackfillDone。
         backfill.drainingTurn = turn;
@@ -1468,12 +1532,694 @@
     tick();
   }
 
+  // ---- 9. 房間抽屜、兩步驟搬家（含全文與便條紙）與視覺化跟隨跳轉（2.0.0）--------
+  //
+  // 小幫手原本用 CSS `display: none` 藏起 `.sidebar`（房間／線上成員／備份／同步紀錄）與
+  // `.topbar`（標題／分享連結），且舊房累積數十萬個 Yjs 墓碑會拖慢全部電腦。
+  // 這裡提供完全視覺化、免碰網址的操作：
+  //  1. 上方編輯工具列 `#toolbar` 尾端加一顆「☰ 房間」按鈕，點開浮動抽屜顯示原側欄＋搬家工具；
+  //  2. 步驟 1（搬去新房）：抓 Quill 完整 Delta（含格式、0 墓碑）＋右側便條紙存進 sessionStorage，
+  //     切到新房確認空房且已同步後自動帶入，並顯示「步驟 2」頂部確認橫幅；
+  //  3. 步驟 2（通知舊房全員）：使用者確認新房無誤後按下，背景開同源隱藏 iframe（失敗可改直接往返）
+  //     把舊房隱藏標題 `#documentTitle` 標上 `[MOVED:新房名]` 透過 Yjs 廣播給所有在線與後來進房的人；
+  //  4. 視覺化跳轉／留房：Chrome 端出現 5 秒倒數橫幅＋「先留在舊房查看」按鈕（記在 sessionStorage，
+  //     完全不用在網址打參數）；App 協作視窗（autoFollowRoomMove）在空閒且已同步時自動跟隨。
+
+  function readSessionJson(key) {
+    try {
+      const raw = sessionStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      console.warn("[守門員] 讀不到暫存資料", key, e);
+      return null;
+    }
+  }
+
+  function writeSessionJson(key, val) {
+    try {
+      if (val === null) sessionStorage.removeItem(key);
+      else sessionStorage.setItem(key, JSON.stringify(val));
+      return true;
+    } catch (e) {
+      console.warn("[守門員] 存不進暫存資料", key, e);
+      return false;
+    }
+  }
+
+  function readLastMigration() {
+    try {
+      const raw = localStorage.getItem(LAST_MIGRATION_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      console.warn("[守門員] 讀不到上次搬家紀錄", e);
+      return null;
+    }
+  }
+
+  function writeLastMigration(info) {
+    try {
+      localStorage.setItem(LAST_MIGRATION_KEY, JSON.stringify(info));
+    } catch (e) {
+      console.warn("[守門員] 記不下上次搬家紀錄", e);
+    }
+  }
+
+  function getQuillInstance() {
+    try {
+      if (typeof window.Quill !== "undefined" && typeof window.Quill.find === "function") {
+        const container = document.querySelector("#editor");
+        if (container) {
+          const q = window.Quill.find(container);
+          if (q && typeof q.getContents === "function") return q;
+        }
+      }
+    } catch (e) {
+      console.warn("[守門員] 取不到 Quill 實例", e);
+    }
+    return null;
+  }
+
+  function readMovedTargetFromPage() {
+    const titleInput = document.getElementById("documentTitle");
+    const raw = (titleInput && titleInput.value) || document.title || "";
+    const m = raw.match(MOVED_TAG_RE);
+    if (!m) return "";
+    return normalizeRoomName(m[1]);
+  }
+
+  function stripMovedTag(titleText) {
+    const cleaned = String(titleText || "")
+      .replace(/\s*\[MOVED:[^\]]+\]\s*/g, " ")
+      .trim();
+    return cleaned || "小幫手4號";
+  }
+
+  function applyTitleInDoc(doc, win, nextTitle) {
+    const titleEl = doc.getElementById("documentTitle");
+    if (!titleEl) return false;
+    titleEl.value = nextTitle;
+    titleEl.dispatchEvent(new Event("input", { bubbles: true }));
+    try {
+      win.dispatchEvent(new Event("pagehide"));
+    } catch (e) {
+      /* 忽略補送例外，正常防抖仍會推送 */
+    }
+    return true;
+  }
+
+  function isStayingInCurrentRoom() {
+    try {
+      return sessionStorage.getItem(STAY_ROOM_KEY) === currentRoom;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function setStayRoom(room) {
+    try {
+      if (room) sessionStorage.setItem(STAY_ROOM_KEY, room);
+      else sessionStorage.removeItem(STAY_ROOM_KEY);
+    } catch (e) {
+      console.warn("[守門員] 記不下留房選擇", e);
+    }
+  }
+
+  function goToRoom(room, opts = {}) {
+    if (opts.stay) setStayRoom(room);
+    else setStayRoom("");
+    if (opts.persist !== false) {
+      try {
+        localStorage.setItem("collabWordRoom", room);
+      } catch (e) {
+        console.warn("[守門員] 寫不進 collabWordRoom", e);
+      }
+    }
+    const targetUrl = buildRoomUrl(room);
+    if (opts.replace) location.replace(targetUrl);
+    else location.href = targetUrl;
+  }
+
+  let roomBannerEl = null;
+  function ensureRoomBanner() {
+    if (roomBannerEl && roomBannerEl.isConnected) return roomBannerEl;
+    roomBannerEl = document.createElement("div");
+    roomBannerEl.id = "collabGuardRoomBanner";
+    roomBannerEl.className = "cg-banner hidden";
+    document.body.appendChild(roomBannerEl);
+    return roomBannerEl;
+  }
+
+  function hideRoomBanner() {
+    if (roomBannerEl) {
+      roomBannerEl.classList.add("hidden");
+      roomBannerEl.textContent = "";
+    }
+  }
+
+  function showRoomBanner(tone, text, buttons = []) {
+    const bar = ensureRoomBanner();
+    bar.className = `cg-banner cg-banner-${tone}`;
+    bar.textContent = "";
+    const msg = document.createElement("span");
+    msg.className = "cg-banner-msg";
+    msg.textContent = text;
+    bar.appendChild(msg);
+    const actions = document.createElement("span");
+    actions.className = "cg-banner-actions";
+    for (const b of buttons) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `cg-btn ${b.primary ? "cg-btn-primary" : ""}`;
+      btn.textContent = b.label;
+      if (b.disabled) btn.disabled = true;
+      btn.addEventListener("click", b.onClick);
+      actions.appendChild(btn);
+    }
+    bar.appendChild(actions);
+  }
+
+  function notifyOldRoomViaIframe(fromRoom, toRoom, mode) {
+    return new Promise((resolve, reject) => {
+      const frame = document.createElement("iframe");
+      frame.name = "collabGuardNotifyFrame";
+      frame.className = "cg-hidden-frame";
+      frame.src = buildRoomUrl(fromRoom);
+      let settled = false;
+      let wrote = false;
+      let pollId = 0;
+      let timeoutId = 0;
+      const cleanup = () => {
+        clearInterval(pollId);
+        clearTimeout(timeoutId);
+        try {
+          frame.remove();
+        } catch (e) {
+          /* iframe 已移除 */
+        }
+      };
+      const fail = (reason) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(reason));
+      };
+      const succeed = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const readFrameStatus = (doc) => {
+        const a = doc.getElementById("syncStatusBadgeText");
+        const b = doc.getElementById("statusText");
+        return ((a && a.textContent) || (b && b.textContent) || "").trim();
+      };
+      timeoutId = setTimeout(() => fail("背景載入舊房逾時（45 秒）"), 45_000);
+      document.body.appendChild(frame);
+      pollId = setInterval(() => {
+        try {
+          const doc = frame.contentDocument;
+          const win = frame.contentWindow;
+          if (!doc || !win) return;
+          const st = readFrameStatus(doc);
+          const titleEl = doc.getElementById("documentTitle");
+          if (!wrote) {
+            if (!titleEl || !/^已同步/.test(st)) return;
+            const base = stripMovedTag(titleEl.value);
+            const nextTitle = mode === "clear" ? base : `${base} [MOVED:${toRoom}]`;
+            applyTitleInDoc(doc, win, nextTitle);
+            wrote = true;
+            setTimeout(() => {
+              const st2 = readFrameStatus(doc);
+              if (/^已同步/.test(st2)) succeed();
+              else setTimeout(succeed, 2500);
+            }, 1800);
+          }
+        } catch (err) {
+          fail(`無法存取舊房畫面：${err}`);
+        }
+      }, 500);
+    });
+  }
+
+  function startBounceNotify(fromRoom, toRoom, mode) {
+    writeSessionJson(BOUNCE_NOTIFY_KEY, { fromRoom, toRoom, mode, createdAt: Date.now() });
+    goToRoom(fromRoom, { stay: true, persist: false });
+  }
+
+  function clearMoveNoticeInCurrentRoom() {
+    if (!confirm(`確定解除目前房間「${currentRoom}」的全體搬家跳轉通知嗎？`)) return;
+    const titleEl = document.getElementById("documentTitle");
+    if (!titleEl) {
+      alert("找不到此頁面的標題欄位，無法解除通知。");
+      return;
+    }
+    const base = stripMovedTag(titleEl.value);
+    applyTitleInDoc(document, window, base);
+    setStayRoom("");
+    logStaleEvent("已解除此房間的搬家跳轉通知", { room: currentRoom });
+    showRoomBanner("ok", `已解除「${currentRoom}」的搬家跳轉通知。`, [
+      { label: "關閉", onClick: hideRoomBanner },
+    ]);
+  }
+
+  function renderStep2Banner(pending) {
+    showRoomBanner(
+      "step2",
+      `步驟 1 完成：已將全文與便條紙帶入新房間「${pending.toRoom}」。請確認內容無誤且顯示「已同步」後，通知舊房「${pending.fromRoom}」全員切換：`,
+      [
+        {
+          label: "步驟 2：通知舊房全員跳轉過來",
+          primary: true,
+          onClick: async () => {
+            const st = findStatusText();
+            if (/待同步|同步中|連線中|離線|正在載入/.test(st)) {
+              alert(`新房間目前狀態是「${st}」，請等顯示「已同步」再按步驟 2，避免別人先看到空房。`);
+              return;
+            }
+            if (!confirm(`步驟 2：即將在舊房間「${pending.fromRoom}」廣播搬家通知，所有裝有守門員的同事與文稿工具都會自動切換到「${pending.toRoom}」。\n\n確定通知全員嗎？`)) {
+              return;
+            }
+            showRoomBanner("info", `正在背景通知舊房間「${pending.fromRoom}」（約 5～15 秒，請勿關閉分頁）…`, []);
+            try {
+              await notifyOldRoomViaIframe(pending.fromRoom, pending.toRoom, "set");
+              writeSessionJson(PENDING_NOTIFY_KEY, null);
+              logStaleEvent("已完成兩步驟搬家並通知舊房全員", pending);
+              showRoomBanner("ok", `已通知舊房「${pending.fromRoom}」全員自動切換至「${pending.toRoom}」！`, [
+                { label: "關閉", onClick: hideRoomBanner },
+              ]);
+            } catch (err) {
+              console.warn("[守門員] 背景通知舊房失敗", err);
+              showRoomBanner("warn", `背景通知舊房未完成（${err.message}）。可改用直接往返舊房寫入通知：`, [
+                {
+                  label: "直接往返舊房寫入並返回",
+                  primary: true,
+                  onClick: () => startBounceNotify(pending.fromRoom, pending.toRoom, "set"),
+                },
+                { label: "重試背景通知", onClick: () => renderStep2Banner(pending) },
+                { label: "取消", onClick: () => { writeSessionJson(PENDING_NOTIFY_KEY, null); hideRoomBanner(); } },
+              ]);
+            }
+          },
+        },
+        {
+          label: "暫不通知（關閉）",
+          onClick: () => {
+            writeSessionJson(PENDING_NOTIFY_KEY, null);
+            hideRoomBanner();
+          },
+        },
+      ],
+    );
+  }
+
+  function startRoomMigrationStep1(rawTarget) {
+    const targetRoom = normalizeRoomName(rawTarget);
+    if (!targetRoom) {
+      alert("請先輸入新房間名稱（英數字、中文或 -）。");
+      return;
+    }
+    if (targetRoom === currentRoom) {
+      alert(`目前已經在「${currentRoom}」，請輸入不同的新房間名稱。`);
+      return;
+    }
+    const q = getQuillInstance();
+    const editorEl = document.querySelector(".ql-editor");
+    const delta = q ? q.getContents() : null;
+    const plainText = q ? q.getText() : (editorEl ? editorEl.innerText : "");
+    const sideNote = sideNoteValue();
+    const msg =
+      `步驟 1：將把目前房間「${currentRoom}」的完整編輯內容（含格式）與右側便條紙帶往新房間「${targetRoom}」。\n\n` +
+      "此時尚未通知其他同事跳轉，等你到新房間確認內容無誤後，再按「步驟 2」通知全員。\n\n確定前往新房間嗎？";
+    if (!confirm(msg)) return;
+    const ok = writeSessionJson(MIGRATE_DRAFT_KEY, {
+      fromRoom: currentRoom,
+      toRoom: targetRoom,
+      delta,
+      plainText,
+      sideNote,
+      createdAt: Date.now(),
+    });
+    if (!ok) {
+      alert("暫存搬家內容失敗（可能超出瀏覽器暫存空間），請改用手動複製貼上。");
+      return;
+    }
+    goToRoom(targetRoom, { persist: true });
+  }
+
+  function maybeRunBounceNotify() {
+    const task = readSessionJson(BOUNCE_NOTIFY_KEY);
+    if (!task || task.fromRoom !== currentRoom || Date.now() - task.createdAt > 5 * 60_000) return false;
+    showRoomBanner("info", `正在寫入搬家通知至舊房「${currentRoom}」，完成後自動返回「${task.toRoom}」…`, []);
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries += 1;
+      const st = findStatusText();
+      const titleEl = document.getElementById("documentTitle");
+      if (titleEl && /^已同步/.test(st)) {
+        clearInterval(timer);
+        const base = stripMovedTag(titleEl.value);
+        const nextTitle = task.mode === "clear" ? base : `${base} [MOVED:${task.toRoom}]`;
+        applyTitleInDoc(document, window, nextTitle);
+        writeSessionJson(BOUNCE_NOTIFY_KEY, null);
+        writeSessionJson(PENDING_NOTIFY_KEY, null);
+        setTimeout(() => {
+          goToRoom(task.toRoom, { replace: true, persist: true });
+        }, 2000);
+        return;
+      }
+      if (tries > 90) {
+        clearInterval(timer);
+        writeSessionJson(BOUNCE_NOTIFY_KEY, null);
+        showRoomBanner("warn", "寫入舊房通知逾時，請稍後重試。", [
+          { label: "返回新房", primary: true, onClick: () => goToRoom(task.toRoom, { replace: true, persist: true }) },
+        ]);
+      }
+    }, 500);
+    return true;
+  }
+
+  function maybeApplyMigrationDraft() {
+    const draft = readSessionJson(MIGRATE_DRAFT_KEY);
+    if (draft && draft.toRoom === currentRoom && Date.now() - draft.createdAt < 10 * 60_000) {
+      showRoomBanner("info", `步驟 1：正在等新房間「${currentRoom}」同步就緒，準備帶入全文與便條紙…`, []);
+      let tries = 0;
+      const tick = () => {
+        tries += 1;
+        const st = findStatusText();
+        const q = getQuillInstance();
+        const editorEl = document.querySelector(".ql-editor");
+        const ready = /^已同步/.test(st) && (!CONFIG.coldBackfill || publicState.coldBackfillDone) && (q || editorEl);
+        if (ready) {
+          const existingText = q ? q.getText().trim() : (editorEl ? (editorEl.textContent || "").trim() : "");
+          const existingNote = sideNoteValue().trim();
+          writeSessionJson(MIGRATE_DRAFT_KEY, null);
+          if (existingText || existingNote) {
+            showRoomBanner(
+              "warn",
+              `新房間「${currentRoom}」已經有內容，為避免覆蓋未自動帶入（建議改換一個全新的房間名稱）。`,
+              [{ label: "知道了", onClick: hideRoomBanner }],
+            );
+            return;
+          }
+          window.__collabGuardIgnoreDomUntil = Date.now() + 4000;
+          if (q && draft.delta && Array.isArray(draft.delta.ops)) {
+            q.setContents(draft.delta, "user");
+          } else if (q && draft.plainText) {
+            q.setText(draft.plainText, "user");
+          } else if (editorEl && draft.plainText) {
+            editorEl.textContent = draft.plainText;
+          }
+          const noteEl = document.getElementById("sideNoteInput");
+          if (noteEl && typeof draft.sideNote === "string" && draft.sideNote.length > 0) {
+            noteEl.value = draft.sideNote;
+            noteEl.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+          const pending = { fromRoom: draft.fromRoom, toRoom: draft.toRoom, createdAt: Date.now() };
+          writeSessionJson(PENDING_NOTIFY_KEY, pending);
+          writeLastMigration({ fromRoom: draft.fromRoom, toRoom: draft.toRoom, at: new Date().toISOString() });
+          logStaleEvent("步驟 1：已將全文與便條紙帶入新房間", { fromRoom: draft.fromRoom, toRoom: draft.toRoom });
+          renderStep2Banner(pending);
+          return;
+        }
+        if (tries < 60) {
+          setTimeout(tick, 500);
+        } else {
+          showRoomBanner("warn", "等待新房間連線逾時，尚未自動帶入全文。", [
+            { label: "重試帶入", primary: true, onClick: () => { tries = 0; tick(); } },
+            { label: "取消", onClick: () => { writeSessionJson(MIGRATE_DRAFT_KEY, null); hideRoomBanner(); } },
+          ]);
+        }
+      };
+      tick();
+      return;
+    }
+    const pending = readSessionJson(PENDING_NOTIFY_KEY);
+    if (pending && pending.toRoom === currentRoom && Date.now() - pending.createdAt < 60 * 60_000) {
+      renderStep2Banner(pending);
+    }
+  }
+
+  const moveState = { target: "", countdown: 0, timer: 0, renderedMode: "" };
+  function clearMoveCountdown() {
+    if (moveState.timer) {
+      clearInterval(moveState.timer);
+      moveState.timer = 0;
+    }
+  }
+
+  function watchRoomMovedBanner() {
+    if (!CONFIG.enableRoomTools) return;
+    if (readSessionJson(BOUNCE_NOTIFY_KEY)) return;
+    const target = readMovedTargetFromPage();
+    if (!target || target === currentRoom) {
+      if (moveState.target) {
+        clearMoveCountdown();
+        moveState.target = "";
+        moveState.renderedMode = "";
+        hideRoomBanner();
+      }
+      return;
+    }
+    if (isStayingInCurrentRoom()) {
+      clearMoveCountdown();
+      if (moveState.renderedMode !== `stay:${target}`) {
+        moveState.target = target;
+        moveState.renderedMode = `stay:${target}`;
+        showRoomBanner("stay", `目前停留在舊房間「${currentRoom}」（已搬家至「${target}」）`, [
+          { label: `前往新房「${target}」`, primary: true, onClick: () => goToRoom(target, { replace: true, persist: true }) },
+          { label: "解除搬家通知", onClick: clearMoveNoticeInCurrentRoom },
+        ]);
+      }
+      return;
+    }
+
+    const st = findStatusText();
+    const busy =
+      /待同步|同步中/.test(st) ||
+      Date.now() < (window.__collabGuardIgnoreDomUntil || 0) + 2000 ||
+      Date.now() - state.lastUserInputAt < 5000;
+
+    if (CONFIG.autoFollowRoomMove) {
+      if (!busy) {
+        logStaleEvent("App 協作視窗自動跟隨房間搬家", { fromRoom: currentRoom, toRoom: target });
+        goToRoom(target, { replace: true, persist: true });
+      }
+      return;
+    }
+
+    if (moveState.target !== target || moveState.renderedMode !== "countdown") {
+      clearMoveCountdown();
+      moveState.target = target;
+      moveState.renderedMode = "countdown";
+      moveState.countdown = Math.max(1, CONFIG.roomMoveCountdownSeconds);
+      const renderCountdown = () => {
+        const curStatus = findStatusText();
+        const curBusy =
+          /待同步|同步中/.test(curStatus) ||
+          Date.now() - state.lastUserInputAt < 5000;
+        const msg = curBusy
+          ? `此房間已搬家至「${target}」（偵測到編輯中或待同步，完成後自動切換）`
+          : `此房間已搬家至新房間「${target}」，${moveState.countdown} 秒後自動切換…`;
+        showRoomBanner("move", msg, [
+          {
+            label: "立即前往新房",
+            primary: true,
+            onClick: () => {
+              clearMoveCountdown();
+              goToRoom(target, { replace: true, persist: true });
+            },
+          },
+          {
+            label: "先留在舊房查看",
+            onClick: () => {
+              clearMoveCountdown();
+              setStayRoom(currentRoom);
+              moveState.renderedMode = "";
+              watchRoomMovedBanner();
+            },
+          },
+        ]);
+      };
+      renderCountdown();
+      moveState.timer = setInterval(() => {
+        if (isStayingInCurrentRoom()) {
+          clearMoveCountdown();
+          return;
+        }
+        const curStatus = findStatusText();
+        const curBusy =
+          /待同步|同步中/.test(curStatus) ||
+          Date.now() - state.lastUserInputAt < 5000;
+        if (curBusy) {
+          renderCountdown();
+          return;
+        }
+        moveState.countdown -= 1;
+        if (moveState.countdown <= 0) {
+          clearMoveCountdown();
+          goToRoom(target, { replace: true, persist: true });
+          return;
+        }
+        renderCountdown();
+      }, 1000);
+    }
+  }
+
+  function injectRoomStyles() {
+    if (document.getElementById("collabGuardRoomStyles")) return;
+    const style = document.createElement("style");
+    style.id = "collabGuardRoomStyles";
+    style.textContent =
+      ".cg-toolbar-btn{margin-left:6px;padding:4px 10px;border:1px solid #d1d5db;border-radius:6px;background:#fff;color:#1f2937;font:600 12px/1.4 system-ui,sans-serif;cursor:pointer;display:inline-flex;align-items:center;gap:4px}" +
+      ".cg-toolbar-btn:hover{background:#f3f4f6;border-color:#9ca3af}" +
+      ".cg-toolbar-btn.is-open{background:#1f2937;color:#fff;border-color:#1f2937}" +
+      ".sidebar.cg-drawer-open{display:block !important;position:fixed !important;top:54px !important;right:16px !important;width:336px !important;max-width:calc(100vw - 32px) !important;max-height:calc(100vh - 72px) !important;overflow:auto !important;z-index:2147483640 !important;background:#ffffff !important;border:1px solid #d1d5db !important;border-radius:12px !important;box-shadow:0 16px 40px rgba(0,0,0,.2) !important;padding:14px !important}" +
+      ".cg-drawer-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid #e5e7eb}" +
+      ".cg-drawer-title{font:700 14px/1.3 system-ui,sans-serif;color:#111827}" +
+      ".cg-drawer-close{border:1px solid #d1d5db;background:#fff;border-radius:6px;padding:2px 8px;cursor:pointer;font-size:12px}" +
+      ".cg-card{background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;padding:10px;margin-bottom:12px;font:12px/1.5 system-ui,sans-serif;color:#1f2937}" +
+      ".cg-card h3{margin:0 0 6px;font-size:13px;color:#111827}" +
+      ".cg-room-badge{font-family:ui-monospace,Consolas,monospace;background:#eef2ff;color:#3730a3;padding:2px 6px;border-radius:4px;word-break:break-all}" +
+      ".cg-row{display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap}" +
+      ".cg-input{flex:1;min-width:140px;padding:5px 8px;border:1px solid #d1d5db;border-radius:6px;font:12px/1.4 ui-monospace,Consolas,monospace}" +
+      ".cg-btn{padding:5px 10px;border:1px solid #d1d5db;border-radius:6px;background:#fff;color:#1f2937;font:600 12px/1.3 system-ui,sans-serif;cursor:pointer}" +
+      ".cg-btn:hover:not(:disabled){background:#f3f4f6}" +
+      ".cg-btn-primary{background:#2563eb;border-color:#2563eb;color:#fff}" +
+      ".cg-btn-primary:hover:not(:disabled){background:#1d4ed8}" +
+      ".cg-muted{color:#6b7280;font-size:11px;margin-top:6px}" +
+      ".cg-banner{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483645;display:flex;align-items:center;gap:10px;flex-wrap:wrap;max-width:calc(100vw - 32px);padding:9px 14px;border-radius:10px;font:600 13px/1.4 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.18);border:1px solid #d1d5db;background:#fff;color:#111827}" +
+      ".cg-banner.hidden{display:none}" +
+      ".cg-banner-step2{background:#ecfdf5;border-color:#10b981;color:#065f46}" +
+      ".cg-banner-move{background:#eff6ff;border-color:#3b82f6;color:#1e3a8a}" +
+      ".cg-banner-stay{background:#fffbeb;border-color:#f59e0b;color:#78350f}" +
+      ".cg-banner-warn{background:#fef2f2;border-color:#ef4444;color:#991b1b}" +
+      ".cg-banner-ok{background:#ecfdf5;border-color:#10b981;color:#065f46}" +
+      ".cg-banner-actions{display:flex;gap:6px;flex-wrap:wrap}" +
+      ".cg-hidden-frame{position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;border:0;opacity:0;pointer-events:none}";
+    document.head.appendChild(style);
+  }
+
+  function setupRoomDrawer() {
+    if (!CONFIG.enableRoomTools) return;
+    injectRoomStyles();
+    const toolbar = document.getElementById("toolbar");
+    const sidebar = document.querySelector(".sidebar");
+    if (!toolbar || !sidebar) return;
+
+    if (!document.getElementById("collabGuardDrawerBtn")) {
+      const btn = document.createElement("button");
+      btn.id = "collabGuardDrawerBtn";
+      btn.type = "button";
+      btn.className = "cg-toolbar-btn";
+      btn.title = "開啟隱藏的房間控制、線上成員、備份與兩步驟搬家工具";
+      btn.textContent = "☰ 房間";
+      const setOpen = (open) => {
+        sidebar.classList.toggle("cg-drawer-open", open);
+        btn.classList.toggle("is-open", open);
+      };
+      btn.addEventListener("click", () => setOpen(!sidebar.classList.contains("cg-drawer-open")));
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && sidebar.classList.contains("cg-drawer-open")) setOpen(false);
+      });
+      toolbar.appendChild(btn);
+
+      if (!sidebar.querySelector(".cg-drawer-head")) {
+        const head = document.createElement("div");
+        head.className = "cg-drawer-head";
+        const title = document.createElement("span");
+        title.className = "cg-drawer-title";
+        title.textContent = "房間與控制面板";
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "cg-drawer-close";
+        closeBtn.textContent = "✕ 關閉";
+        closeBtn.addEventListener("click", () => setOpen(false));
+        head.append(title, closeBtn);
+
+        const card = document.createElement("div");
+        card.className = "cg-card";
+        const h3 = document.createElement("h3");
+        h3.textContent = "兩步驟搬家（換新房清卡頓）";
+        const curLine = document.createElement("div");
+        curLine.textContent = "目前房間：";
+        const badge = document.createElement("span");
+        badge.className = "cg-room-badge";
+        badge.textContent = currentRoom;
+        curLine.appendChild(badge);
+
+        const copyRow = document.createElement("div");
+        copyRow.className = "cg-row";
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "cg-btn";
+        copyBtn.textContent = "複製目前房間網址";
+        copyBtn.addEventListener("click", () => {
+          const shareUrl = buildRoomUrl(currentRoom);
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(shareUrl).then(
+              () => { copyBtn.textContent = "已複製網址"; setTimeout(() => { copyBtn.textContent = "複製目前房間網址"; }, 1800); },
+              () => prompt("請手動複製此房間網址：", shareUrl),
+            );
+          } else {
+            prompt("請手動複製此房間網址：", shareUrl);
+          }
+        });
+        copyRow.appendChild(copyBtn);
+
+        const lastMig = readLastMigration();
+        if (lastMig && lastMig.fromRoom && lastMig.fromRoom !== currentRoom) {
+          const backBtn = document.createElement("button");
+          backBtn.id = "collabGuardBackOldBtn";
+          backBtn.type = "button";
+          backBtn.className = "cg-btn";
+          backBtn.textContent = `回舊房查看（${lastMig.fromRoom}）`;
+          backBtn.addEventListener("click", () => goToRoom(lastMig.fromRoom, { stay: true, persist: false }));
+          copyRow.appendChild(backBtn);
+        }
+
+        const inputRow = document.createElement("div");
+        inputRow.className = "cg-row";
+        const roomInput = document.createElement("input");
+        roomInput.id = "collabGuardNewRoomInput";
+        roomInput.type = "text";
+        roomInput.className = "cg-input";
+        roomInput.value = suggestNextRoom(currentRoom);
+        roomInput.placeholder = "輸入新房名（如 helper4-20261217）";
+        const step1Btn = document.createElement("button");
+        step1Btn.id = "collabGuardMigrateBtn";
+        step1Btn.type = "button";
+        step1Btn.className = "cg-btn cg-btn-primary";
+        step1Btn.textContent = "步驟 1：帶全文與便條紙前往新房";
+        step1Btn.addEventListener("click", () => startRoomMigrationStep1(roomInput.value));
+        inputRow.append(roomInput, step1Btn);
+
+        const hint = document.createElement("div");
+        hint.className = "cg-muted";
+        hint.textContent = "先帶全文＋便條紙去新房確認無誤，再按上方「步驟 2」通知舊房全員自動切換。下方原「文件房間」僅切換自己。";
+
+        card.append(h3, curLine, copyRow, inputRow, hint);
+        sidebar.prepend(card);
+        sidebar.prepend(head);
+      }
+    }
+  }
+
+  if (CONFIG.enableRoomTools) {
+    setupRoomDrawer();
+    if (!maybeRunBounceNotify()) {
+      maybeApplyMigrationDraft();
+      watchRoomMovedBanner();
+      setInterval(watchRoomMovedBanner, 1000);
+    }
+  }
+
   rememberAutoTxtChoice();
   restoreAutoTxtAfterReload();
 
   // 放在最後：它要用到第 5 節才建立的 scroller。
   restoreScrollAfterReload();
 
-  console.log("[守門員] 已啟動：推送看門狗、同步狀態、螢光限流、捲動防跳、版面修正");
+  console.log("[守門員] 已啟動：推送看門狗、同步狀態、螢光限流、捲動防跳、版面修正、房間搬家");
   }
 })();

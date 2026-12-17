@@ -2274,7 +2274,55 @@
     return (displays ?? []).some((d) => d && d !== "none");
   }
 
+  const DEFAULT_COLLAB_ROOM = "helper4-blank-room-20260724";
+
+  /** 跟小幫手前端與 Rust 後端一致的房間名正規化。 */
+  function normalizeCollabRoom(raw) {
+    return String(raw ?? "")
+      .trim()
+      .replace(/\s+/g, "-")
+      .replace(/[^\w\u4e00-\u9fa5-]/g, "")
+      .replace(/-+$/, "");
+  }
+
+  /** 工具列顯示的房間短標籤（空白或預設房名顯示「預設」）。 */
+  function collabRoomLabel(room) {
+    const norm = normalizeCollabRoom(room);
+    if (!norm || norm === DEFAULT_COLLAB_ROOM) return "預設";
+    return norm;
+  }
+
+  /** 依今天日期建議下一個新房名（已同名就加 -2／遞增）。 */
+  function suggestCollabRoom(currentRoom, now = new Date()) {
+    const ymd =
+      `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
+    const base = `helper4-${ymd}`;
+    const cur = normalizeCollabRoom(currentRoom);
+    if (cur === base) return `${base}-2`;
+    const m = cur.match(new RegExp(`^${base}-(\\d+)$`));
+    if (m) return `${base}-${Number(m[1]) + 1}`;
+    return base;
+  }
+
+  /**
+   * 協作視窗回報目前實際房間（守門員 2.0.0）時，要不要把 App 設定同步成該房間。
+   * 空白或預設房名統一正規成空字串存進 config.inews.collab_room。
+   */
+  function syncObservedCollabRoom(configuredRoom, observedRoom) {
+    const obs = normalizeCollabRoom(observedRoom);
+    if (!obs) return null;
+    const cfgNorm = normalizeCollabRoom(configuredRoom);
+    const cfgEffective = cfgNorm || DEFAULT_COLLAB_ROOM;
+    if (obs === cfgEffective) return null;
+    return obs === DEFAULT_COLLAB_ROOM ? "" : obs;
+  }
+
   return {
+    DEFAULT_COLLAB_ROOM,
+    normalizeCollabRoom,
+    collabRoomLabel,
+    suggestCollabRoom,
+    syncObservedCollabRoom,
     anyBackdropShown,
     backdropClickCloses,
     inewsRefreshMode,

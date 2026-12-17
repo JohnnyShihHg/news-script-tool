@@ -625,6 +625,9 @@ pub struct InewsConfig {
     pub bulk_change_lines: u32,
     /// 0 = 不偵測。
     pub bulk_change_wait_seconds: u64,
+    /// 協作工具（小幫手）房間名稱（v0.4.36）：空字串＝使用預設房間（helper4-blank-room-20260724）。
+    #[serde(default)]
+    pub collab_room: String,
 }
 
 impl Default for InewsConfig {
@@ -676,6 +679,7 @@ impl Default for InewsConfig {
             write_start: "07:00".into(),
             bulk_change_lines: 20,
             bulk_change_wait_seconds: 60,
+            collab_room: String::new(),
         }
     }
 }
@@ -840,6 +844,17 @@ mod tests {
         assert_eq!(back.filter.allowed_styles, cfg.filter.allowed_styles);
         assert_eq!(back.gemini.model, cfg.gemini.model);
         assert_eq!(back.punctuation.map.get(","), Some(&"，".to_string()));
+        assert_eq!(back.inews.collab_room, "");
+    }
+
+    #[test]
+    fn collab_room_defaults_empty_and_round_trips() {
+        let legacy = load_from_str("[inews]\npoll_seconds = 10\n").unwrap();
+        assert_eq!(legacy.inews.collab_room, "");
+        let mut cfg = Config::default();
+        cfg.inews.collab_room = "helper4-20261217".into();
+        let back: Config = load_from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.inews.collab_room, "helper4-20261217");
     }
 
     #[test]

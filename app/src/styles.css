@@ -415,6 +415,37 @@ button.cta:disabled { opacity: .35; }
 }
 .menu-path:empty { display: none; }
 
+/* 工具列協作房間切換面板（v0.4.36） */
+.collab-room-menu summary { padding: 5px 10px; font-size: var(--fs-s); }
+.collab-room-pop { left: 0; right: auto; width: 290px; padding: 10px; gap: 6px; }
+.collab-room-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: var(--fs-s);
+}
+.collab-room-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.more .menu.collab-room-pop .collab-room-actions button {
+  width: auto;
+  text-align: center;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font-size: var(--fs-xs);
+}
+.more .menu.collab-room-pop .collab-room-actions button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+.collab-room-hint { font-size: var(--fs-xs); color: var(--muted); line-height: 1.45; padding-top: 2px; }
+
 /* ---------- 狀態訊息、漏斗、進度 ---------- */
 
 .compare-status {
