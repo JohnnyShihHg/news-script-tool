@@ -42,7 +42,16 @@
 <script>
   // 瀏覽器會快取腳本；每次載入都加上時間戳，確保跑的是最新的檔案。
   const v = Date.now();
-  document.write(`<script src="../src/logic.js?v=${v}"><\/script><script src="logic.test.js?v=${v}"><\/script>`);
+  const scripts = [
+    "../src/logic/script.js",
+    "../src/logic/evening.js",
+    "../src/logic/inews.js",
+    "../src/logic/cut.js",
+    "../src/logic/collab.js",
+    "../src/logic.js",
+    "logic.test.js",
+  ];
+  document.write(scripts.map((s) => `<script src="${s}?v=${v}"><\/script>`).join(""));
 </script>
 <script>
   const lines = [];

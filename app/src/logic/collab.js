@@ -1,0 +1,166 @@
+/**
+ * Pure decision logic for 協作視窗健康檢查、他台寫入紀錄、房間名同步與彈窗關閉判定。
+ */
+(function (root, factory) {
+  const deps =
+    typeof module === "object" && module.exports
+      ? Object.assign({}, require("./script.js"), require("./inews.js"))
+      : (root.AppLogic || {});
+  const api = factory(deps);
+  if (typeof module === "object" && module.exports) module.exports = api;
+  else root.AppLogic = Object.assign(root.AppLogic || {}, api);
+})(typeof self !== "undefined" ? self : globalThis, function ({ isOutputBucket, formatAiredPart, contentPrint }) {
+  /** 協作視窗健康檢查（collab_health）→ {ok, kind, text}。 */
+  function collabHealthView(h) {
+    if (!h) return { ok: false, kind: "error", text: "協作工具檢查失敗" };
+    const secs = h.openedSecs != null ? `開了 ${h.openedSecs} 秒` : "";
+    const loads = `開始載入 ${h.started ?? 0} 次、載完 ${h.finished ?? 0} 次`;
+    const env = `（${[secs, loads, `WebView2 ${h.webview || "?"}`].filter(Boolean).join("｜")}）`;
+    const p = h.probe;
+    if (!p) {
+      const why = !h.finished
+        ? "網頁一直沒有載完"
+        : (h.started ?? 0) > 3
+          ? "網頁一直重新載入"
+          : "頁面忙碌（網頁載完了，但頁面卡住沒有回應；常見原因是這台的協作工具本機快取）";
+      return { ok: false, kind: "noreply", text: `協作工具網頁沒有正常開啟：${why}${env}` };
+    }
+    if (p.error) return { ok: false, kind: "error", text: `協作工具檢查時出錯：${p.error}${env}` };
+    if (p.editor) return { ok: true, kind: "ok", text: `協作工具網頁正常${env}` };
+    if (!p.text) return { ok: false, kind: "blank", text: `協作工具網頁是空白的（狀態 ${p.ready || "?"}）${env}` };
+    return { ok: false, kind: "noeditor", text: `協作工具網頁開了，但找不到編輯區（可能要先登入）${env}` };
+  }
+
+  /**
+   * 比對後「已在文件但非本台寫入」的項目（供記 `[別台寫入]`，避免另一台先寫入後本機剪輯漏剪）：
+   * 須為輸出分類、已在文件、非跨日/預列/hold、且 `docInShow !== false`，並排除本台寫過或指紋相符者。
+   */
+  function otherWrittenEntries(items, written, logged, slugOf, prints = new Set()) {
+    const out = [];
+    const seen = new Set();
+    for (const i of items ?? []) {
+      const slug = slugOf(i);
+      if (!slug || !i.alreadyInDoc || i.crossDay || i.prelisted || i.docInShow === false || !isOutputBucket(i.bucket)) continue;
+      if (i.inews?.hold) continue;
+      const showKey = i.inews?.show ? `${i.inews.show}|${slug}` : slug;
+      if (written.has(slug) || written.has(showKey) || logged.has(slug) || logged.has(showKey) || seen.has(showKey)) continue;
+      const print = contentPrint(i);
+      if (print && prints.has(print)) continue;
+      seen.add(showKey);
+      out.push({ item: i, slug, showKey });
+    }
+    return out;
+  }
+
+  function otherWrittenSlugs(items, written, logged, slugOf, prints = new Set()) {
+    const out = [];
+    for (const e of otherWrittenEntries(items, written, logged, slugOf, prints)) {
+      if (!out.includes(e.slug)) out.push(e.slug);
+    }
+    return out;
+  }
+
+  /** 組成 `[別台寫入]` 決策紀錄（格式須與 cutter `WRITE_RE` 一致）。 */
+  function otherWrittenLogLine(entries, slugOf, timeOf) {
+    if (!entries?.length) return "";
+    const list = entries.map((e) => (e && "item" in e && "slug" in e ? e : { item: e, slug: slugOf(e) }));
+    const slugs = list.map((e) => e.slug);
+    const aired = formatAiredPart(list.map((e) => e.item), timeOf);
+    return `[別台寫入] 已在文件、不是這台寫的：${slugs.length} 則（${slugs.join("、")}）${aired}`;
+  }
+
+  /** 整理本輪應記進 `[別台寫入]` 的項目與紀錄行（含清除 `keep_refresh` 的舊紀錄）。 */
+  function collectOtherWritten(targets, { writtenStories, writtenSlugs, writtenPrints, loggedSlugs, slugOf, timeOf } = {}) {
+    const ownWritten = new Set();
+    for (const s of writtenStories?.values?.() ?? []) {
+      if (s?.slug) ownWritten.add(s.show ? `${s.show}|${s.slug}` : s.slug);
+    }
+    const clearedSlugs = [];
+    for (const t of targets ?? []) {
+      const s = slugOf(t);
+      if (!t?.inews && s && writtenSlugs?.has(s)) ownWritten.add(s);
+      if (t?.matchStatus === "keep_refresh" && s) {
+        const showKey = t.inews?.show ? `${t.inews.show}|${s}` : s;
+        loggedSlugs?.delete(showKey);
+        clearedSlugs.push(showKey);
+      }
+    }
+    const entries = otherWrittenEntries(targets, ownWritten, loggedSlugs ?? new Set(), slugOf, writtenPrints);
+    for (const e of entries) loggedSlugs?.add(e.showKey);
+    return {
+      entries,
+      clearedSlugs,
+      logLine: otherWrittenLogLine(entries, slugOf, timeOf),
+    };
+  }
+
+  /** 網頁載完卻卡住（Yjs 舊快取阻塞）超過 50 秒且本輪未清過才自動清快取重開。 */
+  function collabShouldResetCache(h, alreadyReset) {
+    if (alreadyReset || !h || h.probe) return false;
+    if (!h.finished || (h.started ?? 0) > 3) return false;
+    return (h.openedSecs ?? 0) >= 50;
+  }
+
+  /** 按下與放開都在背景上才關閉視窗（避免在內文選字/拉捲軸拖出外面時誤關）。 */
+  function backdropClickCloses(downOnBackdrop, upOnBackdrop) {
+    return Boolean(downOnBackdrop && upOnBackdrop);
+  }
+
+  /** 畫面上是否有開著的對話框（只看 display !== "none"，隱藏的對話框不攔截快捷鍵）。 */
+  function anyBackdropShown(displays) {
+    return (displays ?? []).some((d) => d && d !== "none");
+  }
+
+  const DEFAULT_COLLAB_ROOM = "helper4-blank-room-20260724";
+
+  /** 跟小幫手前端與 Rust 後端一致的房間名正規化。 */
+  function normalizeCollabRoom(raw) {
+    return String(raw ?? "")
+      .trim()
+      .replace(/\s+/g, "-")
+      .replace(/[^\w\u4e00-\u9fa5-]/g, "")
+      .replace(/-+$/, "");
+  }
+
+  function collabRoomLabel(room) {
+    const norm = normalizeCollabRoom(room);
+    if (!norm || norm === DEFAULT_COLLAB_ROOM) return "預設";
+    return norm;
+  }
+
+  function suggestCollabRoom(currentRoom, now = new Date()) {
+    const ymd =
+      `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
+    const base = `helper4-${ymd}`;
+    const cur = normalizeCollabRoom(currentRoom);
+    if (cur === base) return `${base}-2`;
+    const m = cur.match(new RegExp(`^${base}-(\\d+)$`));
+    if (m) return `${base}-${Number(m[1]) + 1}`;
+    return base;
+  }
+
+  function syncObservedCollabRoom(configuredRoom, observedRoom) {
+    const obs = normalizeCollabRoom(observedRoom);
+    if (!obs) return null;
+    const cfgNorm = normalizeCollabRoom(configuredRoom);
+    const cfgEffective = cfgNorm || DEFAULT_COLLAB_ROOM;
+    if (obs === cfgEffective) return null;
+    return obs === DEFAULT_COLLAB_ROOM ? "" : obs;
+  }
+
+  return {
+    collabHealthView,
+    otherWrittenEntries,
+    otherWrittenSlugs,
+    otherWrittenLogLine,
+    collectOtherWritten,
+    collabShouldResetCache,
+    backdropClickCloses,
+    anyBackdropShown,
+    DEFAULT_COLLAB_ROOM,
+    normalizeCollabRoom,
+    collabRoomLabel,
+    suggestCollabRoom,
+    syncObservedCollabRoom,
+  };
+});

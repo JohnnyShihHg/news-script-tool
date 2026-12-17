@@ -1,0 +1,849 @@
+/**
+ * Pure decision logic for iNEWS auto-refresh, sync/rewrite tracking,
+ * divider placement, write-session snapshots, and status bar formatting.
+ */
+(function (root, factory) {
+  const deps = typeof module === "object" && module.exports ? require("./script.js") : (root.AppLogic || {});
+  const api = factory(deps);
+  if (typeof module === "object" && module.exports) module.exports = api;
+  else root.AppLogic = Object.assign(root.AppLogic || {}, api);
+})(typeof self !== "undefined" ? self : globalThis, function ({
+  fieldsOf,
+  formatAiredPart,
+  canOutputBucket,
+  isNoUpload,
+  isTelStyle,
+  itemFromDto,
+  cardSlug,
+}) {
+  /** UI items for an `import_inews` result, keyed by story key so cards keep edits across polls. */
+  function inewsItemsFromSummary(summary) {
+    const meta = summary.inews ?? { stories: [], show: "" };
+    const byFile = new Map((meta.stories ?? []).map((s) => [s.file_name, s]));
+    return (summary.entries ?? []).map((dto, index) => {
+      const item = itemFromDto(dto, index);
+      const fields = dto[item.kind] ?? dto;
+      const story = byFile.get(fields.file_name);
+      if (story) {
+        item.id = `inews-${story.key}`;
+        item.inews = {
+          key: story.key,
+          version: story.version,
+          show: story.show ?? meta.show,
+          hold: story.hold ?? null,
+          recheck: !!story.recheck,
+        };
+      }
+      return item;
+    });
+  }
+
+  /** What a poll changed against the versions seen last time: new stories and edited ones. */
+  function diffInewsVersions(previous, stories) {
+    const added = [];
+    const changed = [];
+    for (const s of stories ?? []) {
+      const was = previous?.get(s.key);
+      if (was === undefined) added.push(s.key);
+      else if (was !== s.version) changed.push(s.key);
+    }
+    return { added, changed };
+  }
+
+  function writtenKey(item) {
+    return item.inews ? `${item.inews.key}|${item.inews.version}` : null;
+  }
+
+  /**
+   * 工具寫過但文件找不到的稿：連續 `rounds` 輪對不到才處理。
+   * 尚未確認推上伺服器者放行重寫（sync 遺失）；已確認同步後才消失者視為人工刪除，放入 `deleted` 不重寫。
+   */
+  function vanishedWrites(items, writtenKeys, streaks, rounds, sync) {
+    const next = new Map();
+    const release = [];
+    const deleted = [];
+    for (const i of items ?? []) {
+      const key = writtenKey(i);
+      if (!key || !writtenKeys?.has(key) || next.has(key) || release.includes(key) || deleted.includes(key)) continue;
+      if (sync?.deleted?.has(key) || (sync?.slugOf && sync.deletedSlugs?.has(sync.slugOf(i)))) continue;
+      if (i.matchStatus !== "to_cut" || i.matchedLine) continue;
+      const n = (streaks?.get(key) ?? 0) + 1;
+      if (n >= rounds) (sync?.synced?.has(key) ? deleted : release).push(key);
+      else next.set(key, n);
+    }
+    return { release, deleted, streaks: next };
+  }
+
+  /** 推送完成後要再看到「已同步」多久，才算這次寫入真的推上伺服器（毫秒）。 */
+  const SYNC_CONFIRM_MARGIN_MS = 3000;
+
+  /** 寫入（自動或手動）後記下時間，作廢舊的同步／刪除狀態以便重新確認。 */
+  function noteWriteTimes(written, now, sync, slugOf) {
+    for (const i of written ?? []) {
+      const key = writtenKey(i);
+      if (key) {
+        sync.writtenAt.set(key, now);
+        sync.synced.delete(key);
+        sync.deleted.delete(key);
+      }
+      if (slugOf) sync.deletedSlugs?.delete(slugOf(i));
+      delete i.deletedFromDoc;
+    }
+  }
+
+  /** 確認寫入的稿已推上伺服器（文件找得到且守門員推送後已同步超過 MARGIN）。 */
+  function confirmSynced(items, sync, guard) {
+    const syncedAt = Number(guard?.syncedAt) || 0;
+    const pushedAt = Number(guard?.pushedAt) || 0;
+    const confirmed = [];
+    if (!syncedAt || !pushedAt) return confirmed;
+    for (const i of items ?? []) {
+      const key = writtenKey(i);
+      if (!key || sync.synced.has(key) || !sync.writtenAt.has(key)) continue;
+      if (i.matchStatus === "to_cut" && !i.matchedLine) continue;
+      const at = sync.writtenAt.get(key);
+      if (pushedAt >= at && syncedAt >= pushedAt + SYNC_CONFIRM_MARGIN_MS) {
+        sync.synced.add(key);
+        confirmed.push(key);
+      }
+    }
+    return confirmed;
+  }
+
+  /** 被人刪掉的稿（同 slug 換 key/版本也不自動寫）；文件出現「抓新」或人工勾選時放行。 */
+  function holdDeleted(items, deletedSlugs, slugOf) {
+    const held = [];
+    if (!deletedSlugs?.size) return held;
+    for (const i of items ?? []) {
+      if (!deletedSlugs.has(slugOf(i)) || i.alreadyInDoc) continue;
+      if (i.matchStatus !== "to_cut" || i.userIncluded !== undefined) continue;
+      i.included = false;
+      i.deletedFromDoc = true;
+      held.push(i);
+    }
+    return held;
+  }
+
+  function matchLabelOf(item) {
+    if (item.alreadyInDoc) return "已在文件中";
+    if (item.prelisted) return "預列(X)";
+    if (item.deletedFromDoc && item.matchStatus === "to_cut") return "被刪除";
+    return { to_cut: "待處理", keep_refresh: "要重貼", removed: "已剔除" }[item.matchStatus];
+  }
+
+  /** 放行重寫時必須一併重置 defaultIncluded/included/alreadyInDoc，否則下輪比對仍保持不勾選。 */
+  function reopenForRewrite(item) {
+    if (!item) return;
+    item.defaultIncluded = true;
+    item.included = true;
+    item.alreadyInDoc = false;
+    delete item.userIncluded;
+  }
+
+  /** 放行重寫時一併清除 key、內容指紋與 writtenSlugs（避免 freshForWrite 靜默擋下導致整節卡住）。 */
+  function releaseForRewrite(key, item, rec, slugOf) {
+    rec.writtenKeys.delete(key);
+    if (item) {
+      rec.writtenPrints.delete(contentPrint(item));
+      rec.writtenSlugs.delete(slugOf(item));
+      rec.writtenSlugs.delete(`${slugOf(item)}|${item.inews?.version ?? ""}`);
+    }
+    reopenForRewrite(item);
+  }
+
+  /** 這一輪有稿在等卻沒寫時，逐則說明卡住原因；僅列待寫且本輪不在 ready 中的稿。 */
+  function stuckReasons(items, ready, writtenKeys, opts = {}) {
+    const inReady = new Set(ready ?? []);
+    const why = (i) =>
+      i.inews?.hold === "suspect" ? "可疑稿，等人工確認"
+      : i.inews?.hold === "cooldown" ? "rundown 時間異常，暫停"
+      : i.inews?.hold ? "等下一輪確認"
+      : i.matchStatus == null ? "等比對"
+      : i.keywordStatus === "loading" ? "關鍵字產生中"
+      : i.keywordStatus === "error" ? `關鍵字失敗：${String(i.keywordError ?? "").slice(0, 80)}`
+      : (i.keywords ?? "").trim() !== "" ? "等寫入"
+      : !opts.hasApiKey ? "沒有 Gemini API key"
+      : opts.cooldownSeconds > 0 ? "等關鍵字（額度冷卻中）"
+      : "等關鍵字";
+    return (items ?? [])
+      .filter((i) => isPendingWrite(i, writtenKeys) && !inReady.has(i) && !(opts.skip && opts.skip(i)))
+      .map((i) => ({ slug: String(fieldsOf(i).slug ?? i.slug ?? ""), why: why(i) }));
+  }
+
+  /** 什麼都沒寫、也不是在等上一節收尾時，組合有稿在等的決策紀錄行。 */
+  function stuckLine(items, ready, writtenKeys, opts = {}) {
+    const list = stuckReasons(items, ready, writtenKeys, opts);
+    if (!list.length) return "";
+    return `[等待寫入] ${list.length} 則還沒寫：` + list.map((r) => `${r.slug}（${r.why}）`).join("、");
+  }
+
+  /** 下一節的稿被上一節擋住時寫進決策紀錄的一行（原因統一由 stuckReasons 決定）。 */
+  function heldReasonLine(held, ready, items, writtenKeys, ctx) {
+    const show = ctx.lastShow;
+    const heldShows = [...new Set((held ?? []).map((i) => i.inews?.show))].join("、");
+    const n = (held ?? []).length;
+    if (!ctx.closed?.has(show)) return `[等待寫入] ${n} 則 ${heldShows} 的稿等 ${show} 節延遲補掃完成`;
+    const sameShow = (items ?? []).filter(
+      (i) => i.inews?.show === show && i.inews.hold !== "suspect" && !i.inews.recheck && !i.inews.manual
+    );
+    const list = stuckReasons(sameShow, ready, writtenKeys, { hasApiKey: ctx.hasApiKey, cooldownSeconds: ctx.cooldownSeconds });
+    return (
+      `[等待寫入] ${n} 則 ${heldShows} 的稿等 ${show} 節收尾：` +
+      (list.length ? list.map((r) => `${r.slug}（${r.why}）`).join("、") : "沒有找到在等的稿")
+    );
+  }
+
+  /** `07:00` → 420；格式不對（含空白）→ null。 */
+  function hhmmToMinutes(text) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(text ?? "").trim());
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  }
+
+  /** 播出日裡的第幾分鐘（設定損毀時退回 02:00；正式預設值在後端）。 */
+  function broadcastMinute(minutes, dayStartText) {
+    const dayStart = hhmmToMinutes(dayStartText) ?? 120;
+    return (((minutes - dayStart) % 1440) + 1440) % 1440;
+  }
+
+  function writeStartMinute(cfg) {
+    const start = hhmmToMinutes(cfg?.write_start);
+    return start === null ? null : broadcastMinute(start, cfg?.broadcast_day_start);
+  }
+
+  function isBeforeWriteStart(nowMinutes, cfg) {
+    const start = writeStartMinute(cfg);
+    return start !== null && broadcastMinute(nowMinutes, cfg?.broadcast_day_start) < start;
+  }
+
+  function isBeforeWriteStartShow(item, cfg) {
+    const start = writeStartMinute(cfg);
+    const show = item?.inews?.show ?? "";
+    if (start === null || !/^\d{4}$/.test(show) || item.inews?.manual) return false;
+    return broadcastMinute(Number(show.slice(0, 2)) * 60 + Number(show.slice(2)), cfg?.broadcast_day_start) < start;
+  }
+
+  /** 換節後移掉早於 write_start 的舊節次（以免永遠卡在待寫清單），手動載入與目前節次保留。 */
+  function dropBeforeWriteStartShows(items, cfg, currentShow) {
+    return (items ?? []).filter((i) => i?.inews?.show === currentShow || !isBeforeWriteStartShow(i, cfg));
+  }
+
+  /** 已收尾的節次是否仍欠分隔線（即使沒有稿要一起寫）。 */
+  function isDividerOwed(items, writtenKeys, state, divider, toText) {
+    if (!state?.lastShow || !state.closed?.has(state.lastShow)) return false;
+    const pending = pendingShows(items, [], writtenKeys);
+    return composeInewsWrite([], { lastShow: state.lastShow, closed: state.closed, pending, programs: state.programs }, divider, toText).text.trim() !== "";
+  }
+
+  function needsPrelist(wanted, day, doneFor) {
+    return !!wanted && !!day && doneFor !== day;
+  }
+
+  /** 寫入成功才記錄已補過預列（寫入未就緒／失敗則維持原狀，下一輪再補）。 */
+  function prelistDoneAfterWrite(doneFor, attemptedFor, wrote) {
+    return wrote && attemptedFor ? attemptedFor : doneFor;
+  }
+
+  function applyPrelist(list, outgoing, slugOf) {
+    const slugs = new Set((list ?? []).map((p) => String(p.slug ?? "").trim()));
+    for (const i of outgoing ?? []) if (slugs.has(String(slugOf(i) ?? "").trim())) i.prelisted = true;
+    return (list ?? []).map((p) => `(X)${p.slug}${p.style ? `\t${p.style}` : ""}`);
+  }
+
+  function slugGuardReport(ready, fresh, writtenPrints, slugOf) {
+    const kept = new Set(fresh ?? []);
+    const dropped = (ready ?? []).filter((i) => !kept.has(i));
+    if (!dropped.length) return "";
+    const known = (i) => {
+      const p = contentPrint(i);
+      return p && writtenPrints?.has(p) ? "指紋也認得" : "指紋認不出";
+    };
+    return `[驗證] slug｜版本擋下 ${dropped.length} 則：` + dropped.map((i) => `${slugOf(i)}（${known(i)}）`).join("、");
+  }
+
+  function freshForWrite(ready, writtenKeys, writtenSlugs, slugOf) {
+    return (ready ?? []).filter(
+      (i) =>
+        isPendingWrite(i, writtenKeys) &&
+        (i.matchStatus === "keep_refresh" || !writtenSlugs.has(`${slugOf(i)}|${i.inews?.version ?? ""}`))
+    );
+  }
+
+  /** 自動／手動寫入成功後的共用狀態更新：寫入記錄與卡片狀態同步標為已在文件。 */
+  function recordAutoWrite(written, rec, slugOf) {
+    for (const i of written ?? []) {
+      const key = writtenKey(i);
+      if (key) rec.writtenKeys.add(key);
+      rec.writtenSlugs.add(slugOf(i));
+      rec.writtenSlugs.add(`${slugOf(i)}|${i.inews?.version ?? ""}`);
+      if (i.inews) rec.writtenStories.set(i.inews.key, { slug: slugOf(i), show: i.inews.show });
+      const print = contentPrint(i);
+      if (print) rec.writtenPrints.add(print);
+      i.included = false;
+      i.defaultIncluded = false;
+      delete i.userIncluded;
+      i.alreadyInDoc = true;
+    }
+  }
+
+  /** 寫進決策紀錄的一行：幾則、哪些 slug、分隔線、播出時間（`WRITE_RE` 依此定位）。 */
+  function writeLogNote(written, dividers, dateHeader, slugOf, timeOf) {
+    const slugs = (written ?? []).map(slugOf);
+    const refreshed = (written ?? []).filter((i) => i?.matchStatus === "keep_refresh").map(slugOf).filter(Boolean);
+    return (
+      `${slugs.length} 則` +
+      (slugs.length ? `（${slugs.join("、")}）` : "") +
+      ((dividers ?? []).length ? `｜分隔線 ${dividers.join("、")}` : "") +
+      (dateHeader ? `｜日期分隔線 ${dateHeader}` : "") +
+      formatAiredPart(written, timeOf) +
+      (refreshed.length ? `｜抓新 ${refreshed.join("、")}` : "")
+    );
+  }
+
+  /** freshForWrite 擋下後沒有可寫內容時，記進決策紀錄避免無聲卡住。 */
+  function freshEmptyLine(ready, fresh, held, lastWrittenShow, slugOf) {
+    const kept = new Set(fresh ?? []);
+    const dropped = (ready ?? []).filter((i) => !kept.has(i));
+    return (
+      `[等待寫入] 寫入前再擋一次後沒有可寫的` +
+      (dropped.length ? `：${dropped.length} 則這次 session 已寫過同一版本（${dropped.map(slugOf).join("、")}）` : "") +
+      ((held ?? []).length ? `；${held.length} 則等 ${lastWrittenShow} 節收尾` : "")
+    );
+  }
+
+  /** 自動刷新排程延遲超過 1 分鐘回報一行紀錄（區分休眠／計時器暫停 vs 卡住）。 */
+  function roundLateNote(dueAt, now) {
+    const late = now - dueAt;
+    if (!(late > 60_000)) return "";
+    const mins = Math.round(late / 60_000);
+    return `[延遲] 自動刷新這一輪晚了 ${mins} 分鐘才開始（排定 ${new Date(dueAt).toTimeString().slice(0, 8)}）：` +
+      "計時器被暫停（視窗縮小、螢幕關閉、休眠）或上一輪卡住；這段時間播出的稿會晚寫入";
+  }
+
+  function heldText(held, lastShow, sweepDelayMinutes) {
+    const shows = [...new Set((held ?? []).map((i) => i.inews?.show))].join("、");
+    return `${(held ?? []).length} 則 ${shows} 的稿等 ${lastShow} 節延遲補掃完成、寫完分隔線後再寫入（換節次後 ${sweepDelayMinutes} 分鐘）。`;
+  }
+
+  /** 同一種狀況只記一次；傳空字串表示解除，下次再發生才會再記。 */
+  function noteChange(last, kind, line) {
+    if ((last.get(kind) ?? "") === line) return "";
+    last.set(kind, line);
+    return line;
+  }
+
+  const COLLAB_NOT_READY = "[未就緒]";
+  function isCollabNotReady(err) {
+    return String(err).includes(COLLAB_NOT_READY);
+  }
+
+  function isPendingWrite(item, writtenKeys) {
+    if (!canOutputBucket(item.bucket) || !item.included) return false;
+    if (item.alreadyInDoc || item.matchStatus === "removed") return false;
+    const key = writtenKey(item);
+    return !(key && writtenKeys?.has(key));
+  }
+
+  /**
+   * 合併新輪 iNEWS 卡片：同版本保留編輯/勾選/比對結果，只更新未寫稿的時間與 hold/recheck；
+   * 舊節次尚待寫入的卡片保留以免切換節次漏寫（僅比對模式不跨節累積）。
+   */
+  function mergeInewsItems(previous, fresh, writtenKeys, opts = {}) {
+    const carryPending = opts.carryPending !== false;
+    const prevById = new Map((previous ?? []).filter((p) => p.inews).map((p) => [p.id, p]));
+    const freshIds = new Set(fresh.map((f) => f.id));
+    const freshShows = new Set(fresh.filter((f) => f.inews).map((f) => f.inews.show));
+    const merged = fresh.map((f) => {
+      const p = prevById.get(f.id);
+      if (!(p && f.inews && p.inews.version === f.inews.version)) {
+        carryManualLoad(f, previous);
+        return f;
+      }
+      p.inews.hold = f.inews.hold ?? null;
+      p.inews.recheck = !!f.inews.recheck;
+      if (p.time !== f.time && !writtenKeys?.has(writtenKey(p))) {
+        p.time = f.time;
+        p.dto = f.dto;
+      }
+      return p;
+    });
+    const carried = carryPending
+      ? (previous ?? []).filter(
+          (p) =>
+            p.inews && !p.inews.hold && !freshIds.has(p.id) && !freshShows.has(p.inews.show) && isPendingWrite(p, writtenKeys)
+        )
+      : [];
+    return [...carried, ...merged];
+  }
+
+  function autoWriteCandidates(items, writtenKeys, noUploadLabel) {
+    return (items ?? []).filter(
+      (i) =>
+        isPendingWrite(i, writtenKeys) &&
+        !i.inews?.hold &&
+        i.matchStatus != null &&
+        i.keywordStatus !== "loading" &&
+        ((i.keywords ?? "").trim() !== "" ||
+          (i.body ?? "").trim() === "" ||
+          isNoUpload(i, noUploadLabel) ||
+          isTelStyle(i))
+    );
+  }
+
+  /** 手動載入的卡片只活在載入當下的節次（依節次｜slug 去重）；換節自然清掉。 */
+  function keepManualCards(merged, previous, currentShow) {
+    const ids = new Set((merged ?? []).map((i) => i.id));
+    const shown = new Set((merged ?? []).filter((i) => i.inews).map((i) => `${i.inews.show}|${cardSlug(i)}`));
+    const kept = (previous ?? []).filter(
+      (p) =>
+        p.inews?.manual &&
+        p.inews.manualFor === currentShow &&
+        !ids.has(p.id) &&
+        !(cardSlug(p) && shown.has(`${p.inews.show}|${cardSlug(p)}`))
+    );
+    return [...(merged ?? []), ...kept];
+  }
+
+  function tickManualLoad(item) {
+    if (!canOutputBucket(item.bucket)) return;
+    item.included = true;
+    item.defaultIncluded = true;
+    item.userIncluded = true;
+  }
+
+  function findLoadedCard(items, loaded) {
+    const slug = cardSlug(loaded);
+    return (items ?? []).find(
+      (i) => i.id === loaded.id || (slug && i.inews && i.inews.show === loaded.inews?.show && cardSlug(i) === slug)
+    );
+  }
+
+  /** 手動載入卡片被 iNEWS 新版本取代時，以「節次｜slug」接續 manual 標記與勾選（因 key 會換）。 */
+  function carryManualLoad(fresh, previous) {
+    if (!fresh?.inews) return;
+    const slug = cardSlug(fresh);
+    const p = (previous ?? []).find(
+      (q) => slug && q.inews?.manual && q.id !== fresh.id && q.inews.show === fresh.inews.show && cardSlug(q) === slug
+    ) ?? (previous ?? []).find((q) => q.inews?.manual && q.id === fresh.id);
+    if (!p) return;
+    fresh.inews.manual = true;
+    fresh.inews.manualFor = p.inews.manualFor;
+    if (typeof p.userIncluded === "boolean") {
+      fresh.userIncluded = p.userIncluded;
+      fresh.included = p.userIncluded;
+      fresh.defaultIncluded = p.defaultIncluded;
+    }
+  }
+
+  function parseSlotSpans(text) {
+    const spans = {};
+    for (const part of String(text ?? "").split(/[,，、;；\s]+/)) {
+      const m = part.trim().match(/^(\d{4})\s*(?:=|＝|->|→)\s*(\d{4})$/);
+      if (m) spans[m[1]] = m[2];
+      else if (part.trim()) return null;
+    }
+    return spans;
+  }
+
+  function formatSlotSpans(spans) {
+    return Object.entries(spans ?? {}).map(([a, b]) => `${a}=${b}`).join(", ");
+  }
+
+  /** 依單輪 meta 更新已收尾節次與節目分隔線（同節再播視為新播出，先清舊收尾紀錄）。 */
+  function noteInewsRound(closed, programs, meta) {
+    if (meta?.show && meta.show !== meta.closed_show) {
+      closed.delete(meta.show);
+      programs.delete(meta.show);
+    }
+    if (meta?.closed_show) {
+      closed.add(meta.closed_show);
+      if (meta.program_divider) programs.set(meta.closed_show, meta.program_divider);
+      else programs.delete(meta.closed_show);
+    }
+  }
+
+  /** 重開還沒寫過前，若補掃帶節目分隔線則視為寫到該節，避免節目分隔線無節次可收尾而漏寫。 */
+  function resumeShowForProgram(lastShow, meta) {
+    if (lastShow) return lastShow;
+    return meta?.closed_show && meta.program_divider ? meta.closed_show : "";
+  }
+
+  function writeSessionSnapshot(day, lastShow, closed, programs, prints, deleted) {
+    return {
+      version: 1,
+      day: String(day ?? ""),
+      lastShow: String(lastShow ?? ""),
+      closed: [...(closed ?? [])],
+      programs: Object.fromEntries(programs ?? []),
+      prints: [...(prints ?? [])],
+      deleted: [...(deleted ?? [])],
+    };
+  }
+
+  function fnv1a(text) {
+    let h = 0x811c9dc5;
+    for (let k = 0; k < text.length; k++) {
+      h ^= text.charCodeAt(k);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, "0");
+  }
+
+  /** 內容指紋 `節次|slug|hash`：iNEWS 換 key 不影響辨識內容是否已寫過。 */
+  function contentPrint(item) {
+    if (!item?.inews) return "";
+    const slug = cardSlug(item);
+    const text = `${String(item.title ?? "").trim()}\n${String(item.body ?? "").trim()}`;
+    return `${item.inews.show ?? ""}|${slug}|${fnv1a(text)}`;
+  }
+
+  /**
+   * 還在等寫入但同節同 slug 內容與今天寫過相同的稿，在產生關鍵字前認回並取消勾選，不浪費額度。
+   * `keep_refresh`（抓新）不認回，照製作人要求重寫。
+   */
+  function adoptWrittenPrints(items, writtenKeys, prints) {
+    const adopted = [];
+    if (!prints?.size) return adopted;
+    for (const i of items ?? []) {
+      if (!isPendingWrite(i, writtenKeys) || i.matchStatus === "keep_refresh") continue;
+      const p = contentPrint(i);
+      const key = writtenKey(i);
+      if (!p || !key || !prints.has(p)) continue;
+      writtenKeys.add(key);
+      i.included = false;
+      i.defaultIncluded = false;
+      i.alreadyInDoc = true;
+      adopted.push(i);
+    }
+    return adopted;
+  }
+
+  /** 同播出日才接回 write-session；若 `lastShow` 已過太久不會再補掃則清成空字串避免卡死後續寫入。 */
+  function restoreWriteSession(saved, meta) {
+    if (!saved || saved.version !== 1 || !meta?.day || saved.day !== meta.day) return null;
+    const closed = Array.isArray(saved.closed) ? saved.closed.filter((s) => typeof s === "string" && s) : [];
+    const programs = Object.entries(saved.programs && typeof saved.programs === "object" ? saved.programs : {}).filter(
+      ([show, text]) => closed.includes(show) && typeof text === "string" && text
+    );
+    let lastShow = typeof saved.lastShow === "string" ? saved.lastShow : "";
+    const willClose =
+      closed.includes(lastShow) || lastShow === meta.show || lastShow === meta.previous_show || lastShow === meta.resumed_show;
+    if (!willClose) lastShow = "";
+    const prints = Array.isArray(saved.prints) ? saved.prints.filter((s) => typeof s === "string" && s) : [];
+    const deleted = Array.isArray(saved.deleted) ? saved.deleted.filter((s) => typeof s === "string" && s) : [];
+    return { lastShow, closed, programs, prints, deleted };
+  }
+
+  function parsePrograms(text) {
+    const programs = {};
+    for (const part of String(text ?? "").split(/[,，、;；\n]+/)) {
+      if (!part.trim()) continue;
+      const m = part.match(/^\s*([^=＝]+?)\s*[=＝]\s*(.+?)\s*$/);
+      if (!m) return null;
+      programs[m[1]] = m[2];
+    }
+    return programs;
+  }
+
+  function formatDivider(format, show) {
+    const s = String(show ?? "");
+    return String(format ?? "").replaceAll("{hh}", s.slice(0, 2)).replaceAll("{show}", s);
+  }
+
+  /** 還有稿在等的節次（其分隔線必須等待）；複查補掃、手動載入與可疑稿不擋下一節。 */
+  function pendingShows(items, ready, writtenKeys, writtenSlugs = null, slugOf = null) {
+    const inReady = new Set(ready ?? []);
+    return new Set(
+      (items ?? [])
+        .filter(
+          (i) =>
+            i.inews && !inReady.has(i) && isPendingWrite(i, writtenKeys) &&
+            !(
+              writtenSlugs &&
+              slugOf &&
+              i.matchStatus !== "keep_refresh" &&
+              writtenSlugs.has(`${slugOf(i)}|${i.inews?.version ?? ""}`)
+            ) &&
+            i.inews.hold !== "suspect" && !i.inews.recheck && !i.inews.manual
+        )
+        .map((i) => i.inews.show)
+    );
+  }
+
+  /** 依節次編排自動寫入文字與分段 pieces，確保上一節補掃未完成前不提前寫分隔線。 */
+  function composeInewsWrite(items, { lastShow = "", closed = new Set(), pending = new Set(), programs = new Map() } = {}, { format, position }, toText) {
+    const groups = [];
+    for (const i of items) {
+      const show = i.inews?.show ?? "";
+      const g = groups.find((x) => x.show === show);
+      if (g) g.items.push(i);
+      else groups.push({ show, items: [i] });
+    }
+    groups.sort((a, b) => (b.show === lastShow) - (a.show === lastShow));
+
+    const parts = [];
+    const pieces = [];
+    const written = [];
+    const held = [];
+    const dividers = [];
+    const push = (text, stories) => {
+      parts.push(text);
+      pieces.push(stories ? { text, items: stories } : { text });
+    };
+    const divider = (show) => {
+      const d = formatDivider(format, show);
+      const program = position !== "before" ? programs.get(show) : undefined;
+      push(program ? `${d}\n\n${program}` : d);
+      dividers.push(d);
+      if (program) dividers.push(program);
+    };
+    let current = lastShow ?? "";
+    const done = (show) => closed.has(show) && !pending.has(show);
+    const closeIfDone = () => {
+      if (!current || !done(current)) return;
+      if (position !== "before") {
+        divider(current);
+        current = "";
+      } else if (programs.has(current)) {
+        const program = programs.get(current);
+        push(program);
+        dividers.push(program);
+        current = "";
+      }
+    };
+    for (const g of groups) {
+      const late =
+        g.show && g.show !== current && (closed.has(g.show) || g.items.every((i) => i.inews?.recheck || i.inews?.manual));
+      if (g.show && g.show !== current && !late) {
+        if (current && !done(current)) {
+          held.push(...g.items);
+          continue;
+        }
+        if (position === "before") divider(g.show);
+        else if (current) divider(current);
+        current = g.show;
+      }
+      push(toText(g.items), g.items);
+      written.push(...g.items);
+    }
+    closeIfDone();
+    return {
+      text: parts.filter((p) => p.trim() !== "").join("\n\n"),
+      pieces: pieces.filter((p) => p.text.trim() !== ""),
+      lastShow: current,
+      written,
+      held,
+      dividers,
+    };
+  }
+
+  function writeParts(pieces, slugOf, toText) {
+    const parts = [];
+    for (const p of pieces ?? []) {
+      if (!p.items) {
+        if ((p.text ?? "").trim() !== "") parts.push({ text: p.text });
+        continue;
+      }
+      for (const item of p.items) {
+        const text = toText([item]);
+        if ((text ?? "").trim() !== "") parts.push({ slug: slugOf(item), text });
+      }
+    }
+    return parts;
+  }
+
+  const RERUN_STYLES = ["重播"];
+
+  function isRerunStyle(item) {
+    const f = fieldsOf(item);
+    return RERUN_STYLES.includes(String(f.style ?? item?.style ?? "").trim());
+  }
+
+  /** 未知樣式待審查佇列（重播樣式且今天文件已有同 slug 者依抓新或略過處理，不彈審查）。 */
+  function unknownReviewTargets(items, seen) {
+    const out = [];
+    for (const i of items ?? []) {
+      if (i.bucket !== "unknown" || !i.inews) continue;
+      const key = `${i.inews.key}|${i.inews.version}`;
+      if (seen?.has(key) || out.some((o) => o.key === key)) continue;
+      if (isRerunStyle(i)) {
+        if (i.matchStatus == null) continue;
+        if (i.matchedLine && !i.crossDay) {
+          out.push(i.matchStatus === "keep_refresh" ? { key, id: i.id, skip: true, write: true } : { key, id: i.id, skip: true });
+          continue;
+        }
+      }
+      out.push({ key, id: i.id });
+    }
+    return out;
+  }
+
+  function holdLabel(item) {
+    return { confirm: "⏳ 等下一輪確認", cooldown: "⏸ rundown 時間異常，暫停寫入", suspect: "⚠ 可疑：時間異常，不寫入" }[
+      item?.inews?.hold ?? ""
+    ] ?? "";
+  }
+
+  /**
+   * 疑似誤寫 (v0.3.11)：複查時原本寫過的 key 與同節 slug 皆不再為已播出時回報；
+   * 必須同時比 aired_slugs，避免存檔/搬稿換 key 造成整批誤報。
+   */
+  function findMisfires(written, recheck) {
+    if (!recheck) return [];
+    const shows = new Set(recheck.shows ?? []);
+    const aired = new Set(recheck.aired_keys ?? []);
+    const airedSlugs = new Set(recheck.aired_slugs ?? []);
+    return [...(written ?? new Map()).entries()]
+      .filter(([key, w]) => shows.has(w.show) && !aired.has(key) && !airedSlugs.has(`${w.show}|${String(w.slug ?? "").trim()}`))
+      .map(([key, w]) => ({ key, ...w }));
+  }
+
+  /** iNEWS 匯入／自動刷新單輪摘要文字。 */
+  function describeInewsRound(meta) {
+    const aired = (meta.stories ?? []).filter((s) => (s.show ?? meta.show) === meta.show).length;
+    const end = meta.end_show ? `${meta.range_end}（${meta.end_show} 開始，${meta.end_source}）` : `${meta.range_end}`;
+    if (meta.off_air) {
+      const lines = [
+        `iNEWS ${meta.show} 停播${meta.program ? `（${meta.program}）` : ""}（現在 ${meta.now}）：` +
+          `${meta.range_start}（${meta.start_source}）～ ${end} 不匯入。`,
+      ];
+      for (const e of meta.events ?? []) lines.push(`・${e}`);
+      for (const w of meta.warnings ?? []) lines.push(`⚠ ${w}`);
+      return lines.join("\n");
+    }
+    const lines = [
+      `iNEWS ${meta.show} 節（現在 ${meta.now}${meta.switched_early ? "，已提前換到這一節" : ""}）：` +
+        `有效範圍 ${meta.range_start}（${meta.start_source}）～ ${end}。` +
+        `已播出 ${aired} 則、範圍內尚未播出 ${meta.pending} 則；本輪讀取 ${meta.retrieved} / ${meta.list_count} 則。`,
+    ];
+    if (meta.cutoff_title) {
+      lines.push(`標記式截止：「${meta.cutoff_title}」以下不處理${meta.cutoff_rule === "last_prefixed" ? "（找不到預告後的廣告列，改用最後一個廣告列）" : ""}。`);
+    }
+    for (const e of meta.events ?? []) lines.push(`・${e}`);
+    for (const w of meta.warnings ?? []) lines.push(`⚠ ${w}`);
+    return lines.join("\n");
+  }
+
+  function inewsRefreshMode({ autoToggle, observeOnly, cutWatchRunning } = {}) {
+    if (autoToggle) return observeOnly ? "observe" : "full";
+    if (cutWatchRunning) return "observe";
+    return "off";
+  }
+
+  function shouldCompareInRound({
+    mode,
+    addedCount,
+    changedCount,
+    pending,
+    closedShow,
+    dividerOwed,
+    collabDocReady,
+    vanishCount,
+    hasComparableItems,
+  } = {}) {
+    if (mode === "observe") return Boolean(hasComparableItems || !collabDocReady);
+    if (mode === "full") {
+      return Boolean(addedCount || changedCount || pending || closedShow || dividerOwed || !collabDocReady || vanishCount);
+    }
+    return false;
+  }
+
+  function cutRefreshNote({ cutWatchRunning, mode, show, credError, compareError } = {}) {
+    if (!cutWatchRunning) return "";
+    if (credError) return `⚠ ${credError}`;
+    if (compareError) return "⚠ 協作比對失敗（將自動重試）";
+    if (mode === "full") return show ? `iNEWS 自動刷新中（${show}）` : "iNEWS 自動刷新中";
+    if (mode === "observe") return show ? `iNEWS 僅比對中（${show}）` : "iNEWS 僅比對中";
+    return "";
+  }
+
+  function statusBarView({ now, auto, observe, cutObserve, observeError, show, nextRoundAt, lastWrite }) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const hms = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    const hasErr = Boolean(observe && observeError);
+    const active = Boolean((auto || observe) && !hasErr);
+    const left = active && nextRoundAt ? Math.max(0, Math.ceil((nextRoundAt - now.getTime()) / 1000)) : null;
+    let tally = "自動刷新關閉";
+    if (hasErr) {
+      tally = "僅比對停擺（缺 iNEWS 帳密）";
+    } else if (observe) {
+      const tag = cutObserve ? "僅比對（供剪輯）" : "僅比對";
+      tally = show ? `${tag} ${show}` : `${tag}・連線 iNEWS 中`;
+    } else if (auto) tally = show ? `ON AIR ${show}` : "連線 iNEWS 中";
+    else if (show) tally = `${show}・自動刷新關閉`;
+    return {
+      clock: hms(now),
+      tally,
+      live: !!(active && show),
+      next: left === null ? "—" : `${Math.floor(left / 60)}:${pad(left % 60)}`,
+      lastWrite: lastWrite ? `${hms(new Date(lastWrite.at))} · ${lastWrite.count} 則` : "—",
+    };
+  }
+
+  return {
+    inewsItemsFromSummary,
+    diffInewsVersions,
+    writtenKey,
+    vanishedWrites,
+    SYNC_CONFIRM_MARGIN_MS,
+    noteWriteTimes,
+    confirmSynced,
+    holdDeleted,
+    matchLabelOf,
+    reopenForRewrite,
+    releaseForRewrite,
+    stuckReasons,
+    stuckLine,
+    heldReasonLine,
+    hhmmToMinutes,
+    broadcastMinute,
+    writeStartMinute,
+    isBeforeWriteStart,
+    isBeforeWriteStartShow,
+    dropBeforeWriteStartShows,
+    isDividerOwed,
+    needsPrelist,
+    prelistDoneAfterWrite,
+    applyPrelist,
+    slugGuardReport,
+    freshForWrite,
+    recordAutoWrite,
+    writeLogNote,
+    freshEmptyLine,
+    roundLateNote,
+    heldText,
+    noteChange,
+    COLLAB_NOT_READY,
+    isCollabNotReady,
+    isPendingWrite,
+    mergeInewsItems,
+    autoWriteCandidates,
+    keepManualCards,
+    tickManualLoad,
+    findLoadedCard,
+    carryManualLoad,
+    parseSlotSpans,
+    formatSlotSpans,
+    noteInewsRound,
+    resumeShowForProgram,
+    writeSessionSnapshot,
+    fnv1a,
+    contentPrint,
+    adoptWrittenPrints,
+    restoreWriteSession,
+    parsePrograms,
+    formatDivider,
+    pendingShows,
+    composeInewsWrite,
+    writeParts,
+    RERUN_STYLES,
+    isRerunStyle,
+    unknownReviewTargets,
+    holdLabel,
+    findMisfires,
+    describeInewsRound,
+    inewsRefreshMode,
+    shouldCompareInRound,
+    cutRefreshNote,
+    statusBarView,
+  };
+});

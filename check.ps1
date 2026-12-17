@@ -118,14 +118,18 @@ if ($LASTEXITCODE -ne 0 -and -not ($fmt -match "^Diff in")) {
 
 # ---------------------------------------------------------------- 4a. 前端寫死的設定預設值
 Step "前端不准自己寫設定預設值（?? 數字／字串／清單）"
-$appJs = [System.IO.File]::ReadAllText((Join-Path $root "app\src\app.js"))
+$appJsFiles = @(Get-ChildItem -Path "app\src" -Recurse -Include *.js -File)
 # 設定欄位後面接 `?? 常數` 或 `|| "字串"`：數字、字串、陣列、物件、true/false 都算。
 # 接變數（`?? noUploadLabel`）不算，那是「沒設定就沿用目前的值」。
 $cfgDefault = '\b(inewsCfg|inewsSettings|s|config\??\.[a-z_]+)\??\.[a-z_]+\s*(\?\?\s*(\d|"|''|`|\[|\{|true\b|false\b)|\|\|\s*("|''|`))'
 $cfgHits = @()
-foreach ($m in [regex]::Matches($appJs, $cfgDefault)) {
-  $lineNo = ($appJs.Substring(0, $m.Index) -split "`n").Count
-  $cfgHits += "app\src\app.js:$lineNo  $($m.Value)"
+foreach ($f in $appJsFiles) {
+  $srcText = [System.IO.File]::ReadAllText($f.FullName)
+  $rel = $f.FullName.Substring($root.Length + 1)
+  foreach ($m in [regex]::Matches($srcText, $cfgDefault)) {
+    $lineNo = ($srcText.Substring(0, $m.Index) -split "`n").Count
+    $cfgHits += "${rel}:$lineNo  $($m.Value)"
+  }
 }
 if ($cfgHits.Count) {
   Fail ("前端寫了設定的預設值：`n  " + ($cfgHits -join "`n  ") +
@@ -167,14 +171,14 @@ if ($hits.Count) {
 Step "文稿篩選按鈕不能連到剪輯頁的篩選"
 # 12/11：文稿頁的篩選用 querySelectorAll(".stat") 綁，剪輯頁的篩選（data-cut-filter）也是 .stat，
 # 按剪輯頁的「待確認」→ activeFilter 變 undefined、文稿清單整個變空。文稿頁只能綁 .stat[data-filter]。
-$appJs = [System.IO.File]::ReadAllText((Join-Path $root "app\src\app.js"))
+$allAppJs = ($appJsFiles | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
 $indexHtml = [System.IO.File]::ReadAllText((Join-Path $root "app\src\index.html"))
-$bareStat = [regex]::Matches($appJs, 'querySelectorAll\(\s*"\.stat"\s*\)')
+$bareStat = [regex]::Matches($allAppJs, 'querySelectorAll\(\s*"\.stat"\s*\)')
 $cutStats = [regex]::Matches($indexHtml, 'class="stat[^"]*"[^>]*data-cut-filter')
 if ($bareStat.Count -and $cutStats.Count) {
-  Fail "app.js 有 $($bareStat.Count) 處用 querySelectorAll(`".stat`") 綁全部 .stat，會連剪輯頁的 $($cutStats.Count) 個篩選按鈕一起綁；改成 .stat[data-filter]"
-} elseif (-not [regex]::IsMatch($appJs, 'querySelectorAll\(\s*"\.stat\[data-filter\]"\s*\)')) {
-  Fail "app.js 找不到文稿頁篩選按鈕的綁定（.stat[data-filter]），這個檢查要跟著改"
+  Fail "app/src JS 有 $($bareStat.Count) 處用 querySelectorAll(`".stat`") 綁全部 .stat，會連剪輯頁的 $($cutStats.Count) 個篩選按鈕一起綁；改成 .stat[data-filter]"
+} elseif (-not [regex]::IsMatch($allAppJs, 'querySelectorAll\(\s*"\.stat\[data-filter\]"\s*\)')) {
+  Fail "app/src JS 找不到文稿頁篩選按鈕的綁定（.stat[data-filter]），這個檢查要跟著改"
 } else {
   Pass "文稿篩選只綁 .stat[data-filter]（剪輯頁篩選 $($cutStats.Count) 個不受影響）"
 }
@@ -327,12 +331,14 @@ if ($node) {
 
   Step "logic.js 測試涵蓋率（只報數字，不擋）"
   $cov = @(& $node --test --experimental-test-coverage "app\tests\logic.test.js" 2>&1 | ForEach-Object { "$_" })
-  $row = $cov | Where-Object { $_ -match '\blogic\.js\s*\|' } | Select-Object -First 1
-  if ($row) {
-    $cells = $row.Split("|") | ForEach-Object { $_.Trim() }
-    $line = "logic.js 涵蓋率：行 $($cells[1])%、分支 $($cells[2])%、函式 $($cells[3])%"
-    Write-Host $line
-    $notes.Add($line)
+  $logicRows = @($cov | Where-Object { $_ -match '(?:^|\s|[/\\])(logic\.js|script\.js|evening\.js|inews\.js|cut\.js|collab\.js)\s*\|' -and $_ -notmatch '\.test\.js' })
+  if ($logicRows.Count) {
+    foreach ($row in $logicRows) {
+      $cells = $row.Split("|") | ForEach-Object { $_.Trim() }
+      $line = "$($cells[0]) 涵蓋率：行 $($cells[1])%、分支 $($cells[2])%、函式 $($cells[3])%"
+      Write-Host $line
+      $notes.Add($line)
+    }
   } else {
     $notes.Add("logic.js 涵蓋率讀不到（Node 版本可能不支援 --experimental-test-coverage）")
   }

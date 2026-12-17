@@ -3041,3 +3041,99 @@ test("cutDeliverState／cutDeliverAlerts／cutRightButtonText：搬移進度、�
   assert.deepEqual(alerts.map((a) => a.slug), ["合成C1800", "合成A1800", "合成B1800"]);
   assert.ok(alerts[1].title.includes("空間不足"));
 });
+
+test("describeInewsRound／stuckLine／freshEmptyLine：自動刷新與等待紀錄文案", () => {
+  const normal = L.describeInewsRound({
+    show: "1800",
+    now: "18:05:00",
+    switched_early: true,
+    range_start: "18:00:00",
+    start_source: "硬時間",
+    range_end: "18:05:00",
+    end_show: "1900",
+    end_source: "開播",
+    stories: [{ show: "1800" }, { show: "1700" }],
+    pending: 3,
+    retrieved: 10,
+    list_count: 15,
+    cutoff_title: "廣告",
+    cutoff_rule: "last_prefixed",
+    events: ["換節"],
+    warnings: ["有警告"],
+  });
+  assert.match(normal, /1800 節（現在 18:05:00，已提前換到這一節）/);
+  assert.match(normal, /已播出 1 則、範圍內尚未播出 3 則/);
+  assert.match(normal, /標記式截止：「廣告」/);
+  assert.match(normal, /・換節/);
+  assert.match(normal, /⚠ 有警告/);
+
+  const offAir = L.describeInewsRound({
+    show: "2200",
+    off_air: true,
+    program: "關鍵時刻",
+    now: "22:01:00",
+    range_start: "22:00:00",
+    start_source: "設定",
+    range_end: "23:00:00",
+  });
+  assert.match(offAir, /2200 停播（關鍵時刻）/);
+
+  const stuckItems = [
+    { kind: "Passed", bucket: "passed", included: true, dto: { Passed: { slug: "測試A1800" } }, inews: { key: "k1", version: "1", hold: "suspect" } },
+  ];
+  assert.equal(L.stuckLine(stuckItems, [], new Set()), "[等待寫入] 1 則還沒寫：測試A1800（可疑稿，等人工確認）");
+  assert.equal(L.stuckLine([], [], new Set()), "");
+
+  const freshLine = L.freshEmptyLine(stuckItems, [], [{ id: "h1" }], "1700", L.cardSlug);
+  assert.equal(freshLine, "[等待寫入] 寫入前再擋一次後沒有可寫的：1 則這次 session 已寫過同一版本（測試A1800）；1 則等 1700 節收尾");
+});
+
+test("cutClock／cutSeconds／cutFrameNote：剪輯清單與預覽提示", () => {
+  assert.equal(L.cutClock("18:05:12"), "18:05");
+  assert.equal(L.cutClock(""), "");
+  assert.equal(L.cutSeconds({ start: 10.2, end: 25.8 }), 16);
+  assert.equal(L.cutSeconds({ start: 10 }), null);
+
+  assert.equal(L.cutFrameNote({ player: "product" }), "");
+  assert.match(L.cutFrameNote({ player: "preview", pv: { loading: true, seconds: 30 } }), /ch04 預覽準備中/);
+  assert.equal(L.cutFrameNote({ player: "preview", pv: { error: "讀不到" } }), "⚠ ch04 預覽失敗：讀不到");
+  assert.equal(L.cutFrameNote({ player: "preview", shownFrame: { want: 5, got: null } }), "播放頭在預覽範圍外");
+  assert.equal(L.cutFrameNote({ player: "preview", shownFrame: { want: 5, got: 4 } }), "⚠ 畫面是第 4 格，時間軸是第 5 格：不能送出");
+  assert.equal(L.cutFrameNote({ player: "preview", shownFrame: { want: 5, got: 5 } }), "畫面格號已確認 ✓");
+});
+
+test("collectOtherWritten：排除本台已寫與清除 keep_refresh 舊紀錄", () => {
+  const item = (slug, show, extra = {}) => ({
+    kind: "Passed",
+    bucket: "passed",
+    alreadyInDoc: true,
+    docInShow: true,
+    dto: { Passed: { slug, time: "18:05:00" } },
+    inews: show ? { show, key: slug, version: "1" } : null,
+    ...extra,
+  });
+  const loggedSlugs = new Set(["1800|抓新稿1800", "1800|已記稿1800"]);
+  const writtenStories = new Map([["k1", { show: "1800", slug: "本台稿1800" }]]);
+  const res = L.collectOtherWritten(
+    [
+      item("本台稿1800", "1800"),
+      item("手動稿1800", null),
+      item("已記稿1800", "1800"),
+      item("抓新稿1800", "1800", { matchStatus: "keep_refresh" }),
+      item("別台稿1800", "1800"),
+    ],
+    {
+      writtenStories,
+      writtenSlugs: new Set(["手動稿1800"]),
+      writtenPrints: new Set(),
+      loggedSlugs,
+      slugOf: L.cardSlug,
+      timeOf: (i) => i.dto.Passed.time,
+    },
+  );
+  assert.deepEqual(res.clearedSlugs, ["1800|抓新稿1800"]);
+  assert.deepEqual(res.entries.map((e) => e.slug), ["抓新稿1800", "別台稿1800"]);
+  assert.equal(loggedSlugs.has("1800|別台稿1800"), true);
+  assert.equal(res.logLine, "[別台寫入] 已在文件、不是這台寫的：2 則（抓新稿1800、別台稿1800）｜播出 18:05:00、18:05:00");
+});
+
