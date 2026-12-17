@@ -299,7 +299,7 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
     video = (["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28"] if has_nvenc(ffmpeg)
              else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26"])
     try:
-        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *open_range_args(segs, a, b, work, skip_ahead=True),
+        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *open_range_args(segs, a, b, work, skip_ahead=True, ffmpeg=ffmpeg),
                         "-map", "0:v:0", "-map", "0:a:0",
                         "-vf", "setpts=PTS-STARTPTS,bwdif=mode=send_frame:parity=tff,scale=960:540", *video, "-g", "1",
                         "-fps_mode", "passthrough", "-af", "asetpts=PTS-STARTPTS",
@@ -387,7 +387,7 @@ def thumbs(segs, a: float, b: float, count: int, out_dir: Path, ffmpeg: str) -> 
     first = frame_time(segs, a)
     k = max(round(max(round((b - a) / FRAME), 1) / count), 1)
     try:
-        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *open_range_args(segs, a, b, work, skip_ahead=True),
+        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *open_range_args(segs, a, b, work, skip_ahead=True, ffmpeg=ffmpeg),
                         "-map", "0:v:0", "-vf", f"select='not(mod(n\\,{k}))',scale=192:108",
                         "-fps_mode", "passthrough", "-frames:v", str(count), "-q:v", "5",
                         str(out_dir / "%04d.jpg")],
