@@ -292,8 +292,8 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
     Every frame is a keyframe (`-g 1`) and frames pass through untouched, so the page's seek lands on the
     exact frame, never on a nearby keyframe (spec §4.4.1). Its frame 0 is `frame_time(segs, a)`, stamped 0 s
     (setpts: the read starts half a frame early, which used to stamp frame 0 at 0.033 s)."""
-    if not 0.5 <= b - a <= 600:
-        raise ValueError(f"預覽範圍 {b - a:.1f} 秒不在 0.5～600 秒")
+    if not 0.5 <= b - a <= 1200:
+        raise ValueError(f"預覽範圍 {b - a:.1f} 秒不在 0.5～1200 秒")
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
     video = (["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28"] if has_nvenc(ffmpeg)
@@ -316,8 +316,8 @@ def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> Path
     Those files are 960x540, deinterlaced and every frame a keyframe, so the joiner's `inpoint` lands on the
     exact frame (`round((a - start) / FRAME)`, as `open_range_args`) and nothing has to be decoded: well
     under a second instead of 5-9 s. Same frame count; frame 0 is `frame_time(segs, a)`."""
-    if not 0.5 <= b - a <= 600:
-        raise ValueError(f"預覽範圍 {b - a:.1f} 秒不在 0.5～600 秒")
+    if not 0.5 <= b - a <= 1200:
+        raise ValueError(f"預覽範圍 {b - a:.1f} 秒不在 0.5～1200 秒")
     chosen = segments_between(proxy_segs, a, b)
     if not chosen:
         raise FileNotFoundError(f"沒有預覽檔涵蓋 {format_clock(a)}-{format_clock(b)}")

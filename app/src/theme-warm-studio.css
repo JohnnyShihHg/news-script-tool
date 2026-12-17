@@ -2,7 +2,7 @@
    只在 [data-theme="warm-studio"] 生效，完全不影響其他六套既有主題。
    重點：
    1. 暖米色護眼卡片視覺（與 warm 同語系，降低切換門檻）；
-   2. 剪輯頁最上方顯示四階段視覺進度條卡片（取代純文字狀態列）；
+   2. 720p 一頁內完整顯示監看畫面＋時間軸＋主操作按鈕，重新輸出或等待中時於按鈕下方展開四階段視覺進度條卡片；
    3. 時間軸兩端顯示明顯的「起點／終點」把手標籤與主操作按鈕色階；
    4. 下方完整維持節次、樣式、寫入、起訖、2B 帶子、片尾檢查、成品等資訊。 */
 
@@ -107,22 +107,26 @@
 [data-theme="warm-studio"] .cut-detail {
   background: var(--bg);
   border-radius: 12px;
-  padding: 14px 16px;
+  padding: 10px 14px;
 }
 
 [data-theme="warm-studio"] .cut-head {
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
-/* 上方四階段視覺進度條卡片（本風格專屬顯示） */
+/* 四階段視覺進度條卡片（輸出中／等待中／異常時顯示於操作列下方，平時隱藏讓 720p 一頁看齊） */
 [data-theme="warm-studio"] .cut-stepper-card {
   display: block;
-  margin: 0 0 12px;
+  margin: 0 0 10px;
   padding: 12px 14px;
   background: #ffffff;
   border: 1px solid var(--border);
   border-radius: 12px;
   box-shadow: 0 1px 3px rgba(58, 50, 41, 0.05);
+}
+
+[data-theme="warm-studio"] .cut-stepper-card.hidden {
+  display: none;
 }
 
 [data-theme="warm-studio"] .cut-stepper-top {
@@ -309,12 +313,18 @@
   display: none;
 }
 
-/* 剪輯器與時間軸：保留深色監看，強化「起點／終點」視覺把手 */
+/* 剪輯器與時間軸：保留深色監看，限制高度讓 720p 一頁看齊畫面＋時間軸＋操作鍵，並強化「起點／終點」把手 */
 [data-theme="warm-studio"] .cut-editor {
   border-radius: 12px;
   border: 1px solid #30343d;
   box-shadow: 0 2px 8px rgba(58, 50, 41, 0.08);
-  margin-bottom: 12px;
+  margin-bottom: 8px;
+}
+
+[data-theme="warm-studio"] .cut-editor .cut-video,
+[data-theme="warm-studio"] .cut-detail > .cut-video {
+  max-height: clamp(200px, 40vh, 520px);
+  object-fit: contain;
 }
 
 [data-theme="warm-studio"] .cut-tl-h {
@@ -365,7 +375,7 @@
 [data-theme="warm-studio"] .cut-actions {
   flex-wrap: wrap;
   gap: 8px;
-  margin: 10px 0 12px;
+  margin: 8px 0 10px;
 }
 
 [data-theme="warm-studio"] .cut-actions button {
@@ -431,12 +441,8 @@
   color: var(--muted);
 }
 
-/* 頂部自動剪輯運作燈號 */
-[data-theme="warm-studio"] .cut-watch.cut-watch-on {
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--ok-bg);
-  border: 1px solid #c5e2cd;
-  color: var(--ok);
-  font-weight: 600;
+/* 工具列「顯示不處理的」勾選丸微調 */
+[data-theme="warm-studio"] .toolbar .checkbox-row:has(input:checked) {
+  background: var(--info-bg);
+  color: var(--accent);
 }

@@ -2887,12 +2887,19 @@ test("cutWheelZoom：Ctrl+滾輪放大縮小；縮到 view 邊界再往下滾自
   assert.equal(widened.edit.extra, 1);
   assert.ok(widened.edit.view.a < base.view.a && widened.edit.view.b > base.view.b);
 
-  // 達 CUT_WIDEN_MAX 上限後不再無限擴大
+  // 達 1200 秒預覽上限（CUT_PREVIEW_MAX_SECONDS）後停止擴大，避免超過後端限制
+  assert.equal(L.CUT_PREVIEW_MAX_SECONDS, 1200);
   let cur = base;
-  for (let i = 0; i < L.CUT_WIDEN_MAX; i++) cur = L.cutWiden(cur);
+  let guard = 0;
+  while (L.cutCanWiden(cur) && guard++ < 50) cur = L.cutWiden(cur);
+  assert.ok(guard > 10 && guard < 30, `預期約 18 次內達上限，實際 ${guard}`);
+  assert.equal(L.cutCanWiden(cur), false);
+  assert.ok((cur.view.b - cur.view.a + 1) * L.CUT_FRAME <= L.CUT_PREVIEW_MAX_SECONDS);
   const capped = L.cutWheelZoom(cur, 100, 1000);
   assert.equal(capped.widened, false);
-  assert.equal(capped.edit.extra, L.CUT_WIDEN_MAX);
+  assert.equal(capped.edit.extra, cur.extra);
+  const sameWiden = L.cutWiden(cur);
+  assert.equal(sameWiden.extra, cur.extra);
 
   // deltaY = 0 或 null edit 不動
   assert.equal(L.cutWheelZoom(base, 0, 1000).widened, false);

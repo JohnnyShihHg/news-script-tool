@@ -1894,8 +1894,19 @@
     return h * 3600 + mi * 60 + se + (m[4] ? Number(`0.${m[4]}`) : 0);
   }
 
-  /** 「擴大範圍」：顯示範圍前後各多 30 秒，起訖不動，縮放回到看全部。 */
+  /** 預覽範圍最大總長度（秒），跟剪輯程式 review.preview 的 1200 秒（20 分鐘）上限對齊。 */
+  const CUT_PREVIEW_MAX_SECONDS = 1200;
+
+  /** 還能不能再往前後各擴大 30 秒而不超過後端預覽上限（1200 秒）。 */
+  function cutCanWiden(edit) {
+    if (!edit) return false;
+    const next = cutView(edit.baseIn, edit.baseOut, (edit.extra ?? 0) + 1);
+    return (next.b - next.a + 1) * CUT_FRAME <= CUT_PREVIEW_MAX_SECONDS;
+  }
+
+  /** 「擴大範圍」：顯示範圍前後各多 30 秒（不超過 1200 秒預覽上限），起訖不動，縮放回到看全部。 */
   function cutWiden(edit) {
+    if (!cutCanWiden(edit)) return { ...edit, zoom: edit.view };
     const extra = edit.extra + 1;
     const view = cutView(edit.baseIn, edit.baseOut, extra);
     return { ...edit, extra, view, zoom: view };
@@ -1903,8 +1914,6 @@
 
   /** 時間軸最少顯示幾格（放到最大約 3 秒）。 */
   const CUT_ZOOM_MIN = 90;
-  /** Ctrl＋滾輪自動擴大範圍的上限次數（12 次＝前後各多 6 分鐘，避免連續快滾一次要求數小時預覽）。 */
-  const CUT_WIDEN_MAX = 12;
 
   /**
    * 縮放（Ctrl＋滾輪）：時間軸只畫 zoom 這一段（在 view 裡面）。factor < 1 放大、> 1 縮小，
@@ -1923,14 +1932,14 @@
   /**
    * 時間軸 Ctrl＋滾輪縮放與自動擴大：
    * - deltaY < 0（往上滾）：放大檢視（不重抓預覽）。
-   * - deltaY > 0（往下滾）：還沒縮到目前 view 邊界就縮小；若已經看滿整段 view 且未達擴大上限，
+   * - deltaY > 0（往下滾）：還沒縮到目前 view 邊界就縮小；若已經看滿整段 view 且未達 1200 秒上限，
    *   自動前後各擴大 30 秒（回傳 `widened: true`，讓前端防抖重抓預覽與縮圖）。
    */
   function cutWheelZoom(edit, deltaY, anchor) {
     if (!edit) return { edit, widened: false };
     if (deltaY > 0) {
       const atFull = edit.zoom.a <= edit.view.a && edit.zoom.b >= edit.view.b;
-      if (atFull && (edit.extra ?? 0) < CUT_WIDEN_MAX) {
+      if (atFull && cutCanWiden(edit)) {
         return { edit: cutWiden(edit), widened: true };
       }
       return { edit: cutZoom(edit, 1.25, anchor), widened: false };
@@ -2431,7 +2440,8 @@
     cutEditMoveTo,
     cutParseClock,
     cutWiden,
-    CUT_WIDEN_MAX,
+    CUT_PREVIEW_MAX_SECONDS,
+    cutCanWiden,
     cutZoom,
     cutWheelZoom,
     cutProgressState,

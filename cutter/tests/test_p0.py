@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from unittest import mock
 
-from news_cut import auto, deliver
+from news_cut import auto, deliver, review
 from news_cut.index import Row
 from news_cut.recording import Segment
 
@@ -83,6 +83,17 @@ class P0CutterTests(unittest.TestCase):
             self.assertTrue(auto._invalidate_stale_review(root, day, "抓新稿1800"))
             self.assertFalse(f1.exists())
             self.assertTrue(f2.exists())
+
+    def test_preview_range_cap_is_1200_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "pv.mp4"
+            with self.assertRaisesRegex(ValueError, "1200"):
+                review.preview([], 0.0, 1201.0, out, "ffmpeg")
+            with self.assertRaisesRegex(ValueError, "1200"):
+                review.preview_copy([], 0.0, 1201.0, out, "ffmpeg")
+            # 1200 秒以內應通過範圍檢查（無代理檔時進入 FileNotFoundError，而非 ValueError）
+            with self.assertRaises(FileNotFoundError):
+                review.preview_copy([], 0.0, 1200.0, out, "ffmpeg")
 
 
 if __name__ == "__main__":

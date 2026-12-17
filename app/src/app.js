@@ -103,6 +103,7 @@ const {
   cutEditForRecord,
   cutEditMoveTo,
   cutParseClock,
+  cutCanWiden,
   cutWiden,
   cutWheelZoom,
   cutProgressState,
@@ -4396,19 +4397,19 @@ function renderCutDetail() {
       <h3>${escapeHtml(cutSelected)}</h3>
       <span class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
     </div>
-    <div id="cutStepper" class="cut-stepper-card"></div>
     ${cutEdit ? editor : video}
     <div class="cut-actions">
       <button id="cutRightBtn" class="${right ? "" : "primary"}" ${rec.status === "已剪輯" ? "" : "disabled"}
-        title="${right ? "撤回「對」" : "這則剪得對（記進正確率）"}">${right ? "撤回「對」" : "對"}</button>
-      ${cutEdit ? `<button id="cutRecutBtn" title="用時間軸上的起訖重新出片（舊成品搬到 舊版\\）">重新出片</button>
-      <button id="cutUndoBtn" title="起訖回到目前成品的位置">還原</button>
-      <button id="cutWidenBtn" title="時間軸前後各多 30 秒（起點錯很多時用）">擴大範圍</button>
+        title="${right ? "撤回「已確認」" : "這則剪得對（記進正確率）"}">${right ? "✓ 已確認（撤回）" : "✓ 確認沒問題"}</button>
+      ${cutEdit ? `<button id="cutRecutBtn" title="用時間軸上的起訖重新輸出影片（舊成品搬到 舊版\\）">▶ 重新輸出影片</button>
+      <button id="cutUndoBtn" title="起訖回到目前成品的位置">↺ 還原起訖</button>
+      <button id="cutWidenBtn" title="時間軸前後各多 30 秒（起點錯很多時用）">↔ 擴大範圍</button>
       <input id="cutGotoTime" class="cut-goto" size="8" placeholder="13:22:16" title="起點直接移到這個時間（文稿上的播出時間）">
       <button id="cutGotoBtn" title="起點移到左邊輸入的時間，長度不變">移到</button>` : ""}
-      <button id="cutRevealBtn" ${rec.output ? "" : "disabled"}>開資料夾</button>
+      <button id="cutRevealBtn" ${rec.output ? "" : "disabled"}>📂 開啟成品資料夾</button>
       <span id="cutActionNote" class="muted"></span>
     </div>
+    <div id="cutStepper" class="cut-stepper-card hidden"></div>
     <div id="cutRequestNote" class="cut-request-note hidden"></div>
     <div class="cut-info">
       ${kv("節次", rec.show)}
@@ -4544,6 +4545,7 @@ function cutWireTimeline(rec) {
     renderCutTimeline();
   });
   el("cutWidenBtn").addEventListener("click", () => {
+    if (!cutCanWiden(cutEdit)) return;
     cutEdit = cutWiden(cutEdit);
     cutThumbsDrawn = -1;
     cutLoadMedia();
@@ -4816,7 +4818,7 @@ function renderCutTimeline() {
     <span><small>IN</small>${cutTimecode(inT)}</span>
     <span><small>OUT</small>${cutTimecode(cutTimeOf(edit, edit.outF))}</span>
     <span><small>DUR</small>${(frames * CUT_FRAME).toFixed(2)}s · ${frames}f</span>
-    ${edited ? `<span class="cut-io-flag">已改，按「重新出片」才生效</span>` : ""}`;
+    ${edited ? `<span class="cut-io-flag">已改，按「重新輸出影片」才生效</span>` : ""}`;
   el("cutMonitorSrc").textContent = cutPlayer === "preview" ? "ch04 預覽" : "成品";
 
   const req = cutRequestState(cutSelected, cutDay.pending, cutDay.results, Date.now());
@@ -4825,8 +4827,11 @@ function renderCutTimeline() {
   const recut = el("cutRecutBtn");
   recut.disabled = !edited || busy || mismatch;
   recut.classList.toggle("primary", edited && !busy && !mismatch);
-  recut.title = busy ? "上一個重剪需求還在處理" : mismatch ? "預覽畫面的格號跟時間軸對不上，不能送出" : "用時間軸上的起訖重新出片（舊成品搬到 舊版\\）";
+  recut.title = busy ? "上一個重剪需求還在處理" : mismatch ? "預覽畫面的格號跟時間軸對不上，不能送出" : "用時間軸上的起訖重新輸出影片（舊成品搬到 舊版\\）";
   el("cutUndoBtn").disabled = !edited;
+  const canWiden = cutCanWiden(edit);
+  el("cutWidenBtn").disabled = !canWiden;
+  el("cutWidenBtn").title = canWiden ? "時間軸前後各多 30 秒（起點錯很多時用）" : "已達預覽最大範圍上限（20 分鐘）";
   el("cutShowProductBtn").classList.toggle("active", cutPlayer === "product");
   el("cutShowPreviewBtn").classList.toggle("active", cutPlayer === "preview");
 
@@ -4853,29 +4858,35 @@ function renderCutRequestNote() {
   if (stepper) {
     const rec = cutDay.state[cutSelected];
     const review = cutDay.reviews[cutSelected];
-    const p = cutProgressState(rec, review, st);
-    stepper.className = `cut-stepper-card kind-${p.kind}`;
-    const glyph = (state, i) =>
-      state === "done" ? "✓" : state === "active" ? `<span class="cut-step-glyph">↻</span>` : state === "warn" || state === "error" ? "!" : String(i + 1);
-    stepper.innerHTML = `
-      <div class="cut-stepper-top">
-        <div class="cut-stepper-steps">
-          ${p.steps
-            .map(
-              (s, i) =>
-                `<div class="cut-step-node step-${s.state}"><span class="cut-step-dot">${glyph(s.state, i)}</span><span class="cut-step-label">${escapeHtml(s.label)}</span></div>`,
-            )
-            .join("")}
+    const showStepper = st.kind !== "none" || rec?.status === "等待中";
+    if (!showStepper) {
+      stepper.className = "cut-stepper-card hidden";
+      stepper.innerHTML = "";
+    } else {
+      const p = cutProgressState(rec, review, st);
+      stepper.className = `cut-stepper-card kind-${p.kind}`;
+      const glyph = (state, i) =>
+        state === "done" ? "✓" : state === "active" ? `<span class="cut-step-glyph">↻</span>` : state === "warn" || state === "error" ? "!" : String(i + 1);
+      stepper.innerHTML = `
+        <div class="cut-stepper-top">
+          <div class="cut-stepper-steps">
+            ${p.steps
+              .map(
+                (s, i) =>
+                  `<div class="cut-step-node step-${s.state}"><span class="cut-step-dot">${glyph(s.state, i)}</span><span class="cut-step-label">${escapeHtml(s.label)}</span></div>`,
+              )
+              .join("")}
+          </div>
+          <span class="cut-stepper-pct">${escapeHtml(p.badge)}</span>
         </div>
-        <span class="cut-stepper-pct">${escapeHtml(p.badge)}</span>
-      </div>
-      <div class="cut-step-track"><div class="cut-step-fill${p.animated ? " animated" : ""}" id="cutStepFill"></div></div>
-      <div class="cut-stepper-foot">
-        <span class="cut-stepper-caption">${escapeHtml(p.caption)}</span>
-        <span class="cut-stepper-sub">${escapeHtml(p.sub)}</span>
-      </div>`;
-    const fill = el("cutStepFill");
-    if (fill) fill.style.width = `${p.percent}%`;
+        <div class="cut-step-track"><div class="cut-step-fill${p.animated ? " animated" : ""}" id="cutStepFill"></div></div>
+        <div class="cut-stepper-foot">
+          <span class="cut-stepper-caption">${escapeHtml(p.caption)}</span>
+          <span class="cut-stepper-sub">${escapeHtml(p.sub)}</span>
+        </div>`;
+      const fill = el("cutStepFill");
+      if (fill) fill.style.width = `${p.percent}%`;
+    }
   }
   if (cutEdit) renderCutTimeline();
 }
@@ -4903,7 +4914,7 @@ async function cutSubmitRecut() {
 /** 時間軸改了還沒送出就要離開這則：先問。 */
 function cutLeaveOk() {
   if (!cutEdit || !cutEdited(cutEdit)) return true;
-  return window.confirm(`「${cutSelected}」的起訖改了還沒按「重新出片」，要放棄修改嗎？`);
+  return window.confirm(`「${cutSelected}」的起訖改了還沒按「重新輸出影片」，要放棄修改嗎？`);
 }
 
 // ← → I O 空白 Esc（§4.4）。游標在輸入框或設定視窗裡時不搶。

@@ -789,6 +789,33 @@ select {
 .settings-body > .settings-sub:first-child { margin-top: 2px; padding-top: 0; border-top: none; }
 
 .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: var(--fs-m); margin-bottom: 8px; }
+.toolbar .checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 0 4px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: var(--fs-s);
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.toolbar .checkbox-row:hover { background: var(--subtle); color: var(--text); }
+.toolbar .checkbox-row:has(input:checked) { background: var(--subtle); color: var(--text); font-weight: 600; }
+.toolbar .checkbox-row:has(input:focus-visible) {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 1px;
+}
+.toolbar .checkbox-row input[type="checkbox"] {
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.toolbar .checkbox-row input[type="checkbox"]:focus-visible { outline: none; }
 
 .settings-punct-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: var(--fs-m); }
 .settings-punct-half { width: 20px; text-align: center; font-weight: 600; font-family: var(--mono); }
@@ -1321,10 +1348,78 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 .cut-req-error { background: var(--danger-bg); color: var(--danger); }
 
 /* 自動剪輯監看開關（剪輯頁工具列） */
-.cut-watch { display: inline-flex; align-items: center; gap: 8px; margin-right: 10px; font-size: 12px; }
-.cut-watch-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
-.cut-watch-on .cut-watch-dot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
-.cut-watch-stopping .cut-watch-dot { background: var(--warn); }
-.cut-watch-lost .cut-watch-dot, .cut-watch-error .cut-watch-dot { background: var(--danger); }
-.cut-watch-lost, .cut-watch-error { color: var(--danger); }
+.cut-watch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 10px;
+  padding: 3px 6px 3px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--subtle);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.3;
+}
+.cut-watch-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.cut-watch.cut-watch-on {
+  background: var(--onair);
+  border-color: var(--onair);
+  color: #fff;
+  font-weight: 600;
+  animation: onair-breathe 2.8s ease-in-out infinite;
+}
+.cut-watch.cut-watch-on .cut-watch-dot {
+  background: #fff;
+  box-shadow: 0 0 6px #fff;
+  animation: onair-dot 2.8s ease-in-out infinite;
+}
+.cut-watch.cut-watch-stopping {
+  background: var(--warn-bg);
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  color: var(--warn);
+  font-weight: 600;
+}
+.cut-watch.cut-watch-stopping .cut-watch-dot { background: var(--warn); }
+.cut-watch.cut-watch-lost, .cut-watch.cut-watch-error {
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  color: var(--danger);
+  font-weight: 600;
+}
+.cut-watch.cut-watch-lost .cut-watch-dot, .cut-watch.cut-watch-error .cut-watch-dot { background: var(--danger); }
 #cutWatchText { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#cutWatchBtn {
+  border-radius: 999px;
+  padding: 2px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  transition: background 0.15s, border-color 0.15s, color 0.15s, filter 0.15s;
+}
+.cut-watch.cut-watch-on #cutWatchBtn {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.55);
+  color: #fff;
+}
+.cut-watch.cut-watch-on #cutWatchBtn:hover:not(:disabled) {
+  background: #fff;
+  border-color: #fff;
+  color: var(--onair);
+}
+.cut-watch.cut-watch-off #cutWatchBtn,
+.cut-watch.cut-watch-lost #cutWatchBtn,
+.cut-watch.cut-watch-error #cutWatchBtn {
+  background: var(--onair);
+  border-color: var(--onair);
+  color: #fff;
+}
+.cut-watch.cut-watch-off #cutWatchBtn:hover:not(:disabled),
+.cut-watch.cut-watch-lost #cutWatchBtn:hover:not(:disabled),
+.cut-watch.cut-watch-error #cutWatchBtn:hover:not(:disabled) {
+  filter: brightness(1.08);
+  color: #fff;
+}
