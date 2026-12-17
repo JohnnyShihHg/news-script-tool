@@ -224,6 +224,11 @@
     return rec && Number.isFinite(rec.start) && Number.isFinite(rec.end) ? Math.round(rec.end - rec.start) : null;
   }
 
+  /** 剪輯詳情區顯示在 slug 下方的標題文字（空白時回傳空字串，不重複顯示 slug）。 */
+  function cutDetailTitle(rec) {
+    return String(rec?.title || "").trim();
+  }
+
   /** ch04 預覽格號與載入狀態的右欄提示字。 */
   function cutFrameNote({ player, pv, shownFrame } = {}) {
     if (player !== "preview") return "";
@@ -641,6 +646,7 @@
     cutLabel,
     cutClock,
     cutSeconds,
+    cutDetailTitle,
     cutFrameNote,
     cutAiredAt,
     cutRows,

@@ -331,6 +331,7 @@
     }
     const label = L.cutLabel(rec, review);
     const secs = L.cutSeconds(rec);
+    const title = L.cutDetailTitle(rec);
     const kv = (k, v) => (v ? `<div class="cut-kv"><small>${k}</small><span>${escapeHtml(String(v))}</span></div>` : "");
     const notes = [rec.reason, ...(rec.notes || [])].filter(Boolean);
     const video = rec.output
@@ -375,8 +376,11 @@
       : "";
     box.innerHTML = `
       <div class="cut-head">
-        <h3>${escapeHtml(S.cutSelected)}</h3>
-        <span id="cutHeadTag" class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
+        <div class="cut-head-main">
+          <h3>${escapeHtml(S.cutSelected)}</h3>
+          <span id="cutHeadTag" class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
+        </div>
+        ${title ? `<div id="cutHeadTitle" class="cut-title">${escapeHtml(title)}</div>` : ""}
       </div>
       ${S.cutEdit ? editor : video}
       <div class="cut-actions">

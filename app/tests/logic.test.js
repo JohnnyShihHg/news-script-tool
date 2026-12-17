@@ -3088,11 +3088,15 @@ test("describeInewsRound／stuckLine／freshEmptyLine：自動刷新與等待紀
   assert.equal(freshLine, "[等待寫入] 寫入前再擋一次後沒有可寫的：1 則這次 session 已寫過同一版本（測試A1800）；1 則等 1700 節收尾");
 });
 
-test("cutClock／cutSeconds／cutFrameNote：剪輯清單與預覽提示", () => {
+test("cutClock／cutSeconds／cutDetailTitle／cutFrameNote：剪輯清單與詳情標題", () => {
   assert.equal(L.cutClock("18:05:12"), "18:05");
   assert.equal(L.cutClock(""), "");
   assert.equal(L.cutSeconds({ start: 10.2, end: 25.8 }), 16);
   assert.equal(L.cutSeconds({ start: 10 }), null);
+  assert.equal(L.cutDetailTitle({ title: "  合成焦點新聞 標題測試範例  " }), "合成焦點新聞 標題測試範例");
+  assert.equal(L.cutDetailTitle({ title: "   " }), "");
+  assert.equal(L.cutDetailTitle({}), "");
+  assert.equal(L.cutDetailTitle(null), "");
 
   assert.equal(L.cutFrameNote({ player: "product" }), "");
   assert.match(L.cutFrameNote({ player: "preview", pv: { loading: true, seconds: 30 } }), /ch04 預覽準備中/);

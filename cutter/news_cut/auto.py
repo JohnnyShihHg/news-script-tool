@@ -237,8 +237,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         if o and o["status"] in (DONE, SKIP, NOCLIP) and not (o["status"] == NOCLIP and redo):
             recs[key] = Record(**o)
             continue
-        rec = Record(ev.slug, ev_clock, ev.manual, updated=f"{now:%Y-%m-%d %H:%M:%S}",
-                     replace_old=replace_old.get(key, ""))
+        rec = Record(ev.slug, ev_clock, ev.manual, title=found.get(ev.slug, ("", ""))[1],
+                     updated=f"{now:%Y-%m-%d %H:%M:%S}", replace_old=replace_old.get(key, ""))
         if refresh_note:
             rec.notes.append(refresh_note)
         recs[key] = rec
@@ -269,7 +269,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         rec.show = (r.show or sources.section_at(secs, ev.when)) if (used_air and ev.other) else (sources.section_at(secs, ev.when) or r.show)
         rec.style = r.style
         bars = story_bars(r)
-        rec.title = found.get(ev.slug, ("", ""))[1] or (bars[0] if bars else "")
+        rec.title = rec.title or (bars[0] if bars else "")
         style_lower = r.style.strip().lower()
         live = style_lower in live_styles
         if not style_lower and "推播" in ev.slug and live_styles:

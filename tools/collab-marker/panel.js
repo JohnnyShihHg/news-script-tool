@@ -101,7 +101,7 @@
   style.textContent = [
     ":host{all:initial}",
     "*{box-sizing:border-box;font-family:system-ui,-apple-system,'Microsoft JhengHei',sans-serif}",
-    ".box{width:320px;background:#fff;color:#1a1a1a;border:1px solid #d0d0d0;border-radius:10px;",
+    ".box{width:320px;background:#fff;color:#1a1a1a;border:1px solid #d0d0d0;border-radius:8px;",
     "box-shadow:0 8px 28px rgba(0,0,0,.18);overflow:hidden}",
     ".hd{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;",
     "background:#f3f4f6;border-bottom:1px solid #e0e0e0;cursor:move;user-select:none}",
@@ -118,7 +118,7 @@
     ".item{padding:6px 0;border-top:1px solid #eee}",
     ".item:first-child{border-top:0}",
     ".slug{font-weight:600;word-break:break-all}",
-    ".tag{display:inline-block;margin-top:3px;padding:1px 7px;border-radius:999px;font-size:12px}",
+    ".tag{display:inline-block;margin-top:3px;padding:1px 7px;border-radius:4px;font-size:12px}",
     ".no{background:#fee2e2;color:#991b1b}",
     ".ok{background:#dcfce7;color:#166534}",
     ".ot{background:#fef3c7;color:#92400e}",

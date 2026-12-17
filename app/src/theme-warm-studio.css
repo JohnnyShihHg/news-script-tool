@@ -43,11 +43,11 @@
   50% { box-shadow: 0 0 0 6px rgba(217, 107, 43, 0); }
 }
 
-/* 左側剪輯清單：改為圓角卡片＋狀態色丸＋出片中迷你進度條 */
+/* 左側剪輯清單：改為圓角卡片＋狀態標籤＋出片中迷你進度條 */
 [data-theme="warm-studio"] .cut-list {
   padding: 8px;
   background: var(--panel);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
 }
 
 [data-theme="warm-studio"] .cut-divider {
@@ -64,7 +64,7 @@
   margin-bottom: 6px;
   padding: 9px 11px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: #ffffff;
   transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
@@ -92,7 +92,7 @@
   right: 10px;
   bottom: 3px;
   height: 3px;
-  border-radius: 999px;
+  border-radius: 2px;
   background: linear-gradient(90deg, #d96b2b, #f2a23a);
   background-size: 32px 32px;
   animation: warmStudioStripes 1s linear infinite;
@@ -131,7 +131,7 @@
 
 [data-theme="warm-studio"] .cut-detail {
   background: var(--bg);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 8px 14px 10px;
 }
 
@@ -146,7 +146,7 @@
   padding: 12px 14px;
   background: #ffffff;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   box-shadow: 0 1px 3px rgba(58, 50, 41, 0.05);
 }
 
@@ -269,7 +269,7 @@
 
 [data-theme="warm-studio"] .cut-step-track {
   height: 9px;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: var(--subtle);
   overflow: hidden;
   margin-bottom: 8px;
@@ -277,7 +277,7 @@
 
 [data-theme="warm-studio"] .cut-step-fill {
   height: 100%;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: linear-gradient(90deg, #d96b2b, #f2a23a);
   transition: width 0.25s ease;
 }
@@ -340,7 +340,7 @@
 
 /* 剪輯器與時間軸：保留深色監看，限制高度讓 720p 一頁看齊畫面＋時間軸＋操作鍵，並強化「起點／終點」把手 */
 [data-theme="warm-studio"] .cut-editor {
-  border-radius: 12px;
+  border-radius: var(--radius-xl);
   border: 1px solid #30343d;
   box-shadow: 0 2px 8px rgba(58, 50, 41, 0.08);
   margin-bottom: 8px;
@@ -348,7 +348,7 @@
 
 [data-theme="warm-studio"] .cut-editor .cut-video,
 [data-theme="warm-studio"] .cut-detail > .cut-video {
-  max-height: clamp(160px, calc(100vh - 425px), 600px);
+  max-height: clamp(160px, calc(100vh - 445px), 600px);
   object-fit: contain;
 }
 
@@ -385,7 +385,7 @@
   top: 50%;
   transform: translateY(-50%);
   padding: 2px 6px;
-  border-radius: 5px;
+  border-radius: var(--radius-md);
   background: #148f96;
   color: #ffffff;
   font-size: 11px;
@@ -430,7 +430,7 @@
 }
 
 [data-theme="warm-studio"] .cut-actions button {
-  border-radius: 9px;
+  border-radius: var(--radius-md);
   padding: 6px 11px;
   font-size: 13px;
   font-weight: 600;
@@ -469,7 +469,7 @@
 }
 
 [data-theme="warm-studio"] .cut-goto {
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: #fffdf8;
   border: 1px solid var(--border);
   padding: 6px 8px;
@@ -479,7 +479,7 @@
 [data-theme="warm-studio"] .cut-info {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 12px 14px;
   gap: 10px 16px;
 }
@@ -489,11 +489,11 @@
   padding: 10px 14px 10px 26px;
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   color: var(--muted);
 }
 
-/* 工具列「顯示不處理的」勾選丸微調 */
+/* 工具列「顯示不處理的」勾選鈕微調 */
 [data-theme="warm-studio"] .toolbar .checkbox-row:has(input:checked) {
   background: var(--info-bg);
   color: var(--accent);
