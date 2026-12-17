@@ -1,5 +1,6 @@
 use crate::config::{AnnotationsConfig, CleanConfig, FilterConfig};
 use crate::model::StyleClass;
+use crate::text_fold::fold_lower;
 
 /// Symbols producers leave at the start of a line as iNews control runs (`.^_^`).
 /// `-` is deliberately excluded: a leading dash can be legitimate prose.
@@ -17,16 +18,8 @@ fn has_cjk(s: &str) -> bool {
     })
 }
 
-/// Remove the hand-typed markers producers leave in script bodies.
-///
-/// Scope is deliberately narrow: the START of a line (`..早安你好`), the very END of
-/// the body (`。##`), and lines that are nothing but a note (`##`, `OK`). Punctuation
-/// inside a sentence is never touched — a regex cannot tell a stray dot from a real
-/// one mid-prose, and a wrong guess edits a script that goes to air.
-///
-/// Runs BEFORE punctuation normalization on purpose: that pass rewrites `.` to `、`,
-/// so a leading `..` would no longer be recognisable by the time it got here.
-/// URL spans are masked out using the same detection the punctuation pass uses.
+/// Strip leading/line-only producer markers and trailing junk.
+/// Must run BEFORE `punctuation::normalize` (which rewrites `.` to `、`); never edits mid-sentence punctuation.
 pub fn strip_body_markers(body: &str, cfg: &CleanConfig) -> String {
     let mut out_lines: Vec<String> = Vec::new();
 
@@ -104,37 +97,21 @@ fn strip_line_markers(line: &str) -> String {
         }
     }
 
-    // Only the leading run is removed. Punctuation sitting inside prose is left
-    // exactly as typed: there is no reliable way to tell a stray dot from a real one
-    // mid-sentence, and guessing wrong rewrites a script that goes to air.
+    // Only the leading run is removed; mid-sentence punctuation is never altered.
     line[start..].to_string()
 }
 
-/// Marker for the slug line, derived from the 編輯備註 note.
-///
-/// Returns the label only — the slug string itself is never modified, because the
-/// slug is what gets matched against the shared doc. Prefixing it would make every
-/// comparison miss.
-///
-/// Most restrictive wins when a note somehow hits more than one group: a story that
-/// reads as both blocked and cleared must be treated as blocked.
+/// Marker for the slug line from 編輯備註. Never modifies `slug` (used for doc matching); most restrictive wins.
 pub fn slug_marker(editor_note: &str, cfg: &AnnotationsConfig) -> String {
-    let note = fold(editor_note);
+    let note = fold_lower(editor_note);
     if note.is_empty() {
         return String::new();
     }
-    let hits = |terms: &[String]| {
-        terms.iter().any(|t| {
-            let f = fold(t);
-            !f.is_empty() && note.contains(&f)
-        })
-    };
-
-    if hits(&cfg.no_upload_terms) {
+    if find_folded_term(&note, &cfg.no_upload_terms).is_some() {
         cfg.no_upload_label.clone()
-    } else if hits(&cfg.copyright_terms) {
+    } else if find_folded_term(&note, &cfg.copyright_terms).is_some() {
         cfg.copyright_label.clone()
-    } else if hits(&cfg.allowed_upload_terms) {
+    } else if find_folded_term(&note, &cfg.allowed_upload_terms).is_some() {
         cfg.allowed_upload_label.clone()
     } else {
         String::new()
@@ -173,31 +150,26 @@ pub fn title_prefix(editor_note: &str, style: &str, title: &str, cfg: &Annotatio
     chosen.clone()
 }
 
-/// Trimmed, lowercased, with full-width ASCII (`ＴＩＲＯ`, `，`) folded to half-width.
-///
-/// Settings are typed with a Chinese IME, so `ＴＩＲＯ` in the list must still match
-/// `TIRO` in a script (and vice versa) — otherwise the entry silently never applies.
-fn fold(s: &str) -> String {
-    s.trim()
-        .chars()
-        .map(|c| match c {
-            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            '\u{3000}' => ' ',
-            _ => c,
-        })
-        .collect::<String>()
-        .trim()
-        .to_lowercase()
-}
-
 fn eq_ci(a: &str, b: &str) -> bool {
-    fold(a) == fold(b)
+    fold_lower(a) == fold_lower(b)
 }
 
-/// 樣式比對用的鍵：`fold` 之後再去掉連字號和空白，`D-LIVE`、`D LIVE`、`DLIVE` 視為
-/// 同一種。
+/// 樣式比對用的鍵：`fold_lower` 之後再去掉連字號和空白，`D-LIVE`、`D LIVE`、`DLIVE` 視為同一種。
 pub fn style_key(s: &str) -> String {
-    fold(s).chars().filter(|c| *c != '-' && !c.is_whitespace()).collect()
+    fold_lower(s).chars().filter(|c| *c != '-' && !c.is_whitespace()).collect()
+}
+
+fn find_folded_term<'a>(folded_hay: &str, terms: &'a [String]) -> Option<&'a str> {
+    terms
+        .iter()
+        .map(|t| t.trim())
+        .find(|t| !t.is_empty() && folded_hay.contains(&fold_lower(t)))
+}
+
+fn split_alias(entry: &str) -> Option<(String, String)> {
+    let normalized = entry.replace('＝', "=");
+    let (left, right) = normalized.split_once('=')?;
+    Some((left.trim().to_string(), right.trim().to_string()))
 }
 
 fn style_eq(a: &str, b: &str) -> bool {
@@ -246,49 +218,31 @@ pub fn resolve_ambiguous_style(
     cfg: &FilterConfig,
 ) -> Option<(String, Option<String>)> {
     let (_, rule) = cfg.ambiguous_styles.iter().find(|(k, _)| style_eq(k, style))?;
-    let hay = format!("{} {}", fold(slug), fold(editor_note));
-    let hit = rule
-        .live_terms
-        .iter()
-        .find(|t| !t.trim().is_empty() && hay.contains(&fold(t)))
-        .map(|t| t.trim().to_string());
+    let hay = format!("{} {}", fold_lower(slug), fold_lower(editor_note));
+    let hit = find_folded_term(&hay, &rule.live_terms).map(str::to_string);
     let chosen = if hit.is_some() { &rule.live_style } else { &rule.else_style };
     Some((chosen.trim().to_string(), hit))
 }
 
-/// Style inferred from the slug, for rows that leave 樣式 blank and write the format
-/// into the news name instead (`心喻14推播` → `推播`).
-///
-/// Only consulted when 樣式 is actually empty — a real 樣式 always wins, so this can
-/// never override what the producer typed. Returns the configured term itself (not the
-/// slug text) so it lines up with `allowed_styles`/`latest_styles` exactly.
+/// Style inferred from slug when 樣式 is blank; returns the configured term so it matches `allowed_styles`.
 pub fn style_from_slug(slug: &str, cfg: &FilterConfig) -> Option<String> {
     style_term_in(slug, cfg)
 }
 
-/// A format term mentioned in 編輯備註, for rows that leave 樣式 blank and keep the
-/// slug clean but note the format in the editor's remark (`推播`).
-///
-/// Deliberately does NOT set the style the way `style_from_slug` does: the slug is
-/// the row's own name, while the remark is free-form prose — 「推播預告」,
-/// 「不推播」 and 「推播完再改」 all contain the term and mean different things. So
-/// this only says "this row is not rundown structure, keep it visible", leaving the
-/// style blank for a human to decide in 未知樣式 rather than publishing it as 推播.
+/// Format hint from 編輯備註 when 樣式 is blank (keeps row in 未知樣式; never auto-assigns style from prose).
 pub fn note_style_term(editor_note: &str, cfg: &FilterConfig) -> Option<String> {
     style_term_in(editor_note, cfg)
 }
 
-/// Style from the 影像編號 suffix (`20261023-585-X5` → `SL` under `X5=SL`). Only the
-/// whole last `-` segment counts, so `X15` never reads as `X5`.
+/// Style from the 影像編號 suffix (`20261023-585-X5` → `SL` under `X5=SL`).
 pub fn style_from_video_id(video_id: &str, cfg: &FilterConfig) -> Option<String> {
     let last = video_id.trim().rsplit('-').next().unwrap_or("");
     if last.is_empty() {
         return None;
     }
     cfg.video_id_styles.iter().find_map(|pair| {
-        let pair = pair.replace('＝', "=");
-        let (suffix, style) = pair.split_once('=')?;
-        (eq_ci(suffix.trim(), last) && !style.trim().is_empty()).then(|| style.trim().to_string())
+        let (suffix, style) = split_alias(pair)?;
+        (eq_ci(&suffix, last) && !style.is_empty()).then_some(style)
     })
 }
 
@@ -310,43 +264,31 @@ fn strip_leading_tags(slug: &str) -> &str {
     }
 }
 
-/// slug（去掉開頭的括號標記後）以 `force_pass_slug_prefixes` 其中一個開頭：不管樣式
-/// 一律通過。只看開頭 —— `含有專` 會把 `記者專訪` 之類的也收進來。
+/// slug（去掉開頭的括號標記後）以 `force_pass_slug_prefixes` 其中一個開頭：不管樣式一律通過。
 pub fn force_pass_prefix(slug: &str, cfg: &FilterConfig) -> Option<String> {
-    let head = fold(strip_leading_tags(slug));
+    let head = fold_lower(strip_leading_tags(slug));
     cfg.force_pass_slug_prefixes
         .iter()
-        .find(|p| !p.trim().is_empty() && head.starts_with(&fold(p)))
+        .find(|p| !p.trim().is_empty() && head.starts_with(&fold_lower(p)))
         .map(|p| p.trim().to_string())
 }
 
 /// slug 含 `blank_style_body_pass_terms` 其中一個（`氣象`）：樣式空白時，有內文就通過。
 pub fn body_pass_term(slug: &str, cfg: &FilterConfig) -> Option<String> {
-    let s = fold(slug);
-    cfg.blank_style_body_pass_terms
-        .iter()
-        .map(|t| t.trim())
-        .find(|t| !t.is_empty() && s.contains(&fold(t)))
-        .map(str::to_string)
+    find_folded_term(&fold_lower(slug), &cfg.blank_style_body_pass_terms).map(str::to_string)
 }
 
-/// slug 含 `no_body_pass_terms` 其中一個（`氣象`）：沒有稿頭內文也通過（v0.3.11）。
+/// slug 含 `no_body_pass_terms` 其中一個（`氣象`）：沒有稿頭內文也通過。
 pub fn no_body_pass_term(slug: &str, cfg: &FilterConfig) -> Option<String> {
-    let s = fold(slug);
-    cfg.no_body_pass_terms
-        .iter()
-        .map(|t| t.trim())
-        .find(|t| !t.is_empty() && s.contains(&fold(t)))
-        .map(str::to_string)
+    find_folded_term(&fold_lower(slug), &cfg.no_body_pass_terms).map(str::to_string)
 }
 
-/// slug 以 4 位數時間標結尾（`0000`～`2459`，後面可以接 `(ok)`、`-1` 這類尾巴），
-/// 回傳那個時間標。`=` 開頭或含 `==` 的是節目結構（`==2200`、`=算好2255進23`）。
+/// slug 以 4 位數時間標結尾（`0000`～`2459`），回傳該時間標；`=` 開頭或含 `==` 為節目結構。
 pub fn slug_timecode(slug: &str) -> Option<String> {
     static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"^(.*?\D)(\d{4})(?:\([^()]*\)|-\d{1,2})*$").unwrap()
     });
-    let s = fold(slug);
+    let s = fold_lower(slug);
     if s.starts_with('=') || s.contains("==") {
         return None;
     }
@@ -358,320 +300,41 @@ pub fn slug_timecode(slug: &str) -> Option<String> {
 
 /// 每個詞可以寫成 `詞=樣式`（`推稿標=推播`）：比中「詞」、判成「樣式」。沒有 `=` 就是詞本身。
 fn style_term_in(text: &str, cfg: &FilterConfig) -> Option<String> {
+    let hay = fold_lower(text);
     cfg.slug_style_terms.iter().find_map(|entry| {
-        let entry = entry.replace('＝', "=");
-        let (term, style) = match entry.split_once('=') {
-            Some((term, style)) if !style.trim().is_empty() => (term.trim(), style.trim()),
-            Some((term, _)) => (term.trim(), term.trim()),
-            None => (entry.trim(), entry.trim()),
+        let (term, style) = match split_alias(entry) {
+            Some((t, s)) if !s.is_empty() => (t, s),
+            Some((t, _)) => (t.clone(), t),
+            None => {
+                let t = entry.trim().to_string();
+                (t.clone(), t)
+            }
         };
-        (!term.is_empty() && fold(text).contains(&fold(term))).then(|| style.to_string())
+        (!term.is_empty() && hay.contains(&fold_lower(&term))).then_some(style)
     })
 }
 
 /// 編輯備註 contains one of the terms that filter a story out regardless of style.
 pub fn blocked_note_term<'a>(editor_note: &str, cfg: &'a FilterConfig) -> Option<&'a str> {
-    let note = fold(editor_note);
-    cfg.blocked_note_terms
-        .iter()
-        .map(|t| t.trim())
-        .find(|t| !t.is_empty() && note.contains(&fold(t)))
+    find_folded_term(&fold_lower(editor_note), &cfg.blocked_note_terms)
 }
 
 /// slug ends with one of the excluded suffixes (e.g. `SOU`), case-insensitive.
 pub fn is_excluded_slug(slug: &str, cfg: &FilterConfig) -> bool {
-    let slug = fold(slug);
+    let slug = fold_lower(slug);
     cfg.excluded_slug_suffixes
         .iter()
-        .any(|suf| !fold(suf).is_empty() && slug.ends_with(&fold(suf)))
+        .any(|suf| !fold_lower(suf).is_empty() && slug.ends_with(&fold_lower(suf)))
 }
 
 #[cfg(test)]
-mod slug_style_tests {
-    use super::*;
-
-    #[test]
-    fn slug_marker_matches_case_and_fullwidth_variants() {
-        let cfg = AnnotationsConfig::default();
-        assert_eq!(slug_marker("勿上yt", &cfg), "(勿上網)");
-        assert_eq!(slug_marker("不PO網", &cfg), "(勿上網)");
-        assert_eq!(slug_marker("勿上ＹＴ", &cfg), "(勿上網)");
-        assert_eq!(slug_marker("可上yt", &cfg), "(可上網)");
-    }
-
-    #[test]
-    fn empty_prefix_does_not_disable_the_other_prefix() {
-        let cfg = AnnotationsConfig { latest_prefix: String::new(), ..AnnotationsConfig::default() };
-        assert_eq!(title_prefix("獨", "SOT", "新聞標題", &cfg), "獨家》");
-        let cfg2 = AnnotationsConfig { exclusive_prefix: String::new(), ..AnnotationsConfig::default() };
-        assert_eq!(title_prefix("", "LIVE", "新聞標題", &cfg2), "最新》");
-    }
-
-    fn f() -> FilterConfig {
-        FilterConfig::default()
-    }
-
-    #[test]
-    fn full_width_entries_match_half_width_styles_both_ways() {
-        let mut cfg = f();
-        cfg.blocked_styles = vec!["ＴＩＲＯ".into(), "發動畫".into()];
-        assert_eq!(classify_style("TIRO", &cfg), StyleClass::Blocked);
-        assert_eq!(classify_style("tiro", &cfg), StyleClass::Blocked);
-        assert_eq!(classify_style(" 發動畫 ", &cfg), StyleClass::Blocked);
-        cfg.blocked_styles = vec!["TIRO".into()];
-        assert_eq!(classify_style("ＴＩＲＯ", &cfg), StyleClass::Blocked);
-    }
-
-    #[test]
-    fn full_width_slug_suffix_still_excludes() {
-        let mut cfg = f();
-        cfg.excluded_slug_suffixes = vec!["ＳＯＵ".into(), " ".into()];
-        assert!(is_excluded_slug("合成連線報導sou", &cfg));
-        assert!(!is_excluded_slug("合成連線報導", &cfg), "a blank entry must not exclude everything");
-    }
-
-    #[test]
-    fn anchor_hour_push_slug_yields_the_push_style() {
-        assert_eq!(style_from_slug("心喻14推播", &f()).as_deref(), Some("推播"));
-    }
-
-    #[test]
-    fn the_configured_term_is_returned_not_the_slug_text() {
-        // Must line up with allowed_styles/latest_styles exactly, or classification
-        // and the 最新》 prefix would both miss.
-        let style = style_from_slug("心喻14推播", &f()).unwrap();
-        assert!(f().allowed_styles.iter().any(|s| s == &style));
-    }
-
-    /// Real slug forms collected from the newsroom. The term can sit anywhere —
-    /// leading, trailing, or buried mid-string — so this is a plain substring test,
-    /// deliberately not a position or shape rule.
-    #[test]
-    fn every_real_world_push_slug_form_is_recognized() {
-        for slug in [
-            "欣怡推播14稿標",
-            "禕呈推播稿標",
-            "生活推播1020",
-            "XX14推播",
-            "XX推播預錄",
-            "心喻14推播",
-        ] {
-            assert_eq!(style_from_slug(slug, &f()).as_deref(), Some("推播"), "missed {slug}");
-        }
-    }
-
-    #[test]
-    fn a_push_script_slug_yields_the_push_style() {
-        for slug in ["欣怡推稿標", "禕呈14推稿標", "推稿標生活"] {
-            assert_eq!(style_from_slug(slug, &f()).as_deref(), Some("推播"), "missed {slug}");
-        }
-    }
-
-    #[test]
-    fn an_aliased_term_with_a_blank_style_falls_back_to_the_term() {
-        let mut cfg = f();
-        cfg.slug_style_terms = vec!["推播=".into(), "＝SL".into()];
-        assert_eq!(style_from_slug("心喻14推播", &cfg).as_deref(), Some("推播"));
-        assert_eq!(style_from_slug("含冰排吃冰1800", &cfg), None);
-    }
-
-    #[test]
-    fn a_bare_push_character_does_not_match() {
-        // 鬼月撿便宜14推 is a different kind of row; matching the single character 推
-        // would sweep it in. Whole terms only.
-        assert_eq!(style_from_slug("鬼月撿便宜14推", &f()), None);
-    }
-
-    #[test]
-    fn an_ordinary_slug_infers_nothing() {
-        assert_eq!(style_from_slug("含冰排吃冰1800", &f()), None);
-    }
-
-    #[test]
-    fn an_empty_configured_term_never_matches_everything() {
-        let mut cfg = f();
-        cfg.slug_style_terms = vec!["  ".into()];
-        assert_eq!(style_from_slug("含冰排吃冰1800", &cfg), None);
-    }
-}
+#[path = "../tests/unit/clean_slug_style.rs"]
+mod slug_style_tests;
 
 #[cfg(test)]
-mod marker_tests {
-    use super::*;
-
-    fn cfg() -> CleanConfig {
-        CleanConfig::default()
-    }
-
-    #[test]
-    fn leading_control_run_is_stripped_but_the_sentence_survives() {
-        let out = strip_body_markers(".^_^昨天早上6點多，一輛砂石車疑似掉落。", &cfg());
-        assert_eq!(out, "昨天早上6點多，一輛砂石車疑似掉落。");
-    }
-
-    #[test]
-    fn trailing_hash_goes_but_the_full_stop_stays() {
-        let out = strip_body_markers("連線記者 李允薰。##", &cfg());
-        assert_eq!(out, "連線記者 李允薰。");
-    }
-
-    #[test]
-    fn real_content_with_english_and_digits_is_untouched() {
-        // The one thing this pass must never do is eat script content.
-        let out = strip_body_markers("花蓮和平林道2K處的邊坡，PM2.5濃度偏高，AI分析顯示。", &cfg());
-        assert_eq!(out, "花蓮和平林道2K處的邊坡，PM2.5濃度偏高，AI分析顯示。");
-    }
-
-    #[test]
-    fn lines_made_only_of_symbols_or_english_notes_are_dropped_whole() {
-        let out = strip_body_markers("第一段內文。\n##\nOK\n第二段內文。", &cfg());
-        assert_eq!(out, "第一段內文。\n第二段內文。");
-    }
-
-    #[test]
-    fn blank_lines_between_paragraphs_are_preserved() {
-        let out = strip_body_markers("第一段。\n\n第二段。", &cfg());
-        assert_eq!(out, "第一段。\n\n第二段。");
-    }
-
-    #[test]
-    fn join_lines_collapses_body_onto_one_line() {
-        assert_eq!(join_lines("今天台北\n天氣炎熱，\n\n民眾下載APP\n使用"), "今天台北天氣炎熱，民眾下載APP使用");
-        assert_eq!(join_lines("新款iPhone\n17開賣"), "新款iPhone 17開賣");
-    }
-
-    #[test]
-    fn urls_keep_their_hash_and_dots() {
-        let out = strip_body_markers("詳見 https://example.com/a.b#section 謝謝收看", &cfg());
-        assert_eq!(out, "詳見 https://example.com/a.b#section 謝謝收看");
-    }
-
-    #[test]
-    fn a_line_that_is_only_a_url_survives_despite_having_no_chinese() {
-        // drop_non_cjk_lines would otherwise eat it; the URL guard has to win.
-        let out = strip_body_markers("第一段。\nhttps://example.com/watch?v=abc\n第二段。", &cfg());
-        assert!(out.contains("https://example.com/watch?v=abc"), "got: {out}");
-    }
-
-    #[test]
-    fn leading_stray_punctuation_goes_but_prose_punctuation_stays() {
-        // The reported case: producers open a paragraph with junk punctuation.
-        assert_eq!(strip_body_markers("..早安你好", &cfg()), "早安你好");
-        // Mid-sentence punctuation is untouchable -- no regex can tell a stray dot
-        // from a real one, and editing prose that goes to air is worse than leaving
-        // a stray mark in.
-        assert_eq!(strip_body_markers("文.字之間的點不要動。", &cfg()), "文.字之間的點不要動。");
-        assert_eq!(strip_body_markers("溫度1.5度今天很冷。", &cfg()), "溫度1.5度今天很冷。");
-    }
-
-    #[test]
-    fn each_switch_can_be_turned_off_independently() {
-        let off = CleanConfig {
-            strip_marker_symbols: false,
-            drop_non_cjk_lines: false,
-            strip_trailing_symbols: false,
-        };
-        let input = ".^_^內文。\n##\n結尾。##";
-        assert_eq!(strip_body_markers(input, &off), input);
-    }
-}
+#[path = "../tests/unit/clean_marker.rs"]
+mod marker_tests;
 
 #[cfg(test)]
-mod annotation_tests {
-    use super::*;
-    use crate::config::AnnotationsConfig;
-
-    fn ann() -> AnnotationsConfig {
-        AnnotationsConfig::default()
-    }
-
-    #[test]
-    fn every_listed_do_not_publish_wording_collapses_to_one_label() {
-        for note in [
-            "勿上網", "勿上YT", "勿YT", "不上YT", "不上網", "不po網", "版權勿上",
-            "不要上網", "勿網", "網勿",
-        ] {
-            assert_eq!(slug_marker(note, &ann()), "(勿上網)", "note was {note}");
-        }
-    }
-
-    #[test]
-    fn copyright_and_cleared_wordings_collapse_to_their_own_labels() {
-        for note in ["未授權", "不授權", "版權問題"] {
-            assert_eq!(slug_marker(note, &ann()), "(版權問題)", "note was {note}");
-        }
-        for note in ["已授權", "授權可上", "可上YT", "可上網"] {
-            assert_eq!(slug_marker(note, &ann()), "(可上網)", "note was {note}");
-        }
-    }
-
-    #[test]
-    fn a_note_about_a_black_screen_is_not_mistaken_for_do_not_publish() {
-        // 「切勿黑畫面」 appears in real scripts. Matching on the bare character 勿
-        // would wrongly block it, so only the listed full terms count.
-        assert_eq!(slug_marker("切勿黑畫面", &ann()), "");
-    }
-
-    #[test]
-    fn notes_with_no_publishing_instruction_produce_no_marker() {
-        for note in ["", "即時訊10", "柯鳳儀 +說明框", "交12前"] {
-            assert_eq!(slug_marker(note, &ann()), "", "note was {note:?}");
-        }
-    }
-
-    #[test]
-    fn a_marker_is_found_inside_a_longer_note() {
-        assert_eq!(slug_marker("版權問題 待確認", &ann()), "(版權問題)");
-    }
-
-    #[test]
-    fn exclusive_notes_seen_in_real_scripts_all_produce_the_exclusive_prefix() {
-        for note in ["獨", "C獨主", "獨家 修標7千人"] {
-            assert_eq!(title_prefix(note, "SOT", "標題", &ann()), "獨家》", "note was {note}");
-        }
-    }
-
-    #[test]
-    fn breaking_styles_produce_the_latest_prefix_case_insensitively() {
-        for style in ["live", "LIVE", "slive", "SLIVE", "sl", "SL", "4G", "SNG", "推播", "連線", "旋風", "閃電", "海神"] {
-            assert_eq!(title_prefix("", style, "標題", &ann()), "最新》", "style was {style}");
-        }
-    }
-
-    #[test]
-    fn exclusive_wins_when_a_breaking_style_is_also_exclusive() {
-        assert_eq!(title_prefix("獨", "LIVE", "標題", &ann()), "獨家》");
-    }
-
-    #[test]
-    fn an_ordinary_style_with_an_ordinary_note_gets_no_prefix() {
-        assert_eq!(title_prefix("即時訊10", "SOT", "標題", &ann()), "");
-    }
-
-    #[test]
-    fn a_title_a_producer_already_prefixed_is_left_alone() {
-        // Otherwise the headline reads 「最新》最新》…」.
-        assert_eq!(title_prefix("", "LIVE", "最新》已經加過了", &ann()), "");
-        assert_eq!(title_prefix("獨", "SOT", "獨家》已經加過了", &ann()), "");
-        // Cross-case too: an exclusive whose title already says 最新》 gains nothing.
-        assert_eq!(title_prefix("獨", "SOT", "最新》人工加的", &ann()), "");
-    }
-
-    #[test]
-    fn sl_or_slive_with_qia_in_the_note_is_tel_and_every_tel_style_gets_the_marker() {
-        let f = FilterConfig::default();
-        // SL／SLIVE＋掐（大小寫、全形不分；掐後面寫什麼都算）
-        for (style, note) in [("SL", "掐1305"), ("sl", "掐14:36"), ("ＳＬ", "掐09 修標"), ("SLIVE", "掐1400"), ("slive", "掐電連")] {
-            assert_eq!(tel_marker(style, note, &f), "(TEL)", "{style} {note}");
-            assert!(is_tel_by_note(style, note), "{style} {note}");
-        }
-        // 原本的電連類樣式不管備註都加
-        for style in ["TEL", "tel", "電連", "電聯"] {
-            assert_eq!(tel_marker(style, "", &f), "(TEL)", "{style}");
-        }
-        // SL 沒掐、別的樣式有掐，都不算
-        for (style, note) in [("SL", ""), ("SL", "預告245"), ("SO", "掐SO"), ("當SOT", "掐電連"), ("SOT", "掐13"), ("", "掐13")] {
-            assert_eq!(tel_marker(style, note, &f), "", "{style} {note}");
-        }
-    }
-}
+#[path = "../tests/unit/clean_annotation.rs"]
+mod annotation_tests;

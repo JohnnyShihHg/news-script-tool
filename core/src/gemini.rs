@@ -219,13 +219,11 @@ pub async fn generate_group_keywords(
     Ok(parse_keywords_json(&text)?.into_iter().take(count).collect())
 }
 
-/// 保險起見再擋一層：任何要給人看的錯誤字串，先把 `key=…` 的值遮掉。
-///
-/// 金鑰已經改走標頭，正常情況下不會出現在訊息裡。但錯誤字串來自外部函式庫，它哪天
-/// 多印什麼不是我們能控制的，而這些字串會直接顯示在畫面上。遮蔽的成本是零。
+static KEY_REDACT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(key=)[A-Za-z0-9_\-]{4,}").unwrap());
+
+/// 防呆：將錯誤訊息中可能出現的 `key=…` 遮蔽為 `key=***`，避免暴露金鑰。
 pub fn redact_key(msg: &str) -> String {
-    let re = regex::Regex::new(r"(?i)(key=)[A-Za-z0-9_\-]{4,}").unwrap();
-    re.replace_all(msg, "${1}***").into_owned()
+    KEY_REDACT_RE.replace_all(msg, "${1}***").into_owned()
 }
 
 /// POST one prompt expecting a JSON response and return the model's text. Retries
@@ -236,12 +234,7 @@ async fn request_json_text(
     prompt: &str,
     schema: serde_json::Value,
 ) -> Result<String, GeminiError> {
-    // 金鑰走標頭，不放在網址裡。
-    //
-    // reqwest 的錯誤訊息會把整條網址印出來（實測：`error sending request for url
-    // (https://…?key=AIza…)`），而這個字串會原封不動顯示在卡片的「產生失敗」訊息上。
-    // 斷線或公司網路擋掉就會跳一次，金鑰也就跟著出現在螢幕上——把它存進 Windows
-    // 認證管理員的意義就沒了。放標頭的話錯誤訊息只會帶網址，不帶金鑰。
+    // 金鑰走標頭不進 URL，避免 reqwest 連線錯誤將含金鑰的完整網址顯示在 UI 上。
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
         cfg.model
@@ -306,132 +299,9 @@ pub fn api_key_from_env() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keyword_prompt_tells_the_model_to_avoid_bare_numbers() {
-        // Regression guard for real output like #1萬1千元 / #4分鐘 / #230支 -- the
-        // model was technically obeying "do not fabricate" by picking any literal
-        // figure from the body, which produces hashtags with no search value. The
-        // prompt needs an explicit steer toward named entities/event type and away
-        // from amounts/counts/timestamps, not just a wider "do not fabricate" rule.
-        let prompt = keyword_prompt("標題", "內文", 4);
-        assert!(prompt.contains("避免選"), "prompt lost its guidance against low-signal numeric keywords");
-        assert!(prompt.contains("金額") && prompt.contains("時間點"), "prompt should name the exact failure mode seen in production");
-        assert!(prompt.contains("人名") && prompt.contains("地名"), "prompt should steer toward named entities instead");
-    }
-
-    #[test]
-    fn keyword_prompt_forbids_reporter_names() {
-        let prompt = keyword_prompt("標題", "內文", 4);
-        assert!(prompt.contains("連線記者") && prompt.contains("不可當關鍵字"));
-    }
-
-    fn tags(words: &[&str]) -> Vec<String> {
-        words.iter().map(|w| format!("#{w}")).collect()
-    }
-
-    #[test]
-    fn reporter_names_are_dropped_and_spares_fill_the_gap() {
-        let body = "現場由連線記者王小明為您報導。另外記者 陳美報導指出，台中市長林大同表示將加強巡邏。";
-        let words = tags(&["王小明", "台中", "陳美", "林大同", "巡邏", "治安"]);
-        assert_eq!(drop_reporter_names(words, body, 4), tags(&["台中", "林大同", "巡邏", "治安"]));
-    }
-
-    #[test]
-    fn press_conference_is_not_a_byline() {
-        let body = "記者會上，王大明宣布參選。";
-        let words = tags(&["王大明", "記者會", "參選", "會上"]);
-        // 記者會 itself is dropped by the 記者 rule; the person in the news stays.
-        assert_eq!(drop_reporter_names(words, body, 4), tags(&["王大明", "參選", "會上"]));
-    }
-
-    #[test]
-    fn keywords_are_capped_at_count_without_reporters() {
-        let words = tags(&["甲地", "乙案", "丙人", "丁事", "戊物", "己處"]);
-        assert_eq!(drop_reporter_names(words, "沒有記者署名", 4).len(), 4);
-    }
-
-    #[test]
-    fn rate_limit_error_tells_the_user_to_wait_rather_than_dumping_the_status() {
-        let err = GeminiError::Api { status: 429, body: "{\"error\":\"RESOURCE_EXHAUSTED\"}".into() };
-        assert!(err.is_rate_limited());
-        let msg = err.to_string();
-        assert!(msg.contains("一分鐘"), "expected actionable wait hint, got: {msg}");
-        assert!(!msg.contains("RESOURCE_EXHAUSTED"), "raw body should not leak: {msg}");
-    }
-
-    #[test]
-    fn non_429_api_errors_are_not_treated_as_rate_limiting() {
-        let err = GeminiError::Api { status: 404, body: "model not found".into() };
-        assert!(!err.is_rate_limited());
-        assert!(err.to_string().contains("404"));
-    }
-
-    #[test]
-    fn parses_plain_json_array() {
-        let words = parse_keywords_json(r#"["合成甲", "合成乙", "合成丙", "合成丁"]"#).unwrap();
-        assert_eq!(words, vec!["#合成甲", "#合成乙", "#合成丙", "#合成丁"]);
-    }
-
-    #[test]
-    fn strips_hash_prefix_if_model_already_added_one() {
-        let words = parse_keywords_json(r##"["#AI", "2026"]"##).unwrap();
-        assert_eq!(words, vec!["#AI", "#2026"]);
-    }
-
-    #[test]
-    fn strips_markdown_fence_if_model_ignores_the_instruction() {
-        let words = parse_keywords_json("```json\n[\"甲\", \"乙\"]\n```").unwrap();
-        assert_eq!(words, vec!["#甲", "#乙"]);
-    }
-
-    #[test]
-    fn empty_array_is_an_error_not_a_silent_empty_result() {
-        assert!(parse_keywords_json("[]").is_err());
-    }
-
-    #[test]
-    fn group_prompt_sends_the_whole_group_and_asks_for_count_in_total() {
-        let titles = vec!["合成甲標題".to_string(), "合成乙標題".to_string()];
-        let prompt = group_keyword_prompt("合成甲標題  2026/10/17【合成晚報】", &titles, 4);
-        assert!(prompt.contains("合成甲標題\n合成乙標題"));
-        assert!(prompt.contains("共 2 則") && prompt.contains("這整組清單產生正好 4 個"));
-        assert!(prompt.contains("【合成晚報】"));
-    }
-
-    #[test]
-    fn malformed_json_is_a_parse_error() {
-        assert!(parse_keywords_json("not json").is_err());
-    }
-}
+#[path = "../tests/unit/gemini.rs"]
+mod tests;
 
 #[cfg(test)]
-mod key_safety_tests {
-    use super::*;
-
-    #[test]
-    fn a_url_in_an_error_message_never_carries_the_key() {
-        // reqwest 的錯誤訊息長這樣（實測過）。金鑰已經改走標頭，但萬一哪天又回到
-        // 網址上，這層遮蔽要接得住。
-        let msg = "error sending request for url (https://generativelanguage.googleapis.com/v1beta/models/x:generateContent?key=AIzaSyABCDEF1234567890)";
-        let out = redact_key(msg);
-        assert!(!out.contains("AIzaSyABCDEF1234567890"), "金鑰漏出來了：{out}");
-        assert!(out.contains("key=***"));
-        // 其餘內容要留著，不然錯誤訊息就沒用了
-        assert!(out.contains("generativelanguage.googleapis.com"));
-    }
-
-    #[test]
-    fn redaction_is_case_insensitive_and_handles_several_occurrences() {
-        let out = redact_key("a KEY=AIzaAAAA1111 b key=BBBB2222 c");
-        assert_eq!(out, "a KEY=*** b key=*** c");
-    }
-
-    #[test]
-    fn a_message_without_a_key_is_untouched() {
-        let msg = "連線逾時：dns error";
-        assert_eq!(redact_key(msg), msg);
-    }
-}
+#[path = "../tests/unit/gemini_key_safety.rs"]
+mod key_safety_tests;

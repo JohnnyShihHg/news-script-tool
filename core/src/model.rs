@@ -13,7 +13,7 @@ impl Header {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NewsEntry {
     pub file_name: String,
     pub header: Header,
@@ -46,24 +46,12 @@ pub enum StyleClass {
 pub enum Outcome {
     /// Passed style filter, has title + body, ready for output.
     Passed(NewsEntry),
-    /// Style is blocked (e.g. BS/SO) — filtered out of the output by default.
-    ///
-    /// Carries the fully parsed entry rather than just its name: a blocked style is a
-    /// default, not a verdict, and a BS story does occasionally turn out to be needed.
-    /// Keeping the parsed slug/title/body means it can be ticked back on from the
-    /// 已濾除 tab there and then, instead of the user having to edit the blocklist in
-    /// settings and re-import.
+    /// Style is blocked (e.g. BS/SO) — kept with parsed fields so user can re-enable in UI.
     FilteredByStyle(NewsEntry),
     /// Style is neither on the allow list nor the block list — needs a human call.
     UnknownStyle(NewsEntry),
     /// TEL entry with no production block / no content — kept but needs manual script.
     NeedsManualContent(NewsEntry),
-    /// Structurally broken (missing `>]`, no title tag while body is non-empty, etc.),
-    /// or judged not to be news at all (empty placeholder, `*SOU` filler, blank 樣式
-    /// with nothing to infer one from).
-    ///
-    /// Still carries an entry -- as much of it as could be parsed, `reason` first in
-    /// its warnings -- so a row the rules got wrong can be ticked on by hand. These
-    /// used to be dropped silently, which is how real stories went missing.
+    /// Structurally broken or non-news placeholder; keeps partial entry + reason so nothing drops silently.
     ParseFailed { file_name: String, reason: String, entry: Box<NewsEntry> },
 }
