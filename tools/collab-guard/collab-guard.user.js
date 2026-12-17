@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.0.0
+// @version      2.0.1
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -124,7 +124,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.0.0", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "2.0.1", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -2071,10 +2071,12 @@
     const style = document.createElement("style");
     style.id = "collabGuardRoomStyles";
     style.textContent =
-      ".cg-toolbar-btn{margin-left:6px;padding:4px 10px;border:1px solid #d1d5db;border-radius:6px;background:#fff;color:#1f2937;font:600 12px/1.4 system-ui,sans-serif;cursor:pointer;display:inline-flex;align-items:center;gap:4px}" +
-      ".cg-toolbar-btn:hover{background:#f3f4f6;border-color:#9ca3af}" +
-      ".cg-toolbar-btn.is-open{background:#1f2937;color:#fff;border-color:#1f2937}" +
-      ".sidebar.cg-drawer-open{display:block !important;position:fixed !important;top:54px !important;right:16px !important;width:336px !important;max-width:calc(100vw - 32px) !important;max-height:calc(100vh - 72px) !important;overflow:auto !important;z-index:2147483640 !important;background:#ffffff !important;border:1px solid #d1d5db !important;border-radius:12px !important;box-shadow:0 16px 40px rgba(0,0,0,.2) !important;padding:14px !important}" +
+      "#toolbar .cg-toolbar-group{margin-right:8px !important}" +
+      "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn{display:inline-flex !important;align-items:center !important;justify-content:center !important;gap:4px !important;width:auto !important;height:28px !important;padding:0 9px !important;margin:0 !important;float:none !important;border:1px solid transparent !important;border-radius:6px !important;background:transparent !important;color:#303540 !important;font-family:inherit !important;font-size:12px !important;font-weight:800 !important;line-height:normal !important;white-space:nowrap !important;cursor:pointer !important;box-sizing:border-box !important}" +
+      "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn svg{width:14px !important;height:14px !important;flex:none !important;display:block !important;float:none !important}" +
+      "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn:hover{background:#f1f4f8 !important;border-color:#d7dbe3 !important;color:#111827 !important}" +
+      "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn.is-open{background:#e8f2ff !important;border-color:#8eb8ee !important;color:#1769aa !important}" +
+      ".sidebar.cg-drawer-open{display:block !important;position:fixed !important;top:52px !important;right:16px !important;width:336px !important;max-width:calc(100vw - 32px) !important;max-height:calc(100vh - 70px) !important;overflow:auto !important;z-index:2147483640 !important;background:#ffffff !important;border:1px solid #d1d5db !important;border-radius:12px !important;box-shadow:0 16px 40px rgba(0,0,0,.2) !important;padding:14px !important}" +
       ".cg-drawer-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid #e5e7eb}" +
       ".cg-drawer-title{font:700 14px/1.3 system-ui,sans-serif;color:#111827}" +
       ".cg-drawer-close{border:1px solid #d1d5db;background:#fff;border-radius:6px;padding:2px 8px;cursor:pointer;font-size:12px}" +
@@ -2108,21 +2110,34 @@
     if (!toolbar || !sidebar) return;
 
     if (!document.getElementById("collabGuardDrawerBtn")) {
+      const group = document.createElement("span");
+      group.className = "ql-formats cg-toolbar-group";
       const btn = document.createElement("button");
       btn.id = "collabGuardDrawerBtn";
       btn.type = "button";
       btn.className = "cg-toolbar-btn";
       btn.title = "開啟隱藏的房間控制、線上成員、備份與兩步驟搬家工具";
-      btn.textContent = "☰ 房間";
+      btn.innerHTML =
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="20" y2="12"></line><line x1="4" y1="18" x2="20" y2="18"></line>' +
+        "</svg><span>房間</span>";
       const setOpen = (open) => {
         sidebar.classList.toggle("cg-drawer-open", open);
         btn.classList.toggle("is-open", open);
       };
-      btn.addEventListener("click", () => setOpen(!sidebar.classList.contains("cg-drawer-open")));
+      btn.addEventListener("mousedown", (e) => e.stopPropagation());
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setOpen(!sidebar.classList.contains("cg-drawer-open"));
+      });
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape" && sidebar.classList.contains("cg-drawer-open")) setOpen(false);
       });
-      toolbar.appendChild(btn);
+      group.appendChild(btn);
+      // 插在「儲存」右邊、搜尋欄前面，與原生 .ql-formats 按鈕齊平。
+      const searchSlot = toolbar.querySelector(".toolbar-search-slot");
+      if (searchSlot) toolbar.insertBefore(group, searchSlot);
+      else toolbar.appendChild(group);
 
       if (!sidebar.querySelector(".cg-drawer-head")) {
         const head = document.createElement("div");

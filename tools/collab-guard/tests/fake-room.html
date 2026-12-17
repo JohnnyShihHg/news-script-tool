@@ -109,7 +109,7 @@
       if (mode === "drawer") {
         const btn = document.getElementById("collabGuardDrawerBtn");
         const sb = document.querySelector(".sidebar");
-        checks.push([!!btn && btn.parentElement.id === "toolbar", "上方工具列出現「☰ 房間」按鈕"]);
+        checks.push([!!btn && !!btn.closest("#toolbar"), "上方工具列出現「房間」漢堡按鈕"]);
         checks.push([!sb.classList.contains("cg-drawer-open"), "初始側欄收合"]);
         btn.click();
         checks.push([sb.classList.contains("cg-drawer-open"), "點漢堡按鈕打開側欄抽屜"]);
