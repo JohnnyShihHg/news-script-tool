@@ -28,7 +28,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from . import sources
-from .headmatch import choose, corr, decode, earlier_repeat, find_head
+from .headmatch import choose, corr, decode, earlier_repeat, find_head, tail_head_places
 from .index import Row, index_segment, cache_path
 from .locate import END_BEFORE_DISSOLVE, END_PEAK, scene_peaks
 from .match import bar_score, set_score, story_bars, pick_version
@@ -578,13 +578,30 @@ def cut_by_head(rec: Record, rows: list[Row], segs: list[Segment], tape: sources
         work = Path(td)
         found = find_head(rows, segs, hint_a, hint_b, tape.head, tape.head2, work, cfg["ffmpeg"], cfg)
         m, why = choose(found, tape.head2 is not None, lambda t: bar_support(rows, texts, t, cfg), cfg, rec.tape_seconds)
+        if m is None and tape.tail is not None and tape.tail_offset is not None and tape.tail_offset > 0:
+            # 開頭鏡頭移動太快／太短卡在 1.5 秒關鍵影格縫隙時，片尾記者字卡畫面穩定幾乎必中關鍵影格；
+            # 用片尾幀反推起點再逐格比對首幀（12/17 槍殺遭棄屍1800：導言 32.7 秒、開頭晃動，片尾 0.99 反推首幀 1.00）。
+            tail_extra = tail_head_places(rows, hint_a, hint_b, tape.tail, tape.tail2,
+                                          tape.tail_offset, tape.head_offset, cfg)
+            if tail_extra:
+                found = found + find_head(rows, segs, hint_a, hint_b, tape.head, tape.head2, work, cfg["ffmpeg"],
+                                          cfg, extra=tail_extra)
+                found.sort(key=lambda m: -(max(m.score, m.score2) + min(m.score, m.score2) if m.score2 > -1 else 2 * m.score))
+                m2, why2 = choose(found, tape.head2 is not None, lambda t: bar_support(rows, texts, t, cfg), cfg,
+                                  rec.tape_seconds)
+                if m2 is not None:
+                    m, why = m2, ""
+                    rec.notes.append("首幀由片尾幀反推找到")
         if m is None and cfg["head_bar_places"]:
             # No keyframe looked like the first frames (a first shot shorter than the keyframe spacing): look
-            # every frame through in the 25 s after this story's bar comes up (the anchor reads the intro under it).
-            extra = [t + k for t in bar_starts(rows, texts, hint_a, hint_b, cfg) for k in (4.0, 12.0, 20.0)]
+            # every frame through after this story's bar comes up (covers longer anchor lead-ins up to lead_max).
+            lead_span = max(20, min(int(cfg["lead_max"]), 60))
+            offsets = tuple(float(k) for k in range(4, lead_span + 1, 8))
+            max_t = rows[-1].t if (early and rows) else float("inf")
+            extra = [t + k for t in bar_starts(rows, texts, hint_a, hint_b, cfg) for k in offsets if t + k <= max_t]
             if extra:
-                found = found + find_head(rows, segs, hint_a, hint_b + 25.0, tape.head, tape.head2, work, cfg["ffmpeg"],
-                                          cfg, extra=extra)
+                found = found + find_head(rows, segs, hint_a, hint_b + lead_span + 5.0, tape.head, tape.head2, work,
+                                          cfg["ffmpeg"], cfg, extra=extra)
                 found.sort(key=lambda m: -(max(m.score, m.score2) + min(m.score, m.score2) if m.score2 > -1 else 2 * m.score))
                 m2, why2 = choose(found, tape.head2 is not None, lambda t: bar_support(rows, texts, t, cfg), cfg,
                                   rec.tape_seconds)

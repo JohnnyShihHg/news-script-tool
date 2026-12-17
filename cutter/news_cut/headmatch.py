@@ -143,6 +143,37 @@ def find_head(rows: list[Row], segs: list[Segment], a: float, b: float, head: by
     return found
 
 
+def tail_head_places(rows: list[Row], a: float, b: float, tail: bytes, tail2: bytes | None,
+                     tail_offset: float, head_offset: float, cfg: dict) -> list[float]:
+    """Candidate head times back-projected from ch04 keyframes matching the 2B tail frame.
+
+    When a tape's opening shot moves too fast between 1.5 s keyframes AND the anchor's lead-in runs past
+    25 s (e.g. 12/17 槍殺遭棄屍1800: 32.7 s lead-in, fast handheld opening), coarse head search misses it,
+    while the steady reporter credit at the tail matches keyframes at ~0.99. Back-projecting by
+    (tail_offset - head_offset) lands within ~1 s of the real first frame for exact frame verification.
+    """
+    delta = tail_offset - head_offset
+    if delta <= 0:
+        return []
+    t_lo, t_hi = a + delta - 5.0, b + delta + 5.0
+    coarse = []
+    for r in rows:
+        if t_lo <= r.t <= t_hi and r.thumb:
+            th = bytes.fromhex(r.thumb)
+            sc = max(corr(th, tail), corr(th, tail2) if tail2 else -1.0)
+            if sc >= cfg["head_coarse_min"]:
+                coarse.append((sc, r.t))
+    coarse.sort(reverse=True)
+    places: list[float] = []
+    for _, t_tail in coarse:
+        t_head = t_tail - delta
+        if all(abs(t_head - p) > 4.0 for p in places):
+            places.append(t_head)
+        if len(places) >= cfg["head_places"]:
+            break
+    return places
+
+
 def earlier_repeat(segs: list[Segment], t: float, lo: float, head: bytes, head2: bytes | None, work: Path,
                    ffmpeg: str, cfg: dict) -> HeadMatch | None:
     """The earliest place in [lo, t − 2 s) showing the first frame and, a second later, the second one.

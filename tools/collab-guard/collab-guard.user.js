@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.0.1
+// @version      2.0.2
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/JohnnyShihHg/news-script-tool/main/tools/collab-guard/collab-guard.user.js
 // @downloadURL  https://raw.githubusercontent.com/JohnnyShihHg/news-script-tool/main/tools/collab-guard/collab-guard.user.js
@@ -27,6 +27,57 @@
 
   // 2.0.0：背景通知舊房用的隱藏 iframe 跑乾淨的原頁面，不載入守門員介面與自動跳轉。
   if (window.self !== window.top && window.name === "collabGuardNotifyFrame") return;
+
+  // 2.0.2：在 document-start 掛上極輕量的 beforeunload 閘門。
+  // 小幫手原頁面無條件在 beforeunload 呼叫 event.preventDefault()，平常使用者手動關分頁或重整
+  // 時保留原保護；只有守門員自己執行 safeReload() 或 goToRoom() 切換房間時才暫時放行，
+  // 避免無人看守的 App 協作視窗被「要重新載入網站嗎？」原生彈窗卡死、導致自動刷新逾時停止。
+  let allowProgrammaticUnload = false;
+  const originalAddEventListener = window.addEventListener;
+  const originalRemoveEventListener = window.removeEventListener;
+  const beforeUnloadWrappers = new WeakMap();
+  window.addEventListener = function (type, listener, options) {
+    if (
+      type === "beforeunload" &&
+      (typeof listener === "function" || (listener && typeof listener.handleEvent === "function"))
+    ) {
+      let wrapped = beforeUnloadWrappers.get(listener);
+      if (!wrapped) {
+        wrapped = function (event) {
+          if (allowProgrammaticUnload) return undefined;
+          if (typeof listener === "function") return listener.call(this, event);
+          return listener.handleEvent(event);
+        };
+        beforeUnloadWrappers.set(listener, wrapped);
+      }
+      return originalAddEventListener.call(this, type, wrapped, options);
+    }
+    return originalAddEventListener.apply(this, arguments);
+  };
+  window.removeEventListener = function (type, listener, options) {
+    if (type === "beforeunload" && listener && beforeUnloadWrappers.has(listener)) {
+      return originalRemoveEventListener.call(this, type, beforeUnloadWrappers.get(listener), options);
+    }
+    return originalRemoveEventListener.apply(this, arguments);
+  };
+  function withProgrammaticUnload(fn) {
+    allowProgrammaticUnload = true;
+    try {
+      window.onbeforeunload = null;
+    } catch (e) {
+      /* 忽略部分環境對 onbeforeunload 的限制 */
+    }
+    try {
+      return fn();
+    } finally {
+      setTimeout(() => {
+        allowProgrammaticUnload = false;
+      }, 5000);
+    }
+  }
+  function safeReload() {
+    return withProgrammaticUnload(() => location.reload());
+  }
 
   const CONFIG = {
     pushEverySeconds: 10,      // 多久補送一次
@@ -124,7 +175,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.0.1", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "2.0.2", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -189,7 +240,7 @@
   const STALE_LOG_KEY = "collabGuardStaleEvents";
   const stale = { count: 0, since: 0, lastDomAt: Date.now(), cursor: "", gap: null, gapConfirmed: false, reason: "" };
   // 補讀狀態放外層，讓推送看門狗 canNudgePush 與第 7 節共用同一份物件（1.9.0）。
-  const backfill = { wanted: false, inFlight: false, cold: false, turn: 0, drainingTurn: 0, lastAt: 0, lastDoneAt: 0, count: 0, recent: [], shapeBefore: null, uselessLast: false };
+  const backfill = { wanted: false, inFlight: false, cold: false, turn: 0, drainingTurn: 0, lastAt: 0, lastDoneAt: 0, count: 0, recent: [], shapeBefore: null, hadUnshownUpdates: false, uselessLast: false };
   // 1.7.0：大筆上傳（多半是整份快照）的紀錄，另外存一份，免得把上面的事件紀錄洗掉。
   // 11/28 Chrome 分頁 15:50 補讀「完成」但畫面還是停在 14:01，小幫手 16:19 重開時跟伺服器
   // 要的整份也缺那一段，其他電腦卻都正常。懷疑伺服器的快照被一個落後的分頁蓋掉，要有紀錄才知道。
@@ -527,7 +578,7 @@
         console.warn(`[守門員] 開頁 ${Math.round(elapsed)} 秒還在「${LOADING_TEXT}」，自動重整一次`);
         recordColdLoad(Math.round(elapsed), true);
         writeColdMark(Date.now());
-        location.reload();
+        safeReload();
         return;
       }
       if ((elapsed > 30 && !status && !cold.sawLoading) || elapsed > 600) clearInterval(timer);
@@ -638,7 +689,7 @@
         } catch (e) {
           console.warn("[守門員] 自動重整前記錄失敗（不影響重整）", e);
         }
-        location.reload();
+        safeReload();
       }
     }
   }
@@ -810,10 +861,17 @@
     const after = Number((url.match(/[?&]after=(\d+)/) || [])[1] || 0);
     const snapCursor = Number(payload.snapshotCursor);
     const nextCursor = Number(payload.nextCursor);
-    // 1.9.0：伺服器已把快照推進到本機進度之後（即使這輪沒人打字、updates 是空的），
-    // 代表中間逐筆更新已被壓縮刪除，本機靠 after=N 永遠補不回來，立刻排補讀。
+    const cursors = ups.map((e) => Number(e?.cursor)).filter((c) => Number.isFinite(c) && c > 0);
+    const firstCursor = cursors.length ? Math.min(...cursors) : null;
+    // 2.0.2：只在真的出現缺口時才判快照超前：
+    //   a) updates 為空，但 snapshotCursor 或 nextCursor 已超過 after（中間更新被快照壓縮刪掉）
+    //   b) updates 非空，但最小編號 firstCursor > after + 1 且 snapshotCursor > after（前段被壓縮刪掉）
+    // 輕量新房間每 15 秒發快照，常見 updates=[101], snapshotCursor=101（完全銜接、沒缺口），
+    // 不能把這種正常輪詢誤判成落後，否則會反覆補讀→畫面沒變→一直呼叫 location.reload()。
+    const hasMissingUpdates = firstCursor !== null ? firstCursor > after + 1 : true;
     if (
       after > 0 &&
+      hasMissingUpdates &&
       ((Number.isFinite(snapCursor) && snapCursor > after) || (!ups.length && Number.isFinite(nextCursor) && nextCursor > after))
     ) {
       const targetCursor = Number.isFinite(snapCursor) && snapCursor > after ? snapCursor : nextCursor;
@@ -833,13 +891,11 @@
     }
     if (!ups.length) return;
 
-    const cursors = ups.map((e) => Number(e?.cursor)).filter((c) => Number.isFinite(c) && c > 0);
-    if (after > 0 && cursors.length) {
-      const first = Math.min(...cursors);
-      if (first > after + 1 && !stale.gap) {
-        stale.gap = { from: after + 1, to: first - 1 };
+    if (after > 0 && firstCursor !== null) {
+      if (firstCursor > after + 1 && !stale.gap) {
+        stale.gap = { from: after + 1, to: firstCursor - 1 };
         // 只印 console 不存：漏號但內容照樣顯示時很常見，存了會把紀錄洗掉。確定有影響才存。
-        console.info(`[守門員] 漏號 ${after + 1}～${first - 1}，看下一筆有沒有顯示`);
+        console.info(`[守門員] 漏號 ${after + 1}～${firstCursor - 1}，看下一筆有沒有顯示`);
       }
     }
 
@@ -907,6 +963,7 @@
     backfill.count += 1;
     const turn = ++backfill.turn;
     backfill.shapeBefore = editorShape();
+    backfill.hadUnshownUpdates = stale.count > 0;
     if (backfill.cold) publicState.coldAttempts += 1;
     // 逾時保護（1.4.1）：請求一直沒回來，inFlight 會永遠卡住，之後再也不補讀；開頁補讀
     // 卡住的話 App 也會一直等、一直不寫。
@@ -955,10 +1012,13 @@
     logStaleEvent(wasCold ? "開頁補讀完成" : "背景補讀完成", { cursor: stale.cursor });
     // 「完成」只代表拿到了資料。等頁面套上去，量畫面有沒有變（1.7.0）。
     const before = backfill.shapeBefore;
+    const hadUnshownUpdates = backfill.hadUnshownUpdates;
     setTimeout(() => {
       const after = editorShape();
       const changed = !before || after.lines !== before.lines || after.chars !== before.chars;
-      if (!wasCold) backfill.uselessLast = !changed;
+      // 2.0.2：只在「確實累積了沒顯示出來的新更新」且補讀後畫面仍不變時才標記 uselessLast，
+      // 避免單純的快照進度同步（畫面本來就是最新的）把 uselessLast 鎖死、下次直接逼重整。
+      if (!wasCold && hadUnshownUpdates) backfill.uselessLast = !changed;
       logStaleEvent(changed ? "補讀後畫面有變" : "補讀後畫面沒變", {
         cold: wasCold,
         linesBefore: before ? before.lines : null,
@@ -987,8 +1047,12 @@
     if (document.hidden && !CONFIG.backfillWhenHidden) return true; // 背景分頁：等切回來再處理（App 視窗縮小仍允許補讀）
     if (backfill.wanted || backfill.inFlight) return true;
     // 上一次補讀畫面完全沒變（1.7.0）：再補一次多半也一樣，直接等時機重整。
-    if (!backfill.uselessLast && requestBackfill(stale.reason)) return true;
-    maybeReloadForStale(pageStatus); // 補讀用完次數、剛補過還是卡住，或補了沒用
+    if (!backfill.uselessLast) {
+      if (requestBackfill(stale.reason)) return true;
+      // 2.0.2：如果還沒用完每小時補讀配額、只是還在冷卻期內，就等冷卻結束再補讀，不直接逼重整。
+      if (backfill.recent.length < CONFIG.backfillMaxPerHour) return true;
+    }
+    maybeReloadForStale(pageStatus); // 補讀用完次數，或補了沒用
     return true;
   }
 
@@ -1014,7 +1078,7 @@
     } catch (e) {
       /* 存不進去只是重整後回到頁首 */
     }
-    location.reload();
+    safeReload();
   }
 
   // ---- 4. 重複行螢光限流 --------------------------------------------------
@@ -1655,8 +1719,10 @@
       }
     }
     const targetUrl = buildRoomUrl(room);
-    if (opts.replace) location.replace(targetUrl);
-    else location.href = targetUrl;
+    withProgrammaticUnload(() => {
+      if (opts.replace) location.replace(targetUrl);
+      else location.href = targetUrl;
+    });
   }
 
   let roomBannerEl = null;
