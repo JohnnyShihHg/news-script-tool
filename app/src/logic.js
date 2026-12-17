@@ -1903,6 +1903,8 @@
 
   /** 時間軸最少顯示幾格（放到最大約 3 秒）。 */
   const CUT_ZOOM_MIN = 90;
+  /** Ctrl＋滾輪自動擴大範圍的上限次數（12 次＝前後各多 6 分鐘，避免連續快滾一次要求數小時預覽）。 */
+  const CUT_WIDEN_MAX = 12;
 
   /**
    * 縮放（Ctrl＋滾輪）：時間軸只畫 zoom 這一段（在 view 裡面）。factor < 1 放大、> 1 縮小，
@@ -1916,6 +1918,88 @@
     const at = Math.min(Math.max(anchor, zoom.a), zoom.b);
     const a = Math.round(at - ((at - zoom.a) / n) * m);
     return { ...edit, zoom: cutClampWindow(view, a, m) };
+  }
+
+  /**
+   * 時間軸 Ctrl＋滾輪縮放與自動擴大：
+   * - deltaY < 0（往上滾）：放大檢視（不重抓預覽）。
+   * - deltaY > 0（往下滾）：還沒縮到目前 view 邊界就縮小；若已經看滿整段 view 且未達擴大上限，
+   *   自動前後各擴大 30 秒（回傳 `widened: true`，讓前端防抖重抓預覽與縮圖）。
+   */
+  function cutWheelZoom(edit, deltaY, anchor) {
+    if (!edit) return { edit, widened: false };
+    if (deltaY > 0) {
+      const atFull = edit.zoom.a <= edit.view.a && edit.zoom.b >= edit.view.b;
+      if (atFull && (edit.extra ?? 0) < CUT_WIDEN_MAX) {
+        return { edit: cutWiden(edit), widened: true };
+      }
+      return { edit: cutZoom(edit, 1.25, anchor), widened: false };
+    }
+    if (deltaY < 0) {
+      return { edit: cutZoom(edit, 0.8, anchor), widened: false };
+    }
+    return { edit, widened: false };
+  }
+
+  const CUT_PROGRESS_STEPS = ["讀取錄影", "裁切並加新聞BAR", "畫面檢查", "完成輸出"];
+
+  /**
+   * 剪輯頁上方的四階段視覺進度條狀態（供「溫潤引導」風格顯示，讓使用者一眼看出目前狀態）。
+   * 回傳 `{ kind, percent, badge, caption, sub, animated, steps: [{ label, state }] }`，
+   * 其中 `state` 為 `"done" | "active" | "warn" | "error" | "todo"`。
+   */
+  function cutProgressState(rec, review, req) {
+    const make = (kind, percent, badge, caption, sub, animated, states) => ({
+      kind,
+      percent,
+      badge,
+      caption,
+      sub,
+      animated,
+      steps: CUT_PROGRESS_STEPS.map((label, i) => ({ label, state: states[i] })),
+    });
+    if (!rec) {
+      return make("idle", 0, "—", "請從左側點選一則新聞檢視成品或調整區間", "尚未選取", false, ["todo", "todo", "todo", "todo"]);
+    }
+    if (req?.kind === "waiting") {
+      const waitRec = /等錄影/.test(req.text || "");
+      return waitRec
+        ? make("working", 20, "等錄影", req.text, "階段 1 / 4 · 等待 ch04 錄影完成", true, ["active", "todo", "todo", "todo"])
+        : make("working", 62, "輸出中", req.text || "正在重新裁切並加上新聞 BAR，完成後會自動換上新片", "階段 2 / 4 · 重新輸出中", true, ["done", "active", "todo", "todo"]);
+    }
+    if (req?.kind === "stale") {
+      return make("warn", 25, "等待中", req.text, "階段 1 / 4 · 剪輯程式未回應", false, ["warn", "todo", "todo", "todo"]);
+    }
+    if (req?.kind === "error") {
+      return make("error", 85, "需留意", req.text, "階段 3 / 4 · 檢查或重剪異常", false, ["done", "done", "error", "todo"]);
+    }
+    if (rec.status === "等待中") {
+      return make("working", 30, "等待中", rec.reason || "等待 ch04 錄影或 2B 帶子就緒後自動剪輯…", "階段 1 / 4 · 自動排程中", true, ["active", "todo", "todo", "todo"]);
+    }
+    if (rec.status === "不出片") {
+      return make("error", 12, "不出片", rec.reason || "自動找不到這則畫面，可在下方時間軸「移到」定位後按「重新出片」", "尚未輸出 · 可手動定位", false, ["warn", "todo", "todo", "todo"]);
+    }
+    if (rec.status === "不處理") {
+      return make("idle", 0, "不處理", rec.reason || "此類型不自動出片", "已略過", false, ["todo", "todo", "todo", "todo"]);
+    }
+    if (rec.status === "已剪輯") {
+      const confirmed = review?.verdict === "對" || rec.check === "人工";
+      if (confirmed) {
+        const sub = req?.kind === "ok" ? `階段 4 / 4 · ${req.text}` : "階段 4 / 4 · 已確認完成";
+        return make("confirmed", 100, "100%", "已完成輸出且已人工確認沒問題", sub, false, ["done", "done", "done", "done"]);
+      }
+      if (rec.hold || rec.check === "對不上" || rec.check === "草稿" || !rec.tape_file) {
+        const cap = rec.hold
+          ? "前一天寫過又抓新（草稿）：請確認畫面無誤後按「對」才會正式出片"
+          : rec.check === "草稿"
+            ? "自動找不到精準切點，已先產出草稿：請拖拉時間軸起點／終點校正後按「重新出片」"
+            : "影片已產出但需要確認：請檢查畫面起訖後按「對」或拖拉微調重出";
+        return make("pending", 75, "待確認", cap, "階段 3 / 4 · 建議確認畫面", false, ["done", "done", "warn", "todo"]);
+      }
+      const sub = req?.kind === "ok" ? `階段 4 / 4 · ${req.text}` : "階段 4 / 4 · 自動輸出完成";
+      return make("done", 100, "100%", "已完成自動輸出與片尾檢查，確認無誤可按「對」，或拖拉時間軸微調重出", sub, false, ["done", "done", "done", "done"]);
+    }
+    return make("idle", 0, "—", rec.reason || "", "", false, ["todo", "todo", "todo", "todo"]);
   }
 
   /** 平移（滾輪）：時間軸往左右移 d 格，不超出 view。 */
@@ -2347,7 +2431,10 @@
     cutEditMoveTo,
     cutParseClock,
     cutWiden,
+    CUT_WIDEN_MAX,
     cutZoom,
+    cutWheelZoom,
+    cutProgressState,
     cutPan,
     cutJump,
     cutTimecode,

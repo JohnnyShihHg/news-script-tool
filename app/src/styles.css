@@ -1081,6 +1081,8 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 }
 .cut-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .cut-head h3 { margin: 0; font-size: var(--fs-l, 1.1em); overflow-wrap: anywhere; }
+/* 四階段視覺進度條由獨立風格檔（theme-warm-studio.css）啟用，既有六套主題維持隱藏。 */
+.cut-stepper-card { display: none; }
 .cut-video { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 4px; display: block; }
 .cut-novideo {
   aspect-ratio: 16 / 9;

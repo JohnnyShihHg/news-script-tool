@@ -104,6 +104,8 @@ const {
   cutEditMoveTo,
   cutParseClock,
   cutWiden,
+  cutWheelZoom,
+  cutProgressState,
   cutSetEdge,
   cutSetHead,
   cutKey,
@@ -275,6 +277,7 @@ const THEMES = [
   { id: "dark", name: "深色" },
   { id: "control", name: "主控室（深色）" },
   { id: "warm", name: "暖色護眼" },
+  { id: "warm-studio", name: "溫潤引導（剪輯視覺化）" },
   { id: "slate", name: "石墨藍" },
   { id: "contrast", name: "高對比" },
 ];
@@ -4301,11 +4304,13 @@ function renderCut() {
   if (!rows.length) {
     list.innerHTML = `<div class="empty-state">${cutFilter === "all" ? "沒有稿。" : "這個篩選沒有稿。"}</div>`;
   } else {
+    const pendingSlugs = new Set((cutDay.pending || []).map((p) => p.slug));
     list.innerHTML = rows
       .map((r) => {
         if (r.type === "divider") return `<div class="cut-divider">==== ${escapeHtml(r.hour || "？")} ====</div>`;
         const secs = cutSeconds(r.rec);
-        return `<button class="cut-row${r.slug === cutSelected ? " selected" : ""}" data-slug="${escapeHtml(r.slug)}">
+        const busy = pendingSlugs.has(r.slug) || r.rec.status === "等待中";
+        return `<button class="cut-row${r.slug === cutSelected ? " selected" : ""}${busy ? " cut-row-busy" : ""}" data-slug="${escapeHtml(r.slug)}">
           <span class="mono" title="${escapeHtml(`寫入 ${r.written}`)}">${escapeHtml(cutClock(r.rec.start_clock || r.written))}</span>
           <span class="cut-slug">${escapeHtml(r.slug)}</span>
           <span class="mono muted">${secs === null ? "" : `${secs}s`}</span>
@@ -4341,6 +4346,8 @@ function renderCutDetail() {
   // 時間軸跟著「這則目前的成品」：換一則或成品換新（重剪成功）才重來，20 秒重讀不打斷拖到一半的起訖。
   const editKey = `${cutSelected}|${rec.start}|${rec.end}`;
   if (editKey !== cutEditKey) {
+    clearTimeout(cutWidenMediaTimer);
+    cutWidenMediaTimer = null;
     cutEditKey = editKey;
     cutEdit = cutEditForRecord(rec);
     cutPlayer = rec.output ? "product" : "preview";
@@ -4381,7 +4388,7 @@ function renderCutDetail() {
           </div>
           <div class="cut-tl-head" id="cutTlHead"><span></span></div>
         </div>
-        <div class="cut-hint">↑↓ 跳切點　← → 一格　Shift＋← → 一秒　I／O 設起點／終點　空白 播放　滾輪 左右移　Ctrl＋滾輪 縮放</div>
+        <div class="cut-hint">↑↓ 跳切點　← → 一格　Shift＋← → 一秒　I／O 設起點／終點　空白 播放　滾輪 左右移　Ctrl＋滾輪 縮放（縮到底再滾自動擴大範圍）</div>
       </div>`
     : "";
   box.innerHTML = `
@@ -4389,6 +4396,7 @@ function renderCutDetail() {
       <h3>${escapeHtml(cutSelected)}</h3>
       <span class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
     </div>
+    <div id="cutStepper" class="cut-stepper-card"></div>
     ${cutEdit ? editor : video}
     <div class="cut-actions">
       <button id="cutRightBtn" class="${right ? "" : "primary"}" ${rec.status === "已剪輯" ? "" : "disabled"}
@@ -4437,8 +4445,19 @@ let cutMediaSeq = 0;
 let cutShownFrame = null;
 let cutThumbsDrawn = -1;
 let cutDrag = null;
+let cutWidenMediaTimer = null;
+
+function scheduleCutWidenMedia() {
+  clearTimeout(cutWidenMediaTimer);
+  cutWidenMediaTimer = setTimeout(() => {
+    cutWidenMediaTimer = null;
+    if (cutEdit) cutLoadMedia();
+  }, 400);
+}
 
 function cutLoadMedia() {
+  clearTimeout(cutWidenMediaTimer);
+  cutWidenMediaTimer = null;
   const edit = cutEdit;
   const day = cutDayKey(el("cutDate").value);
   const token = ++cutMediaSeq;
@@ -4585,7 +4604,7 @@ function cutWireTimeline(rec) {
   };
   tl.addEventListener("pointerup", end);
   tl.addEventListener("pointercancel", end);
-  // 滾輪左右移、Ctrl＋滾輪以滑鼠所在那一格為中心縮放（跟剪輯軟體一樣）。
+  // 滾輪左右移、Ctrl＋滾輪以滑鼠所在那一格為中心縮放；縮到範圍邊界再往下滾自動擴大範圍（防抖重抓預覽）。
   tl.addEventListener(
     "wheel",
     (e) => {
@@ -4595,7 +4614,12 @@ function cutWireTimeline(rec) {
       const n = cutEdit.zoom.b - cutEdit.zoom.a + 1;
       if (e.ctrlKey) {
         const anchor = cutFrameAt(e.clientX - rect.left, rect.width, cutEdit.zoom);
-        cutEdit = cutZoom(cutEdit, e.deltaY > 0 ? 1.25 : 0.8, anchor);
+        const res = cutWheelZoom(cutEdit, e.deltaY, anchor);
+        cutEdit = res.edit;
+        if (res.widened) {
+          cutThumbsDrawn = -1;
+          scheduleCutWidenMedia();
+        }
       } else {
         const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
         cutEdit = cutPan(cutEdit, Math.sign(d) * Math.max(Math.round(n * 0.08), 1));
@@ -4817,13 +4841,42 @@ function renderCutTimeline() {
   el("cutFrameNote").textContent = note;
 }
 
-/** 重剪進度那一行（出片中／等錄影／剪輯程式沒在跑／結果）。每次重讀都更新，不重畫整個右邊。 */
+/** 重剪進度那一行（出片中／等錄影／剪輯程式沒在跑／結果）與上方四階段步驟進度卡。每次重讀都更新，不重畫整個右邊。 */
 function renderCutRequestNote() {
   const node = el("cutRequestNote");
-  if (!node) return;
   const st = cutRequestState(cutSelected, cutDay.pending, cutDay.results, Date.now());
-  node.className = `cut-request-note cut-req-${st.kind}${st.kind === "none" ? " hidden" : ""}`;
-  node.textContent = st.text;
+  if (node) {
+    node.className = `cut-request-note cut-req-${st.kind}${st.kind === "none" ? " hidden" : ""}`;
+    node.textContent = st.text;
+  }
+  const stepper = el("cutStepper");
+  if (stepper) {
+    const rec = cutDay.state[cutSelected];
+    const review = cutDay.reviews[cutSelected];
+    const p = cutProgressState(rec, review, st);
+    stepper.className = `cut-stepper-card kind-${p.kind}`;
+    const glyph = (state, i) =>
+      state === "done" ? "✓" : state === "active" ? `<span class="cut-step-glyph">↻</span>` : state === "warn" || state === "error" ? "!" : String(i + 1);
+    stepper.innerHTML = `
+      <div class="cut-stepper-top">
+        <div class="cut-stepper-steps">
+          ${p.steps
+            .map(
+              (s, i) =>
+                `<div class="cut-step-node step-${s.state}"><span class="cut-step-dot">${glyph(s.state, i)}</span><span class="cut-step-label">${escapeHtml(s.label)}</span></div>`,
+            )
+            .join("")}
+        </div>
+        <span class="cut-stepper-pct">${escapeHtml(p.badge)}</span>
+      </div>
+      <div class="cut-step-track"><div class="cut-step-fill${p.animated ? " animated" : ""}" id="cutStepFill"></div></div>
+      <div class="cut-stepper-foot">
+        <span class="cut-stepper-caption">${escapeHtml(p.caption)}</span>
+        <span class="cut-stepper-sub">${escapeHtml(p.sub)}</span>
+      </div>`;
+    const fill = el("cutStepFill");
+    if (fill) fill.style.width = `${p.percent}%`;
+  }
   if (cutEdit) renderCutTimeline();
 }
 

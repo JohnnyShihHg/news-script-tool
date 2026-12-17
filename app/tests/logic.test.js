@@ -2868,3 +2868,79 @@ test("協作房間工具函式：正規化、顯示標籤、建議房名、跟�
   assert.equal(L.syncObservedCollabRoom("helper4-20261217", "helper4-20261217"), null, "相同房間不重複寫");
   assert.equal(L.syncObservedCollabRoom("helper4-20261217", L.DEFAULT_COLLAB_ROOM), "", "搬回預設房清成空字串");
 });
+
+test("cutWheelZoom：Ctrl+滾輪放大縮小；縮到 view 邊界再往下滾自動擴大範圍並受上限保護", () => {
+  const base = L.cutEditFor({ start: 26251.649, end: 26338.109 });
+  // 原本已在全範圍（zoom === view）：Ctrl+往上滾放大、不擴大範圍
+  const zoomedIn = L.cutWheelZoom(base, -100, 1000);
+  assert.equal(zoomedIn.widened, false);
+  assert.ok(zoomedIn.edit.zoom.b - zoomedIn.edit.zoom.a < base.view.b - base.view.a);
+
+  // 還在放大狀態時 Ctrl+往下滾：只縮小回 view，不立刻擴大範圍
+  const zoomedOut = L.cutWheelZoom(zoomedIn.edit, 100, 1000);
+  assert.equal(zoomedOut.widened, false);
+  assert.equal(zoomedOut.edit.extra, 0);
+
+  // 已縮到全範圍再 Ctrl+往下滾：自動擴大範圍（extra +1）
+  const widened = L.cutWheelZoom(base, 100, 1000);
+  assert.equal(widened.widened, true);
+  assert.equal(widened.edit.extra, 1);
+  assert.ok(widened.edit.view.a < base.view.a && widened.edit.view.b > base.view.b);
+
+  // 達 CUT_WIDEN_MAX 上限後不再無限擴大
+  let cur = base;
+  for (let i = 0; i < L.CUT_WIDEN_MAX; i++) cur = L.cutWiden(cur);
+  const capped = L.cutWheelZoom(cur, 100, 1000);
+  assert.equal(capped.widened, false);
+  assert.equal(capped.edit.extra, L.CUT_WIDEN_MAX);
+
+  // deltaY = 0 或 null edit 不動
+  assert.equal(L.cutWheelZoom(base, 0, 1000).widened, false);
+  assert.deepEqual(L.cutWheelZoom(null, 100, 1000), { edit: null, widened: false });
+});
+
+test("cutProgressState：依重剪請求與剪輯狀態回傳對應四階段步驟與進度", () => {
+  const baseRec = { status: "已剪輯", check: "對上", tape_file: "t.mxf" };
+
+  // 重剪出片中
+  const exporting = L.cutProgressState(baseRec, null, { kind: "waiting", text: "出片中…" });
+  assert.equal(exporting.kind, "working");
+  assert.equal(exporting.animated, true);
+  assert.deepEqual(exporting.steps.map((s) => s.state), ["done", "active", "todo", "todo"]);
+
+  // 等錄影
+  const waitRec = L.cutProgressState(baseRec, null, { kind: "waiting", text: "出片中（等錄影錄完）" });
+  assert.deepEqual(waitRec.steps.map((s) => s.state), ["active", "todo", "todo", "todo"]);
+
+  // 剪輯程式未回應（stale）
+  const stale = L.cutProgressState(baseRec, null, { kind: "stale", text: "剪輯程式好像沒在跑" });
+  assert.equal(stale.kind, "warn");
+  assert.equal(stale.steps[0].state, "warn");
+
+  // 重剪失敗或頭尾比對異常
+  const err = L.cutProgressState(baseRec, null, { kind: "error", text: "重剪失敗" });
+  assert.equal(err.kind, "error");
+  assert.equal(err.steps[2].state, "error");
+
+  // 已確認（按過「對」）
+  const confirmed = L.cutProgressState(baseRec, { verdict: "對" }, { kind: "none", text: "" });
+  assert.equal(confirmed.kind, "confirmed");
+  assert.equal(confirmed.percent, 100);
+  assert.deepEqual(confirmed.steps.map((s) => s.state), ["done", "done", "done", "done"]);
+
+  // 已剪但待確認（對不上／草稿／無 2B）
+  const pending = L.cutProgressState({ status: "已剪輯", check: "草稿", tape_file: "t.mxf" }, null, { kind: "none", text: "" });
+  assert.equal(pending.kind, "pending");
+  assert.deepEqual(pending.steps.map((s) => s.state), ["done", "done", "warn", "todo"]);
+
+  // 已剪完成（對上、尚未人工按對）
+  const done = L.cutProgressState(baseRec, null, { kind: "ok", text: "已換新片" });
+  assert.equal(done.kind, "done");
+  assert.equal(done.percent, 100);
+
+  // 等待中 / 不出片 / 不處理 / 未選取
+  assert.equal(L.cutProgressState({ status: "等待中", reason: "等錄影" }, null, null).kind, "working");
+  assert.equal(L.cutProgressState({ status: "不出片", reason: "找不到" }, null, null).kind, "error");
+  assert.equal(L.cutProgressState({ status: "不處理", reason: "TEL" }, null, null).kind, "idle");
+  assert.equal(L.cutProgressState(null, null, null).kind, "idle");
+});
