@@ -1,0 +1,243 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>fake typing</title>
+<!-- 守門員 2.1.0 打字／中文組字流暢度測試頁：
+     模擬真實小幫手（60 個節次標題＋180 則 slug 段落＋20 條重複行螢光＋行動作列＋搜尋列＋15 秒快照）：
+       1. 在 slug 前面連續打字期間（每 80ms 一鍵），renderOutline／updateLineCopyButton／
+          renderDuplicateLineHighlights／updateSearchMatches／publishServerSnapshot 全數讓路（0 次插隊），
+          且單行內打字沒換行時 followHighlightMarks 不對色條重算 getBoundingClientRect()；
+       2. 停手後每項重工作皆自動補齊（不漏更新、不漏快照）；
+       3. 中文 IME 組字期間（compositionstart～compositionend）絕不中途插隊，組字結束停手後補齊；
+       4. 剛打完字立刻用滑鼠點另一行，updateLineCopyButton 立即顯示不被誤擋；
+       5. 換行（插入新段落）時，followHighlightMarks 仍立即帶色條往下移。
+     ?auto=1：自動跑完所有檢核並把 PASS/FAIL 寫進 #verdict（check.ps1 用）。 -->
+<style>
+  body { margin: 0; font: 16px/24px sans-serif; }
+  .doc-page { position: relative; width: 700px; margin: 20px; }
+  .duplicate-highlight-layer { position: absolute; inset: 0; pointer-events: none; }
+  .duplicate-highlight-mark { position: absolute; height: 9px; background: rgba(255, 235, 59, .82); }
+  .ql-editor p, .ql-editor h2 { margin: 0; }
+  #lineActionBar { position: fixed; left: 10px; top: 10px; display: flex; gap: 2px; }
+</style>
+<div id="bar"><span id="syncStatusBadgeText">已同步</span></div>
+<div id="outlineList"></div>
+<div id="lineActionBar"><button class="line-copy-btn">複製</button></div>
+<div class="doc-page">
+  <div id="duplicateHighlightLayer" class="duplicate-highlight-layer"></div>
+  <div class="ql-editor" contenteditable="true"></div>
+</div>
+<script>
+  const pageParams = new URLSearchParams(location.search);
+  if (pageParams.get("auto")) {
+    window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
+    window.cancelAnimationFrame = (id) => clearTimeout(id);
+  }
+  // 縮短冷卻秒數加速測試頁執行，但保留完整讓路與組字行為。
+  window.__collabGuardTestConfig = {
+    coldBackfill: false,
+    pushEverySeconds: 60,
+    highlightMinGapMs: 300,
+    highlightTypingDeferMs: 450,
+    highlightTypingMaxDeferMs: 900,
+    typingOutlineDeferMs: 500,
+    typingLineBtnDeferMs: 250,
+    typingSnapshotDeferMs: 550,
+    typingSearchDeferMs: 350,
+    scrollUiMinGapMs: 120,
+  };
+
+  const editor = document.querySelector(".ql-editor");
+  let targetSlugLine = null;
+  let trackedDupLine = null;
+  for (let i = 0; i < 60; i += 1) {
+    const h = document.createElement("h2");
+    h.textContent = `12/17 節次 ${String(i).padStart(2, "0")}00`;
+    editor.append(h);
+    for (let j = 0; j < 3; j += 1) {
+      const p = document.createElement("p");
+      const idx = i * 3 + j;
+      if (idx === 5) {
+        p.textContent = "停駛非誤點1800";
+        targetSlugLine = p;
+      } else if (idx % 9 === 0) {
+        p.textContent = `DUP 重複新聞1800_${idx}`;
+        if (!trackedDupLine && idx > 5) trackedDupLine = p;
+      } else {
+        p.textContent = `一般新聞稿件1800_${idx}`;
+      }
+      editor.append(p);
+    }
+  }
+
+  // 追蹤守門員 followHighlightMarks 有沒有在單行純打字時對遠處重複行呼叫 getBoundingClientRect()。
+  const counts = {
+    outline: 0,
+    lineBtn: 0,
+    dup: 0,
+    search: 0,
+    snapshot: 0,
+    trackedDupRectReads: 0,
+  };
+  const origDupRect = trackedDupLine.getBoundingClientRect.bind(trackedDupLine);
+  trackedDupLine.getBoundingClientRect = function () {
+    counts.trackedDupRectReads += 1;
+    return origDupRect();
+  };
+
+  // 與小幫手完全同名的具名排程函式。
+  function renderOutline() {
+    counts.outline += 1;
+    const list = document.getElementById("outlineList");
+    list.textContent = `outline:${editor.querySelectorAll("h2").length}:${counts.outline}`;
+  }
+  function updateLineCopyButton() {
+    counts.lineBtn += 1;
+    const bar = document.getElementById("lineActionBar");
+    bar.dataset.updated = String(counts.lineBtn);
+  }
+  function renderDuplicateLineHighlights() {
+    counts.dup += 1;
+    const layer = document.getElementById("duplicateHighlightLayer");
+    const pageRect = document.querySelector(".doc-page").getBoundingClientRect();
+    const frag = document.createDocumentFragment();
+    for (const node of editor.children) {
+      if (!node.textContent.startsWith("DUP")) continue;
+      const r = node.getBoundingClientRect();
+      const mark = document.createElement("span");
+      mark.className = "duplicate-highlight-mark";
+      mark.style.left = "0px";
+      mark.style.top = `${Math.round(r.bottom - pageRect.top - 10)}px`;
+      mark.style.width = "160px";
+      frag.append(mark);
+    }
+    layer.replaceChildren(frag);
+  }
+  function updateSearchMatches() {
+    counts.search += 1;
+  }
+  function publishServerSnapshot() {
+    counts.snapshot += 1;
+  }
+
+  let outlineTimer = 0;
+  let dupTimer = 0;
+  let dupRaf = 0;
+  let lineRaf = 0;
+  let searchTimer = 0;
+  function triggerPageKeystrokeWork() {
+    clearTimeout(outlineTimer);
+    outlineTimer = setTimeout(renderOutline, 120);
+    cancelAnimationFrame(lineRaf);
+    lineRaf = requestAnimationFrame(updateLineCopyButton);
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(updateSearchMatches, 100);
+    clearTimeout(dupTimer);
+    cancelAnimationFrame(dupRaf);
+    dupTimer = setTimeout(() => {
+      dupRaf = requestAnimationFrame(renderDuplicateLineHighlights);
+    }, 90);
+  }
+
+  window.__typingTest = { counts, editor, targetSlugLine, trackedDupLine };
+</script>
+<script src="../collab-guard.user.js"></script>
+<pre id="verdict">judging…</pre>
+<script>
+  (function () {
+    const show = (text) => { document.getElementById("verdict").textContent = text; window.__verdict = text; };
+    if (!pageParams.get("auto")) { show("手動模式：加 ?auto=1 自動判定"); return; }
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const resetCounts = () => {
+      counts.outline = 0;
+      counts.lineBtn = 0;
+      counts.dup = 0;
+      counts.search = 0;
+      counts.snapshot = 0;
+      counts.trackedDupRectReads = 0;
+    };
+    const checks = [];
+    (async () => {
+      // 等守門員啟動完成。
+      await wait(1200);
+      // 先跑一次初始螢光，讓守門員錨定所有重複行色條。
+      requestAnimationFrame(renderDuplicateLineHighlights);
+      await wait(120);
+      const initialMarks = [...document.getElementById("duplicateHighlightLayer").children];
+      checks.push([initialMarks.length >= 15, `初始應畫出重複行色條（實際 ${initialMarks.length}）`]);
+
+      // --- 情境 1：在 slug 前面連續敲 10 個字（每 80ms 一鍵）＋中途排入 15 秒整份快照 ---
+      resetCounts();
+      const prefix = "最新頭條快訊測試前綴";
+      let maxKeyMs = 0;
+      for (let i = 0; i < prefix.length; i += 1) {
+        const t0 = performance.now();
+        targetSlugLine.dispatchEvent(new KeyboardEvent("keydown", { key: prefix[i], bubbles: true }));
+        targetSlugLine.firstChild.data = prefix.slice(0, i + 1) + "停駛非誤點1800";
+        targetSlugLine.dispatchEvent(new Event("input", { bubbles: true }));
+        triggerPageKeystrokeWork();
+        if (i === 3) {
+          setTimeout(publishServerSnapshot, 80);
+        }
+        maxKeyMs = Math.max(maxKeyMs, performance.now() - t0);
+        await wait(80);
+      }
+      const duringTyping = { ...counts };
+      checks.push([duringTyping.outline === 0, `打字期間 renderOutline 應為 0 次（實際 ${duringTyping.outline}）`]);
+      checks.push([duringTyping.lineBtn === 0, `打字期間 updateLineCopyButton 應為 0 次（實際 ${duringTyping.lineBtn}）`]);
+      checks.push([duringTyping.dup === 0, `打字期間 renderDuplicateLineHighlights 應為 0 次（實際 ${duringTyping.dup}）`]);
+      checks.push([duringTyping.search === 0, `打字期間 updateSearchMatches 應為 0 次（實際 ${duringTyping.search}）`]);
+      checks.push([duringTyping.snapshot === 0, `打字期間 publishServerSnapshot 應為 0 次（實際 ${duringTyping.snapshot}）`]);
+      checks.push([duringTyping.trackedDupRectReads === 0, `單行內打字未換行，色條量測應為 0 次（實際 ${duringTyping.trackedDupRectReads}）`]);
+
+      // 停手 1100ms 後，所有暫緩工作都要自動補跑完成（不漏大綱、不漏螢光、不漏快照）
+      await wait(1100);
+      checks.push([counts.outline >= 1, `停手後 renderOutline 應補跑（實際 ${counts.outline}）`]);
+      checks.push([counts.lineBtn >= 1, `停手後 updateLineCopyButton 應補跑（實際 ${counts.lineBtn}）`]);
+      checks.push([counts.dup >= 1, `停手後 renderDuplicateLineHighlights 應補跑（實際 ${counts.dup}）`]);
+      checks.push([counts.search >= 1, `停手後 updateSearchMatches 應補跑（實際 ${counts.search}）`]);
+      checks.push([counts.snapshot === 1, `停手後 publishServerSnapshot 應補送 1 次（實際 ${counts.snapshot}）`]);
+
+      // --- 情境 2：中文 IME 組字期間（超過 maxDeferMs）也絕不中途插隊 ---
+      resetCounts();
+      targetSlugLine.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+      for (let i = 0; i < 6; i += 1) {
+        targetSlugLine.dispatchEvent(new Event("compositionupdate", { bubbles: true }));
+        triggerPageKeystrokeWork();
+        if (i === 1) setTimeout(publishServerSnapshot, 60);
+        await wait(220);
+      }
+      const duringIme = { ...counts };
+      checks.push([duringIme.outline === 0 && duringIme.lineBtn === 0 && duringIme.dup === 0 && duringIme.snapshot === 0,
+        `中文組字期間（1.3 秒）全數讓路（outline=${duringIme.outline}, lineBtn=${duringIme.lineBtn}, dup=${duringIme.dup}, snap=${duringIme.snapshot}）`]);
+      targetSlugLine.dispatchEvent(new Event("compositionend", { bubbles: true }));
+      await wait(1100);
+      checks.push([counts.outline >= 1 && counts.dup >= 1 && counts.snapshot === 1,
+        `組字結束停手後全數補跑（outline=${counts.outline}, dup=${counts.dup}, snap=${counts.snapshot}）`]);
+
+      // --- 情境 3：剛打完字立刻用滑鼠點別行 → 行按鈕立即顯示不被打字暫緩擋住 ---
+      resetCounts();
+      targetSlugLine.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+      targetSlugLine.dispatchEvent(new Event("input", { bubbles: true }));
+      await wait(20);
+      editor.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      requestAnimationFrame(updateLineCopyButton);
+      await wait(60);
+      checks.push([counts.lineBtn === 1, `滑鼠點擊後 updateLineCopyButton 應立即執行（實際 ${counts.lineBtn}）`]);
+
+      // --- 情境 4：在 slug 上面按 Enter 插新段落 → 色條仍立即跟著往下移 ---
+      await wait(500);
+      const firstMarkBefore = parseFloat(document.getElementById("duplicateHighlightLayer").children[0].style.top);
+      counts.trackedDupRectReads = 0;
+      const added = document.createElement("p");
+      added.textContent = "新插的一行";
+      editor.prepend(added);
+      await wait(120);
+      const firstMarkAfter = parseFloat(document.getElementById("duplicateHighlightLayer").children[0].style.top);
+      checks.push([firstMarkAfter - firstMarkBefore >= 20,
+        `插入新段落後色條應立即下移（${firstMarkBefore} → ${firstMarkAfter}）`]);
+
+      const bad = checks.filter(([ok]) => !ok).map(([, what]) => what);
+      show(bad.length ? `FAIL typing：${bad.join("、")}` : `PASS typing（單鍵峰值 ${maxKeyMs.toFixed(1)}ms）`);
+    })().catch((e) => show(`FAIL typing：例外 ${e}`));
+  })();
+</script>

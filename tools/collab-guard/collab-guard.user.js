@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.0.2
+// @version      2.1.0
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -82,8 +82,13 @@
   const CONFIG = {
     pushEverySeconds: 10,      // 多久補送一次
     highlightMinGapMs: 800,    // 重複行螢光最快多久重畫一次（被跳過的到時間一定補畫）
-    highlightTypingDeferMs: 500, // 正在連續打字時，螢光重畫延後到停手一下再跑（1.9.1，最久仍不超過 2.5 秒）
+    highlightTypingDeferMs: 900, // 正在連續打字時，螢光重畫延後到停手一下再跑（2.1.0，中文組字中絕不插隊）
+    highlightTypingMaxDeferMs: 4000, // 連續不停打字最久仍不超過幾毫秒補畫一次
     scrollUiMinGapMs: 120,     // 捲動時大綱高亮／行動作列最多每幾毫秒算一次（1.9.1，首幀立即、停捲一定補齊）
+    typingOutlineDeferMs: 1000, // 打字／組字中暫緩 renderOutline 重建整份大綱，停手後補算一次（2.1.0）
+    typingLineBtnDeferMs: 350, // 打字／組字中暫緩 updateLineCopyButton（滑鼠點擊仍立即顯示，2.1.0）
+    typingSnapshotDeferMs: 2500, // 打字／組字中把 15 秒整份快照壓縮往後錯開，不影響 180ms 即時同步（2.1.0）
+    typingSearchDeferMs: 600,  // 開著站內搜尋列時，打字中暫緩 updateSearchMatches 全文重掃（2.1.0）
     disableSpellcheck: true,   // 關掉編輯區的拼字檢查紅色波浪線
     scrollGuardMs: 1200,       // 使用者停止捲動後多久內的程式捲動視為「被拉走」
     scrollGuardMinJumpPx: 80,  // 跳超過這個距離才攔
@@ -175,7 +180,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.0.2", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "2.1.0", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -227,6 +232,8 @@
     lastError: "",
     lastUserScrollAt: 0,
     lastUserInputAt: 0,
+    lastPointerAt: 0,
+    composing: false,
     guardedScrollTop: null,
     stuckSince: 0,
     lastHighlightAt: 0,
@@ -1093,13 +1100,76 @@
   // 認得出它是因為它是具名函式而且頁面沒有壓縮。哪天作者改名或上壓縮，這段會自動
   // 失效（變成沒效果，不會壞）。
   const originalRaf = window.requestAnimationFrame;
+  const originalSetTimeout = window.setTimeout;
+  const originalClearTimeout = window.clearTimeout;
   let highlightTrailing = 0;
   let highlightDeferredCallback = null;
-  // 1.9.1：捲動時 syncActiveOutlineItem／updateLineCopyButton 每幀都會量 getBoundingClientRect，
-  // 改為前緣立即執行＋連發節流（scrollUiMinGapMs）＋尾緣補齊，捲動大幅省下排版運算且點擊零延遲。
+
+  // 2.1.0：判斷目前是否處於連續打字或中文 IME 組字狀態，回傳還要暫緩幾毫秒（0 = 立即執行）。
+  // 剛用滑鼠點擊過（lastPointerAt > lastUserInputAt）且不在組字中，視為指標操作而非打字。
+  function typingWaitMs(deferMs, maxDeferMs = 0, sinceLastRun = 0) {
+    if (!(deferMs > 0)) return 0;
+    if (state.composing) return Math.min(deferMs, 400);
+    if (state.lastPointerAt > state.lastUserInputAt) return 0;
+    if (!state.lastUserInputAt) return 0;
+    const typingSince = Date.now() - state.lastUserInputAt;
+    if (typingSince >= deferMs) return 0;
+    if (maxDeferMs > 0 && sinceLastRun >= maxDeferMs) return 0;
+    return Math.max(16, deferMs - typingSince);
+  }
+
+  // 2.1.0：攔截小幫手走 setTimeout 的重度具名排程，在打字／中文組字期間讓路，停手後自動補跑一次：
+  //   - renderOutline：每敲字 260ms 就掃所有 h1/h2/h3 讀 innerText＋getComputedStyle 重建整欄 DOM
+  //   - publishServerSnapshot：每 15 秒同步壓縮整份 Yjs 快照（數 MB Base64），錯開打字瞬間但不影響 180ms 即時同步
+  //   - updateSearchMatches：開著搜尋列時每 150ms 全文掃描 quill.getText()
+  const DEFERRED_TIMEOUT_RULES = {
+    renderOutline: () => ({ deferMs: CONFIG.typingOutlineDeferMs, maxDeferMs: 5000, skipWhenHidden: false }),
+    publishServerSnapshot: () => ({ deferMs: CONFIG.typingSnapshotDeferMs, maxDeferMs: 10000, skipWhenHidden: true }),
+    updateSearchMatches: () => ({ deferMs: CONFIG.typingSearchDeferMs, maxDeferMs: 3000, skipWhenHidden: false }),
+  };
+  const deferredTimers = new Map(); // outerId -> currentInnerId
+  window.setTimeout = function (callback, delay) {
+    const name = typeof callback === "function" ? callback.name : "";
+    if (name && Object.prototype.hasOwnProperty.call(DEFERRED_TIMEOUT_RULES, name)) {
+      const rule = DEFERRED_TIMEOUT_RULES[name]();
+      if (rule.deferMs > 0) {
+        const extraArgs = arguments.length > 2 ? Array.prototype.slice.call(arguments, 2) : [];
+        const scheduledAt = Date.now();
+        let outerId = 0;
+        const runOrDefer = () => {
+          if (rule.skipWhenHidden && document.hidden) {
+            deferredTimers.delete(outerId);
+            callback.apply(window, extraArgs);
+            return;
+          }
+          const wait = typingWaitMs(rule.deferMs, rule.maxDeferMs, Date.now() - scheduledAt);
+          if (wait > 0) {
+            const innerId = originalSetTimeout.call(window, runOrDefer, wait);
+            deferredTimers.set(outerId, innerId);
+            return;
+          }
+          deferredTimers.delete(outerId);
+          callback.apply(window, extraArgs);
+        };
+        outerId = originalSetTimeout.call(window, runOrDefer, delay);
+        return outerId;
+      }
+    }
+    return originalSetTimeout.apply(window, arguments);
+  };
+  window.clearTimeout = function (id) {
+    if (deferredTimers.has(id)) {
+      originalClearTimeout.call(window, deferredTimers.get(id));
+      deferredTimers.delete(id);
+    }
+    return originalClearTimeout.call(window, id);
+  };
+
+  // 1.9.1＋2.1.0：捲動時 syncActiveOutlineItem／updateLineCopyButton 維持前緣立即＋連發節流；
+  // 2.1.0 額外在打字／組字期間暫緩 updateLineCopyButton，消掉每敲一鍵的 5 次 offsetWidth 強制重排。
   const scrollUiThrottle = {
-    syncActiveOutlineItem: { lastAt: 0, timer: 0, cb: null },
-    updateLineCopyButton: { lastAt: 0, timer: 0, cb: null },
+    syncActiveOutlineItem: { lastAt: 0, timer: 0, cb: null, deferTyping: false },
+    updateLineCopyButton: { lastAt: 0, timer: 0, cb: null, deferTyping: true },
   };
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && highlightDeferredCallback) {
@@ -1117,32 +1187,30 @@
       }
       const now = Date.now();
       const since = now - state.lastHighlightAt;
-      const typingSince = now - state.lastUserInputAt;
-      const typingDefer =
-        CONFIG.highlightTypingDeferMs > 0 &&
-        state.lastUserInputAt > 0 &&
-        typingSince < CONFIG.highlightTypingDeferMs &&
-        since < 2500;
       const waitMs = Math.max(
         since < CONFIG.highlightMinGapMs ? CONFIG.highlightMinGapMs - since : 0,
-        typingDefer ? CONFIG.highlightTypingDeferMs - typingSince : 0,
+        typingWaitMs(CONFIG.highlightTypingDeferMs, CONFIG.highlightTypingMaxDeferMs, since),
       );
       if (waitMs > 0) {
         highlightDeferredCallback = callback;
         if (!highlightTrailing) {
-          highlightTrailing = setTimeout(() => {
-            highlightTrailing = 0;
-            const cb = highlightDeferredCallback;
-            highlightDeferredCallback = null;
-            if (cb) window.requestAnimationFrame(cb);
-          }, waitMs);
+          highlightTrailing = originalSetTimeout.call(
+            window,
+            () => {
+              highlightTrailing = 0;
+              const cb = highlightDeferredCallback;
+              highlightDeferredCallback = null;
+              if (cb) window.requestAnimationFrame(cb);
+            },
+            waitMs,
+          );
         }
         return originalRaf.call(window, function skipped() {
           /* 這一輪跳過，間隔到了由上面的計時器補畫 */
         });
       }
       if (highlightTrailing) {
-        clearTimeout(highlightTrailing);
+        originalClearTimeout.call(window, highlightTrailing);
         highlightTrailing = 0;
       }
       highlightDeferredCallback = null;
@@ -1157,18 +1225,31 @@
       const slot = scrollUiThrottle[name];
       const now = Date.now();
       const since = now - slot.lastAt;
-      if (since < CONFIG.scrollUiMinGapMs) {
+      const typingWait = slot.deferTyping ? typingWaitMs(CONFIG.typingLineBtnDeferMs) : 0;
+      const waitMs = Math.max(
+        since < CONFIG.scrollUiMinGapMs ? CONFIG.scrollUiMinGapMs - since : 0,
+        typingWait,
+      );
+      if (waitMs > 0) {
         slot.cb = callback;
         if (!slot.timer) {
-          slot.timer = setTimeout(() => {
+          const flushSlot = () => {
             slot.timer = 0;
             const cb = slot.cb;
-            slot.cb = null;
-            if (cb && !document.hidden) {
-              slot.lastAt = Date.now();
-              originalRaf.call(window, cb);
+            if (!cb || document.hidden) {
+              slot.cb = null;
+              return;
             }
-          }, CONFIG.scrollUiMinGapMs - since);
+            const moreWait = slot.deferTyping ? typingWaitMs(CONFIG.typingLineBtnDeferMs) : 0;
+            if (moreWait > 0) {
+              slot.timer = originalSetTimeout.call(window, flushSlot, moreWait);
+              return;
+            }
+            slot.cb = null;
+            slot.lastAt = Date.now();
+            originalRaf.call(window, cb);
+          };
+          slot.timer = originalSetTimeout.call(window, flushSlot, waitMs);
         }
         return originalRaf.call(window, function skippedScrollUi() {});
       }
@@ -1190,6 +1271,8 @@
   // 色條先藏起來，等下一次重畫。只移動色條，不碰文件內容（不改編輯器裡的任何元素，
   // 改了 Quill 會當成編輯、同步給所有人）。
   let anchoredMarks = [];
+  let lastEditorLines = -1;
+  let lastEditorHeight = -1;
   function anchorHighlightMarks() {
     anchoredMarks = [];
     try {
@@ -1197,6 +1280,8 @@
       const editor = document.querySelector(".ql-editor");
       const page = document.querySelector(".doc-page");
       if (!layer || !editor || !page) return;
+      lastEditorLines = editor.children.length;
+      lastEditorHeight = editor.scrollHeight;
       const marks = Array.from(layer.children);
       if (!marks.length) return;
       const pageTop = page.getBoundingClientRect().top;
@@ -1241,14 +1326,31 @@
   }
 
   let followPending = false;
-  function followHighlightMarks() {
-    if (followPending || !anchoredMarks.length) return;
+  let followChildDirty = false;
+  function followHighlightMarks(mutations) {
+    if (!anchoredMarks.length) return;
+    if (Array.isArray(mutations) && mutations.some((m) => m.type === "childList")) {
+      followChildDirty = true;
+    }
+    if (followPending) return;
     followPending = true;
     originalRaf.call(window, () => {
+      const hadChildChange = followChildDirty;
       followPending = false;
+      followChildDirty = false;
       try {
+        const editor = document.querySelector(".ql-editor");
         const page = document.querySelector(".doc-page");
-        if (!page) return;
+        if (!editor || !page) return;
+        const curLines = editor.children.length;
+        const curHeight = editor.scrollHeight;
+        // 2.1.0：單行內純改字（沒有增刪段落且編輯器高度沒變）不影響各行色條的垂直位置，
+        // 直接略過避免每敲一個字就掃整份 anchoredMarks 做 getBoundingClientRect() 重排。
+        if (!hadChildChange && curLines === lastEditorLines && curHeight === lastEditorHeight) {
+          return;
+        }
+        lastEditorLines = curLines;
+        lastEditorHeight = curHeight;
         const pageTop = page.getBoundingClientRect().top;
         // 1.9.1：兩段式讀寫（Batch Read → Batch Write），避免迴圈內交錯讀座標與寫 style.top 造成連鎖重排。
         const toHide = [];
@@ -1342,6 +1444,8 @@
   window.addEventListener(
     "mousedown",
     (e) => {
+      state.lastPointerAt = Date.now();
+      state.composing = false;
       const onControl = e.target instanceof Element && e.target.closest(CONTROL_SELECTOR);
       if (onControl) allowProgrammaticScrollBriefly();
       else markUserScroll(); // 拖捲軸、點編輯區都算自己捲
@@ -1363,6 +1467,10 @@
     { capture: true },
   );
   window.addEventListener("input", () => { state.lastUserInputAt = Date.now(); }, { capture: true });
+  window.addEventListener("compositionstart", () => { state.composing = true; state.lastUserInputAt = Date.now(); }, { capture: true });
+  window.addEventListener("compositionupdate", () => { state.composing = true; state.lastUserInputAt = Date.now(); }, { capture: true });
+  window.addEventListener("compositionend", () => { state.composing = false; state.lastUserInputAt = Date.now(); }, { capture: true });
+  window.addEventListener("blur", () => { state.composing = false; });
 
   // 現在該不該擋：使用者剛剛自己捲過、而且不是正在打字（打字時跳到游標是正常行為）。
   function shouldBlockProgrammaticScroll(from, to) {

@@ -416,7 +416,7 @@ if (-not $browser) {
   }
   # fake-pending：1.5.0 卡在待同步自動重整（只有待同步才重整、App 寫入和使用者操作時不重整、
   # 重整前後的報告）。門檻在測試頁縮短成 3 秒，正式值不動。brief／connecting 也驗 1.6.0 的 syncedAt／pushedAt。
-  $otherPages = @("fake-highlight.html?auto=1",
+  $otherPages = @("fake-highlight.html?auto=1", "fake-typing.html?auto=1",
                   "fake-pending.html?mode=pending", "fake-pending.html?mode=connecting", "fake-pending.html?mode=ignoredom",
                   "fake-pending.html?mode=typing", "fake-pending.html?mode=brief",
                   "fake-autotxt.html?mode=on", "fake-autotxt.html?mode=off", "fake-autotxt.html?mode=nofolder", "fake-autotxt.html?mode=fake",
