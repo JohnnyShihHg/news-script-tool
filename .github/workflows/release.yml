@@ -32,14 +32,18 @@ jobs:
 
       # 剪輯程式測試（check.ps1 第 7 段）要 Pillow；版本跟剪輯元件一樣（tools/cutter-runtime/build.ps1）
       - uses: actions/setup-python@v6
+        id: py
         with:
           python-version: "3.14"
       - name: Pillow for cutter tests
         shell: powershell
-        run: python -m pip install --disable-pip-version-check Pillow==12.3.0
+        run: |
+          & "${{ steps.py.outputs.python-path }}" -m pip install --disable-pip-version-check Pillow==12.3.0
       # 發版前必過 check.ps1；任何一項失敗就直接中止，不會建置或發布安裝檔。
       - name: check.ps1
         shell: powershell
+        env:
+          CHECK_PYTHON: ${{ steps.py.outputs.python-path }}   # runner 的 py -3 指向另一個 Python，沒有 Pillow
         run: ./check.ps1
 
       # tauri build downloads its NSIS toolchain from GitHub Releases on every run
