@@ -14,6 +14,10 @@ ILLEGAL = re.compile(r'[\\/:*?"<>|]')
 OUTPUT_FPS = "30000/1001"   # 12/08: same as ch04, frame for frame (30 added a repeated frame every ~33 s)
 NVENC_PRESET = "p3"         # 12/15 Pascal benchmark: p4/p5 contend with CUDA filters (slower); p3 hits 11.6x
 NVENC_CQ = "21"
+# scale_cuda BEFORE bwdif_cuda is mandatory: NVDEC surfaces are 16-aligned (1920x1088);
+# running bwdif_cuda first leaks the 1088 hw_frames_ctx height through overlay_cuda, producing
+# 1920x1088 (DAR 30:17) clips with 8 black bottom rows that YouTube rejects when attaching end screens.
+CUDA_DEINT_FILTER = "scale_cuda=format=yuv420p,bwdif_cuda=mode=send_frame:parity=tff"
 
 
 def safe_name(title: str) -> str:
@@ -37,7 +41,7 @@ def has_cuda_pipeline(ffmpeg: str) -> bool:
          "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
          "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
          "-filter_complex",
-         "[0:v]format=nv12,hwupload_cuda,bwdif_cuda=mode=send_frame:parity=tff,scale_cuda=format=yuv420p[v];"
+         f"[0:v]format=nv12,hwupload_cuda,{CUDA_DEINT_FILTER}[v];"
          "[1:v]format=yuva420p,hwupload_cuda[b];"
          "[v][b]overlay_cuda=eof_action=repeat[o]",
          "-map", "[o]", "-c:v", "h264_nvenc", "-preset", NVENC_PRESET, "-frames:v", "1", "-f", "null", "-"],
@@ -117,7 +121,7 @@ def _build_render_cmd(
     in_args = open_range_args(segments, start, end, work, skip_ahead=True, ffmpeg=ffmpeg)
     video = video_codec_args(use_nvenc)
     if use_cuda:
-        v_part = f"[0:v:0]bwdif_cuda=mode=send_frame:parity=tff,scale_cuda=format=yuv420p,setpts=PTS-STARTPTS,fps={OUTPUT_FPS}[v]"
+        v_part = f"[0:v:0]{CUDA_DEINT_FILTER},setpts=PTS-STARTPTS,fps={OUTPUT_FPS}[v]"
         input_prefix = cuda_input_args()
     else:
         # setpts before fps avoids half-frame seam jitter creating duplicate frames.

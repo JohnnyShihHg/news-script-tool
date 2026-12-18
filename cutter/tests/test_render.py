@@ -49,7 +49,8 @@ class RenderPipelineTests(unittest.TestCase):
             self.assertIn("p3", cmd_cuda)
             self.assertIn("21", cmd_cuda)
             graph_cuda = cmd_cuda[cmd_cuda.index("-filter_complex") + 1]
-            self.assertIn("bwdif_cuda=mode=send_frame:parity=tff,scale_cuda=format=yuv420p", graph_cuda)
+            self.assertIn("scale_cuda=format=yuv420p,bwdif_cuda=mode=send_frame:parity=tff", graph_cuda)
+            self.assertLess(graph_cuda.index("scale_cuda=format=yuv420p"), graph_cuda.index("bwdif_cuda="))
             self.assertIn("overlay_cuda=eof_action=repeat", graph_cuda)
 
             cmd_cpu = render._build_render_cmd(segs, 3610.0, 3630.0, "bar.png", out, work, "ffmpeg", 0, True, False)
@@ -100,6 +101,7 @@ class RenderPipelineTests(unittest.TestCase):
             self.assertEqual(cmd.count("-hwaccel"), 2)
             self.assertNotIn("-pix_fmt", cmd)
             graph = cmd[cmd.index("-filter_complex") + 1]
+            self.assertEqual(graph.count("scale_cuda=format=yuv420p,bwdif_cuda=mode=send_frame:parity=tff"), 2)
             self.assertIn("concat=n=2:v=1:a=1[vc][ac]", graph)
             self.assertIn("[vc][b]overlay_cuda=eof_action=repeat[o]", graph)
 
@@ -119,6 +121,23 @@ class RenderPipelineTests(unittest.TestCase):
             self.assertEqual(len(seen_cmds), 2)
             self.assertIn("-hwaccel", seen_cmds[0])
             self.assertNotIn("-hwaccel", seen_cmds[1])
+
+    def test_cuda_probe_uses_scale_before_bwdif_to_avoid_1088_padding_leak(self) -> None:
+        # NVDEC surfaces are 16-aligned (1920x1088); running bwdif_cuda before scale_cuda
+        # leaks the 1088 hw_frames_ctx height through overlay_cuda (DAR 30:17, 8 black bottom rows).
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(list(cmd))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(render.subprocess, "run", side_effect=fake_run):
+            self.assertTrue(render.has_cuda_pipeline("ffmpeg"))
+
+        self.assertEqual(len(seen), 1)
+        graph = seen[0][seen[0].index("-filter_complex") + 1]
+        self.assertIn("scale_cuda=format=yuv420p,bwdif_cuda=mode=send_frame:parity=tff", graph)
+        self.assertLess(graph.index("scale_cuda=format=yuv420p"), graph.index("bwdif_cuda="))
 
 
 if __name__ == "__main__":

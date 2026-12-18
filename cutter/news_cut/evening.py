@@ -27,7 +27,7 @@ from .evening_anchor import (AD_MIN_NO_BAR_ROWS, ANCHOR_MIN_LEAD, ANCHOR_SEARCH_
 from .evening_thumb import (clip_offset_in_rendered, generate_evening_thumbnail, load_gemini_settings,
                             parse_gemini_frame_pick, pick_best_frame_gemini, pick_headline_clip)
 from .recording import DEFAULT_FFMPEG, FRAME, Segment, format_clock, open_range_args, parse_clock, write_json
-from .render import (OUTPUT_FPS, bar_overlay_filter, cuda_input_args, resolve_accel,
+from .render import (CUDA_DEINT_FILTER, OUTPUT_FPS, bar_overlay_filter, cuda_input_args, resolve_accel,
                      run_with_cuda_fallback, safe_name, video_codec_args)
 from .rundown import story_bars
 
@@ -211,7 +211,7 @@ def _build_render_spans_cmd(segs: list[Segment], spans: list[RenderSpan], bar_pn
         in_args = open_range_args(segs, sp.start, sp.end, work, skip_ahead=True, ffmpeg=ffmpeg)
         if use_cuda:
             cmd += [*cuda_input_args(), *in_args]
-            v_filters.append(f"[{i}:v:0]bwdif_cuda=mode=send_frame:parity=tff,scale_cuda=format=yuv420p,"
+            v_filters.append(f"[{i}:v:0]{CUDA_DEINT_FILTER},"
                              f"setpts=PTS-STARTPTS,fps={OUTPUT_FPS}[v{i}]")
         else:
             cmd += in_args
