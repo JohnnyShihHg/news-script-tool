@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import os
 import re
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -171,6 +172,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             written_bars.append((h, ev.slug, Texts(story_bars(r), tops.get(ev.slug, []))))
     xlist = sources.prelisted(day)
     found = sources.stories(day)
+    collab_titles = sources.load_collab_titles(day) if cfg.get("collab_title_sync", True) else []
     noted = sources.blocked_by_note(day, found)
     secs = sources.sections(day)
     refreshes = sources.refresh_signals(day)
@@ -270,6 +272,11 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         rec.style = r.style
         bars = story_bars(r)
         rec.title = rec.title or (bars[0] if bars else "")
+        ct = sources.collab_title_for(collab_titles, ev.slug, rec.show)
+        if ct and ct[0] and ct[0] != rec.title:
+            if rec.title:
+                rec.notes.append(f"標題採協作文件修改版（原：{rec.title}）")
+            rec.title = ct[0]
         style_lower = r.style.strip().lower()
         live = style_lower in live_styles
         if not style_lower and "推播" in ev.slug and live_styles:
@@ -540,9 +547,69 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             log(f"[測試] {r.slug} {r.status} {r.start_clock}-{r.end_clock} {r.reason} {'；'.join(r.notes)}")
         return recs
     kept = keep_unjudged(on_file, recs)
+    if collab_titles:
+        sync_collab_titles(
+            kept, collab_titles, log,
+            now_ts=time.time(),
+            settle_seconds=float(cfg.get("collab_title_settle_seconds", 20.0)),
+        )
     save_state(root, day, kept)
     write_report(root, day, kept)
     return recs
+
+
+_RENAME_WARNED: set[str] = set()
+
+
+def sync_collab_titles(
+    recs: dict[str, Record],
+    collab_titles: list[dict],
+    log,
+    *,
+    now_ts: float,
+    settle_seconds: float = 20.0,
+) -> bool:
+    """Update `rec.title` and rename local rendered `.mp4` files when the collab doc title changed."""
+    if not collab_titles:
+        return False
+    changed = False
+    for key, rec in recs.items():
+        if rec.status == SKIP:
+            continue
+        ct = sources.collab_title_for(collab_titles, rec.slug, rec.show)
+        if not ct:
+            continue
+        new_title, changed_at = ct
+        if not new_title or new_title == rec.title:
+            continue
+        if changed_at > 0 and settle_seconds > 0 and now_ts - changed_at < settle_seconds:
+            continue
+        if rec.status == DONE and rec.output:
+            old_path = Path(rec.output)
+            new_path = old_path.with_name(safe_name(new_title) + (old_path.suffix or ".mp4"))
+            if old_path != new_path:
+                if old_path.exists():
+                    if old_path.name.lower() != new_path.name.lower() and new_path.exists():
+                        warn_key = f"exists:{old_path}->{new_path}"
+                        if warn_key not in _RENAME_WARNED:
+                            _RENAME_WARNED.add(warn_key)
+                            log(f"依協作文件改名略過 {key}：已有同名檔 {new_path.name}")
+                        continue
+                    try:
+                        os.rename(old_path, new_path)
+                    except OSError as exc:
+                        warn_key = f"err:{old_path}->{new_path}"
+                        if warn_key not in _RENAME_WARNED:
+                            _RENAME_WARNED.add(warn_key)
+                            log(f"依協作文件改名失敗 {key}（檔案可能開著，下輪再試）：{exc}")
+                        continue
+                    _RENAME_WARNED.discard(f"err:{old_path}->{new_path}")
+                    rec.output = str(new_path)
+                    rec.notes.append(f"依協作文件改名：{old_path.name} → {new_path.name}")
+                    log(f"已依協作文件改名 {key}：{old_path.name} → {new_path.name}")
+        rec.title = new_title
+        changed = True
+    return changed
 
 
 OTHER_LATE_MAX_SECONDS = 7200   # [別台寫入] 附有明確 rundown 播出時間時，容許補認同節較早的稿（含兩小時併節）

@@ -147,6 +147,8 @@ DEFAULTS = {
     "inews_length_after_minutes": 2,      # wait this long for 2B (30s scan) before falling back to iNEWS length
     "live_fallback_after_minutes": 2,     # no 2B after this long (weather non-prerecorded / no-length clip) -> LIVE
     "no_tape_as_live": True,              # 播出後無 2B 且無 iNEWS 帶長時改走 LIVE 標題條剪，不等滿 180 分鐘
+    "collab_title_sync": True,            # 讀取協作文件修改後的最新標題（如人工加【淑麗氣象】）同步檔名
+    "collab_title_settle_seconds": 20.0,  # 已出片檔改名前確認協作文件標題穩定這麼久（防打字中途改名）
 }
 
 WAIT = "等待中"

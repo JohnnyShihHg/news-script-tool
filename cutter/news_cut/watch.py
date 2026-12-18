@@ -193,13 +193,28 @@ def watch() -> None:
                     log(f"處理 {d} 失敗\n{traceback.format_exc()}")
                 try:
                     # Also deliver yesterday so morning reviews of the 24-show are not missed.
+                    from dataclasses import asdict
                     from . import deliver
+                    from .auto import Record, sync_collab_titles, write_report
                     for d_chk in (d - timedelta(days=1), d):
                         if d_chk != d and not state_path(root, d_chk).exists():
                             continue
                         st, rv = load_state(root, d_chk), load_reviews(root, d_chk)
+                        st_changed = False
+                        if d_chk != d and cfg.get("collab_title_sync", True):
+                            ct = sources.load_collab_titles(d_chk)
+                            if ct:
+                                prev_recs = {k: Record(**v) for k, v in st.items()}
+                                if sync_collab_titles(prev_recs, ct, log, now_ts=time.time(),
+                                                      settle_seconds=float(cfg.get("collab_title_settle_seconds", 20.0))):
+                                    st = {k: asdict(v) for k, v in prev_recs.items()}
+                                    write_report(root, d_chk, prev_recs)
+                                    st_changed = True
                         if promote_confirmed(root, st, rv, log):
+                            st_changed = True
+                        if st_changed:
                             write_json(state_path(root, d_chk), st)
+                        deliver.sync_delivered_names(root, d_chk, st, cfg["deliver_root"], log)
                         deliver.run(root, d_chk, st, rv, cfg["deliver_root"], log)
                 except Exception:
                     log(f"複製到上傳資料夾失敗\n{traceback.format_exc()}")

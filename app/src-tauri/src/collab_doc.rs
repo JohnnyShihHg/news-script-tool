@@ -5,7 +5,7 @@ use crate::collab_bridge::{
     scrape_collab_text, COLLAB_EVAL_TIMEOUT,
 };
 use crate::collab_scripts::{build_append_script, build_correct_script, SCRAPE_SCRIPT};
-use crate::storage::log_decision;
+use crate::storage::{app_subdir, atomic_write, log_decision};
 use crate::{inews, lock_or_recover, require_main_window, AppState};
 use serde::{Deserialize, Serialize};
 
@@ -313,6 +313,86 @@ pub struct CompareEntry {
     show: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CollabTitlesFile {
+    day: String,
+    entries: Vec<news_script_core::doc_match::DocTitleEntry>,
+}
+
+fn write_collab_titles_for_day(
+    dir: &std::path::Path,
+    day: chrono::NaiveDate,
+    section: &str,
+    now_ts: i64,
+) -> Result<(), String> {
+    use news_script_core::doc_match::{extract_doc_titles, merge_doc_titles};
+    let fresh = extract_doc_titles(section);
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let key = day.format("%Y%m%d").to_string();
+    let path = dir.join(format!("{key}.json"));
+    let prev = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CollabTitlesFile>(&s).ok())
+        .map(|f| f.entries)
+        .unwrap_or_default();
+    let merged = merge_doc_titles(&prev, fresh, now_ts);
+    if merged == prev {
+        return Ok(());
+    }
+    let json = serde_json::to_string(&CollabTitlesFile {
+        day: day.format("%Y-%m-%d").to_string(),
+        entries: merged,
+    })
+    .map_err(|e| format!("序列化協作標題檔失敗：{e}"))?;
+    atomic_write(&path, &json)
+}
+
+fn prune_old_collab_titles(dir: &std::path::Path, today: chrono::NaiveDate) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(d) = chrono::NaiveDate::parse_from_str(stem, "%Y%m%d") else {
+            continue;
+        };
+        if (today - d).num_days() > 14 {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+pub(crate) fn persist_collab_titles(
+    dir: &std::path::Path,
+    doc_text: &str,
+    day_start: &str,
+    now: chrono::NaiveDateTime,
+    now_ts: i64,
+) -> Result<(), String> {
+    use news_script_core::doc_match::day_sections;
+    let bday = inews::broadcast_date(now, day_start);
+    let prev_day = bday.pred_opt().unwrap_or(bday);
+    let today_mmdd = bday.format("%m%d").to_string();
+    let prev_mmdd = prev_day.format("%m%d").to_string();
+    let days = day_sections(doc_text, &today_mmdd, &prev_mmdd);
+    if let Some(sec) = days.today.as_deref() {
+        write_collab_titles_for_day(dir, bday, sec, now_ts)?;
+    }
+    if let Some(sec) = days.previous.as_deref() {
+        write_collab_titles_for_day(dir, prev_day, sec, now_ts)?;
+    }
+    prune_old_collab_titles(dir, bday);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn compare_with_collab_doc(
     window: tauri::Window,
@@ -327,9 +407,23 @@ pub async fn compare_with_collab_doc(
     let doc_text = scrape_collab_text(&app, &state).await?;
 
     let cfg = lock_or_recover(&state.config).clone();
-    let (today, previous) =
-        inews::broadcast_days(inews::taipei_now(), &cfg.inews.broadcast_day_start);
+    let now_tp = inews::taipei_now();
+    let (today, previous) = inews::broadcast_days(now_tp, &cfg.inews.broadcast_day_start);
     let bulk_hold_seconds = bulk_check(&state, &doc_text, &today, &cfg).unwrap_or(0);
+    if bulk_hold_seconds == 0 {
+        if let Some(dir) = app_subdir("collab-titles") {
+            let now_ts = chrono::Utc::now().timestamp();
+            if let Err(e) = persist_collab_titles(
+                &dir,
+                &doc_text,
+                &cfg.inews.broadcast_day_start,
+                now_tp,
+                now_ts,
+            ) {
+                log_decision(&format!("[協作標題] 警告：寫入失敗：{e}"));
+            }
+        }
+    }
     let days = day_sections(&doc_text, &today, &previous);
     let a = &cfg.annotations;
     let strip: Vec<String> = [

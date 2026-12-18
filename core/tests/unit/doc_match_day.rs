@@ -230,3 +230,46 @@ fn title_normalization_drops_prefixes_markers_spaces_and_punctuation() {
     );
     assert_eq!(normalize_title("ＡＢＣ．測試，", &strip()), "abc測試");
 }
+
+#[test]
+fn extract_and_merge_doc_titles_tracks_manual_edits_and_timestamps() {
+    let sec = "\
+==== 08 ====
+00 合成氣象0822 LIVE 08:21:52
+【合成氣象】最新》周末強冷空氣報到 各地降溫
+
+合成內文段落。
+氣象、冷氣團、降溫、降雨、東北季風
+
+==== 12 ====
+(抓新) 合成新聞1200 SOT 12:05:10
+合成一般新聞標題
+
+合成內文。
+關鍵字一、關鍵字二、關鍵字三、關鍵字四、關鍵字五
+
+合成缺標1205 SOT 12:06:00
+詞一、詞二、詞三、詞四、詞五
+
+合成半字1208 SOT 12:08:00
+半
+";
+    let fresh = extract_doc_titles(sec);
+    assert_eq!(fresh.len(), 2);
+    assert_eq!(fresh[0].show_hour, "08");
+    assert_eq!(fresh[0].header, "00 合成氣象0822 LIVE 08:21:52");
+    assert_eq!(fresh[0].title, "【合成氣象】最新》周末強冷空氣報到 各地降溫");
+    assert_eq!(fresh[1].show_hour, "12");
+    assert_eq!(fresh[1].title, "合成一般新聞標題");
+
+    let t1 = merge_doc_titles(&[], fresh.clone(), 1000);
+    assert_eq!(t1[0].changed_at, 1000);
+    assert_eq!(t1[1].changed_at, 1000);
+
+    // 未改動時沿用原本 changed_at；僅第二則改標題時只更新第二則的 changed_at。
+    let mut fresh2 = fresh;
+    fresh2[1].title = "【專題】合成一般新聞標題改版".to_string();
+    let t2 = merge_doc_titles(&t1, fresh2, 1050);
+    assert_eq!(t2[0].changed_at, 1000);
+    assert_eq!(t2[1].changed_at, 1050);
+}

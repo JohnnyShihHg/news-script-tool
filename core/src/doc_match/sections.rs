@@ -2,9 +2,11 @@ use super::strip_tel_marker;
 use crate::text_fold::fold_whitespace;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 static SHOW_DIVIDER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^=+\s*(\d{4}|\d{1,2})(?:\s+(.*?))?\s*=*$").unwrap());
 static DATE_DIVIDER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^=+[=\s]*(\d{4})\s*(?:=[=\s]*)?$").unwrap());
+static HEADER_TIME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|\s)(\d{1,2}):(\d{2}):(\d{2})(?:\s|$)").unwrap());
 
 /// 協作文件依日期分隔線切出來的兩段。
 #[derive(Debug, Clone, PartialEq)]
@@ -177,4 +179,96 @@ pub fn date_section(doc_text: &str, mmdd: &str) -> Option<String> {
     let mut out = Vec::new();
     let found = scan_date_section(doc_text, mmdd, |_, line, _| out.push(line));
     found.then(|| out.join("\n"))
+}
+
+/// 協作文件單日段落裡抽取的「標頭行 → 最新標題」紀錄（供剪輯工具同步人工修改後的檔名）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocTitleEntry {
+    pub header: String,
+    pub title: String,
+    #[serde(default)]
+    pub show_hour: String,
+    #[serde(default)]
+    pub changed_at: i64,
+}
+
+fn is_header_line(line: &str) -> bool {
+    if date_divider(line).is_some() || is_show_divider(line) {
+        return false;
+    }
+    let norm = fold_whitespace(line);
+    HEADER_TIME_RE.captures(&norm).is_some_and(|c| {
+        let h: u32 = c[1].parse().unwrap_or(99);
+        let m: u32 = c[2].parse().unwrap_or(99);
+        let s: u32 = c[3].parse().unwrap_or(99);
+        h <= 29 && m <= 59 && s <= 59
+    })
+}
+
+fn is_plausible_title(line: &str) -> bool {
+    let t = line.trim();
+    let chars = t.chars().count();
+    if !(4..=120).contains(&chars) {
+        return false;
+    }
+    if date_divider(t).is_some() || is_show_divider(t) || is_header_line(t) {
+        return false;
+    }
+    // 關鍵字行通常以「、」串接 4 個以上詞組，避免標題被刪空時誤抓關鍵字行。
+    t.matches('、').count() < 4
+}
+
+/// 從協作文件單日段落抽取所有稿件的 `(標頭行, 最新標題, 節次小時)`。
+pub fn extract_doc_titles(section: &str) -> Vec<DocTitleEntry> {
+    let lines: Vec<&str> = section.lines().collect();
+    let mut out = Vec::new();
+    let mut cur_show_hour = String::new();
+    for (i, &line) in lines.iter().enumerate() {
+        if let Some(key) = show_divider_key(line) {
+            if let Some(h) = key.split('|').next() {
+                cur_show_hour = h.to_string();
+            }
+            continue;
+        }
+        if !is_header_line(line) {
+            continue;
+        }
+        let mut title = None;
+        for &cand in lines.iter().skip(i + 1).take(2) {
+            let trimmed = cand.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_plausible_title(trimmed) {
+                title = Some(trimmed.to_string());
+            }
+            break;
+        }
+        if let Some(title) = title {
+            out.push(DocTitleEntry {
+                header: line.trim().to_string(),
+                title,
+                show_hour: cur_show_hour.clone(),
+                changed_at: 0,
+            });
+        }
+    }
+    out
+}
+
+/// 合併新舊標題清單：同一節次相同標題沿用先前 `changed_at`，新標題或改過字的標記為 `now_ts`。
+pub fn merge_doc_titles(prev: &[DocTitleEntry], fresh: Vec<DocTitleEntry>, now_ts: i64) -> Vec<DocTitleEntry> {
+    fresh
+        .into_iter()
+        .map(|mut e| {
+            let keep = prev
+                .iter()
+                .rev()
+                .find(|p| p.show_hour == e.show_hour && p.title == e.title)
+                .map(|p| p.changed_at)
+                .filter(|&ts| ts > 0);
+            e.changed_at = keep.unwrap_or(now_ts);
+            e
+        })
+        .collect()
 }

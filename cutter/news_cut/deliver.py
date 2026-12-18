@@ -33,6 +33,7 @@ PROGRESS_INTERVAL = 0.5            # write active.json at most twice a second
 FREE_MARGIN_BYTES = 16 * 1024 * 1024  # keep 16 MB safety headroom on destination volume
 DISK_FULL_WINERRORS = {39, 112, 1295, 1816}  # HANDLE_DISK_FULL, DISK_FULL, NOT_ENOUGH_QUOTA
 _MISSING: set[str] = set()
+_RENAME_FAILED: set[str] = set()
 
 
 def target_folder(base: Path, day: date, start: float) -> Path:
@@ -207,6 +208,71 @@ def _copy_with_progress(src: Path, tmp: Path, active_path: Path, meta: dict, *,
         _remove_quiet(tmp)
         raise
     return copied
+
+
+def sync_delivered_names(root: Path, day: date, recs: dict[str, dict], base_dir: str, log) -> int:
+    """Rename already-delivered clips in `base_dir` when the local clip filename changed (e.g. collab title edit).
+
+    Best-effort: never overwrites another file, never re-copies if missing, and retries on transient OSError.
+    """
+    if not base_dir:
+        return 0
+    path = root / "delivered" / f"{day:%Y%m%d}.json"
+    ledger = read_json_dict(path)
+    if not ledger:
+        return 0
+    renamed = 0
+    dirty = False
+    for slug, entry in ledger.items():
+        if entry.get("status") != "ok" or entry.get("skipped") or not entry.get("dest"):
+            continue
+        rec = recs.get(slug)
+        if not rec or rec.get("status") != DONE or not rec.get("output"):
+            continue
+        local_name = Path(rec["output"]).name
+        old_dest = Path(entry["dest"])
+        if old_dest.name == local_name:
+            continue
+        if entry.get("rename_skipped") == local_name:
+            continue
+        new_dest = old_dest.with_name(local_name)
+        stamp = _stamp(rec["output"])
+        if old_dest.name.lower() != new_dest.name.lower() and new_dest.exists():
+            entry["rename_skipped"] = local_name
+            entry["src"] = rec["output"]
+            if stamp:
+                entry["stamp"] = stamp
+            log(f"上傳資料夾已有同名檔，不改名 {slug}：{new_dest.name}")
+            dirty = True
+            continue
+        if not old_dest.exists():
+            entry["rename_skipped"] = local_name
+            entry["src"] = rec["output"]
+            if stamp:
+                entry["stamp"] = stamp
+            log(f"上傳資料夾原檔已不存在（可能已被搬走），略過改名 {slug}：{old_dest.name}")
+            dirty = True
+            continue
+        warn_key = f"{old_dest}->{new_dest}"
+        try:
+            os.rename(old_dest, new_dest)
+        except OSError as exc:
+            if warn_key not in _RENAME_FAILED:
+                _RENAME_FAILED.add(warn_key)
+                log(f"上傳資料夾改名失敗 {slug}（下輪再試）：{exc}")
+            continue
+        _RENAME_FAILED.discard(warn_key)
+        entry["dest"] = str(new_dest)
+        entry["src"] = rec["output"]
+        if stamp:
+            entry["stamp"] = stamp
+        entry.pop("rename_skipped", None)
+        log(f"已依協作文件改名（上傳資料夾）{slug}：{old_dest.name} → {new_dest.name}")
+        renamed += 1
+        dirty = True
+    if dirty:
+        write_json(path, ledger)
+    return renamed
 
 
 def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], base_dir: str, log, *,

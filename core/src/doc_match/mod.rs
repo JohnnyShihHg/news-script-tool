@@ -7,8 +7,8 @@ pub use everyday::{
     match_entry, match_entry_in_range, match_entry_in_show, match_in_days, match_slug, EntryQuery,
 };
 pub use sections::{
-    date_section, day_sections, normalize_title, prelist_lines, prelist_wanted, previous_day_lines,
-    show_divider_key, DaySections,
+    date_section, day_sections, extract_doc_titles, merge_doc_titles, normalize_title, prelist_lines,
+    prelist_wanted, previous_day_lines, show_divider_key, DaySections, DocTitleEntry,
 };
 pub use time_fix::{plan_time_corrections, stable_corrections, streak_key, TimeCorrection, TimePlan, TimeRow, TimeStreaks};
 pub use write_evening::{

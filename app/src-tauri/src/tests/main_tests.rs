@@ -298,4 +298,51 @@ mod window_size_tests {
         assert!(shift(18 * 3600 + 30 * 60) <= shift(30 * 60));
         assert!(shift(19 * 3600 + 30 * 60) <= shift(30 * 60));
     }
+
+    #[test]
+    fn persist_collab_titles_writes_merges_and_prunes_old_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "nst-collab-titles-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_file = dir.join("20261101.json");
+        std::fs::write(&old_file, "{}").unwrap();
+
+        let doc = "\
+==========1217==========
+==== 24 ====
+合成跨夜2400 SOT 00:15:00
+合成跨夜標題內容
+
+==========1218==========
+==== 08 ====
+00 合成氣象0822 LIVE 08:21:52
+【合成氣象】最新》周末強冷空氣報到
+";
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 18)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        crate::collab_doc::persist_collab_titles(&dir, doc, "02:00", now, 2000).unwrap();
+        assert!(!old_file.exists(), "超過 14 天的舊檔應被淘汰");
+        let today_raw = std::fs::read_to_string(dir.join("20261218.json")).unwrap();
+        assert!(today_raw.contains("【合成氣象】最新》周末強冷空氣報到"));
+        assert!(today_raw.contains("\"changed_at\":2000"));
+        assert!(dir.join("20261217.json").exists());
+
+        // 空文件不覆蓋現有檔案
+        crate::collab_doc::persist_collab_titles(&dir, "", "02:00", now, 2100).unwrap();
+        let still_there = std::fs::read_to_string(dir.join("20261218.json")).unwrap();
+        assert_eq!(still_there, today_raw);
+
+        // 改標題後只更新 changed_at
+        let doc2 = doc.replace("【合成氣象】最新》周末強冷空氣報到", "【合成氣象】強烈冷氣團報到");
+        crate::collab_doc::persist_collab_titles(&dir, &doc2, "02:00", now, 2200).unwrap();
+        let updated = std::fs::read_to_string(dir.join("20261218.json")).unwrap();
+        assert!(updated.contains("【合成氣象】強烈冷氣團報到"));
+        assert!(updated.contains("\"changed_at\":2200"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

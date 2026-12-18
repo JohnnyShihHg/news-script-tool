@@ -433,3 +433,74 @@ def tape_for(tapes: dict[str, list[Tape]], slug: str, aired: datetime) -> Tape |
     """The newest tape of this slug made before it was aired (a re-made tape replaces the old one)."""
     cands = [t for t in tapes.get(slug, []) if t.modified <= aired + timedelta(minutes=2)]
     return max(cands, key=lambda t: t.modified) if cands else None
+
+
+_HEADER_TIME_RE = re.compile(r"(?:^|\s)\d{1,2}:\d{2}:\d{2}(?:\s|$)")
+
+
+def _fold_ws(s: str) -> str:
+    """Fold fullwidth ASCII/space to halfwidth and collapse whitespace (mirrors core/src/text_fold.rs)."""
+    folded = "".join(
+        chr(ord(c) - 0xFEE0) if "\uff01" <= c <= "\uff5e" else (" " if c == "\u3000" else c)
+        for c in s
+    )
+    return " ".join(folded.split())
+
+
+def load_collab_titles(day: date, tool_dir: Path | None = None) -> list[dict]:
+    """Read collab doc title snapshots written by the script tool (`collab-titles/YYYYMMDD.json`)."""
+    import json
+    path = (tool_dir or TOOL_DIR) / "collab-titles" / f"{day:%Y%m%d}.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    entries = data.get("entries") if isinstance(data, dict) else None
+    return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+
+def collab_title_for(entries: list[dict], slug: str, show: str = "") -> tuple[str, float] | None:
+    """Return `(latest_title, changed_at)` for `slug` from collab title entries, or None when absent.
+
+    Matches `slug` at a token boundary before the header's `HH:MM:SS` timestamp, allowing human prefixes
+    like `00` / `UP` / `(抓新)` without false-matching shorter substrings (e.g. `氣象` vs `氣象署預報1015`).
+    """
+    needle = _fold_ws(slug)
+    if not needle or not entries:
+        return None
+    hits: list[dict] = []
+    for e in entries:
+        header = _fold_ws(str(e.get("header") or ""))
+        title = str(e.get("title") or "").strip()
+        if not header or not title:
+            continue
+        tm = _HEADER_TIME_RE.search(header)
+        head_part = header[:tm.start()].rstrip() if tm else header
+        start = 0
+        matched = False
+        while True:
+            idx = head_part.find(needle, start)
+            if idx < 0:
+                break
+            end = idx + len(needle)
+            if end == len(head_part) or head_part[end] == " ":
+                matched = True
+                break
+            start = idx + 1
+        if matched:
+            hits.append(e)
+    if not hits:
+        return None
+    show_hour = show[:2] if len(show) == 4 and show.isdigit() else ""
+    if show_hour:
+        same_show = [e for e in hits if str(e.get("show_hour") or "") == show_hour]
+        if same_show:
+            hits = same_show
+    chosen = hits[-1]
+    try:
+        changed_at = float(chosen.get("changed_at") or 0)
+    except (TypeError, ValueError):
+        changed_at = 0.0
+    return str(chosen.get("title") or "").strip(), changed_at
