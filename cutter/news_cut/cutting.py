@@ -24,7 +24,7 @@ PIXEL_DELTA = 14                # gray levels
 
 def _changes(segments: list[Segment], a: float, b: float, work: Path, ffmpeg: str) -> list[tuple[float, float]]:
     """(time, share of pixels changed since the previous frame) at CHANGE_FPS."""
-    args = [ffmpeg, "-hide_banner", "-loglevel", "error", *open_range_args(segments, a, b, work), "-map", "0:v:0", "-an",
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", *open_range_args(segments, a, b, work, skip_ahead=True, ffmpeg=ffmpeg), "-map", "0:v:0", "-an",
             "-vf", f"bwdif=mode=send_frame:parity=tff,crop=1920:800:0:0,fps={CHANGE_FPS},scale={CHANGE_W}:{CHANGE_H},format=gray",
             "-f", "rawvideo", "-"]
     raw = subprocess.run(args, capture_output=True, creationflags=NO_WINDOW).stdout
@@ -566,6 +566,30 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
     first, last = chain[0], chain[-1]
     rec.guess = first.t
     rec.score = round(max(row_score(texts, r, cfg) for r in chain), 2)
+    # End: first other story's bar or genuinely empty bar row (ignore yellow bar misreads/weather box).
+    after = [r for r in rows if last.t < r.t <= last.t + cfg["live_tail_search"]
+             and (_other_row(r, texts, cfg)
+                  or (not r.has_bar and not r.credit and row_score(texts, r, cfg) < cfg["match_min"]
+                      and all(len(WEATHER_RE.sub("", s)) < cfg["others_min_chars"] for s in (r.bar, r.bar2))))]
+    hi = after[0].t if after else last.t + 3.0
+    if early:
+        nxt = next((r for r in after if _other_row(r, texts, cfg)), None)
+        by_other = (
+            nxt is not None
+            and bool(rows)
+            and rows[-1].t >= nxt.t + cfg["live_early_confirm"]
+            and not any(row_score(texts, r, cfg) >= cfg["match_min"] for r in rows if r.t > nxt.t)
+        )
+        # Commercial break / promo / sustained empty bar: once recording passes last.t + chain_gap
+        # with no return to this story's bar, no later keyframe can extend this chain anyway.
+        by_silence = (
+            bool(rows)
+            and rows[-1].t >= last.t + cfg["chain_gap"]
+            and not any(row_score(texts, r, cfg) >= cfg["match_min"] for r in rows if r.t > last.t)
+        )
+        if not (by_other or by_silence):
+            rec.reason = ""
+            return
     with tempfile.TemporaryDirectory(prefix="autocut_") as td:
         work = Path(td)
         before = [r for r in rows if first.t - cfg["live_lead_search"] <= r.t < first.t and _other_row(r, texts, cfg)]
@@ -584,38 +608,33 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
                 new = cuts[-1][1] + 1 / 29.97 if cuts else start
                 why = f"記者署名在 {format_clock(cred.t)[:8]} 出現"
             else:
-                o = [r.t for r in rows if first.t < r.t and _other_row(r, texts, cfg)]
-                lim = min([first.t + 60.0] + o)
-                lead = [r for r in rows if first.t - 40.0 <= r.t <= lim and (r.credit.startswith("BR") or r.dual)]
-                lead = [r for r in lead if not any(r.t < q < first.t for q in o)]
+                lookback = cfg.get("live_dual_lookback", 60.0)
+                o_before = [r.t for r in rows if first.t - lookback <= r.t < first.t and _other_row(r, texts, cfg)]
+                o_after = [r.t for r in rows if first.t < r.t and _other_row(r, texts, cfg)]
+                lead_lo = max(first.t - lookback, max(o_before) if o_before else -1e9)
+                lim = min([first.t + 60.0] + o_after)
+                lead = [r for r in rows if lead_lo < r.t <= lim and (r.credit.startswith("BR") or r.dual)]
                 if lead:
                     cuts = _transitions(segs, lead[-1].t, lead[-1].t + 4.0, work, cfg)
                     if cuts:
                         new = cuts[0][1] + 1 / 29.97
                         why = f"雙框到 {format_clock(lead[-1].t)[:8]}"
+                    else:
+                        # Smooth DVE/wipe exit from dual-box: fall back to first non-dual keyframe instead of failing.
+                        after_lead = next((r for r in rows if r.t > lead[-1].t and not r.dual and not r.credit.startswith("BR")), None)
+                        new = after_lead.t if (after_lead is not None and after_lead.t <= lead[-1].t + 4.0) else lead[-1].t + 1.5
+                        why = f"雙框到 {format_clock(lead[-1].t)[:8]}（平滑切換）"
                 else:
                     cuts = _transitions(segs, start + 2.0, start + 30.0, work, cfg)
                     if cuts:
                         new = cuts[0][1] + 1 / 29.97
                         why = "沒讀到雙框或署名，用開頭後第一個轉場，請留意"
-            if new is None:
-                rec.reason = "開頭 60 秒內看不到雙框導言結束或記者署名，分不出導言和正文"
-                return
+                    else:
+                        new = start
+                        rec.notes.append("開頭未讀到雙框、署名或轉場，改從標題條起點開始，請留意")
             if new != start:
                 rec.notes.append(f"跳過主播導言（{why}），從 {format_clock(new)[:8]} 開始")
             start = new
-        # End: first other story's bar or genuinely empty bar row (ignore yellow bar misreads/weather box).
-        after = [r for r in rows if last.t < r.t <= last.t + cfg["live_tail_search"]
-                 and (_other_row(r, texts, cfg)
-                      or (not r.has_bar and not r.credit and row_score(texts, r, cfg) < cfg["match_min"]
-                          and all(len(WEATHER_RE.sub("", s)) < cfg["others_min_chars"] for s in (r.bar, r.bar2))))]
-        hi = after[0].t if after else last.t + 3.0
-        if early:
-            nxt = next((r for r in after if _other_row(r, texts, cfg)), None)
-            if (nxt is None or rows[-1].t < nxt.t + cfg["live_early_confirm"]
-                    or any(row_score(texts, r, cfg) >= cfg["match_min"] for r in rows if r.t > nxt.t)):
-                rec.reason = ""
-                return
         # Start 1.6s before last.t because the bar may linger past the cut.
         cuts = _transitions(segs, last.t - 1.6, hi + 0.1, work, cfg)
     big = [c for c in cuts if c[2] >= cfg["live_cut_big"]]

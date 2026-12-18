@@ -295,14 +295,26 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         tp = sources.tape_for(tapes, ev.slug, ev.when) if not live else sources.Tape("", cfg["live_window_after"] - cfg["window_after"], ev.when)
         if tp is None:
             waited = now - ev.when
-            if cfg["inews_length"] and r.tape_seconds > 0 and waited >= timedelta(minutes=cfg["inews_length_after_minutes"]):
+            live_fb_min = cfg.get("live_fallback_after_minutes", cfg["inews_length_after_minutes"])
+            weather_live_style = bool(matched_term) and style_lower not in styles and style_lower != "預錄"
+            if weather_live_style and waited >= timedelta(minutes=live_fb_min):
+                # Live/studio weather (e.g. blank style or 直進) with no 2B: cut as LIVE even if iNEWS has estimated seconds.
+                live = True
+                tp = sources.Tape("", cfg["live_window_after"] - cfg["window_after"], ev.when)
+                rec.notes.append(f"含「{matched_term}」且無 2B（類型「{r.style or '空白'}」），改照 LIVE 標題條剪")
+            elif cfg["inews_length"] and r.tape_seconds > 0 and waited >= timedelta(minutes=cfg["inews_length_after_minutes"]):
                 tp = sources.Tape("", r.tape_seconds + cfg["tail_seconds"][0], ev.when)
                 rec.notes.append(f"無 2B，用 iNEWS 帶長 {r.tape_seconds} 秒")
-            elif matched_term and r.tape_seconds <= 0 and waited >= timedelta(minutes=cfg["inews_length_after_minutes"]):
+            elif matched_term and r.tape_seconds <= 0 and waited >= timedelta(minutes=live_fb_min):
                 # Studio weather/always-cut item with no 2B and no iNEWS length: fall back to LIVE bar cutting.
                 live = True
                 tp = sources.Tape("", cfg["live_window_after"] - cfg["window_after"], ev.when)
                 rec.notes.append(f"含「{matched_term}」且無 2B／iNEWS 帶長，改照 LIVE 標題條剪")
+            elif cfg.get("no_tape_as_live", True) and r.tape_seconds <= 0 and waited >= timedelta(minutes=live_fb_min):
+                # No 2B after scan grace and no iNEWS length (e.g. SL/DL/SLIVE aired live): cut as LIVE instead of waiting 180m.
+                live = True
+                tp = sources.Tape("", cfg["live_window_after"] - cfg["window_after"], ev.when)
+                rec.notes.append("無 2B 且無 iNEWS 帶長，改照 LIVE 標題條剪")
             elif waited < timedelta(minutes=cfg["tape_wait_minutes"]):
                 rec.status, rec.reason = WAIT, "2B 掃描還沒有這支帶子"
                 continue
@@ -370,7 +382,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             if rec.start is None:
                 rec.status, rec.reason, rec.notes, rec.score, rec.picture_end = WAIT, "ch04 錄影還沒錄完這段", kept, 0.0, None
                 continue
-            rec.notes.append("提早剪：下一則標題條已出現，不等滿 15 分鐘" if tp is None
+            rec.notes.append("提早剪：本則已確認播完，不等滿 15 分鐘" if tp is None
                              else "提早剪：帶子首幀已找到，錄影錄到播完就剪")
         wide_b = hint + cfg["window_after_wide"]
         if (rec.start is None and not early and tp is not None and wide_b > b

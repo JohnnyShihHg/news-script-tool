@@ -69,7 +69,7 @@ class Located:
 def scene_peaks(segments: list[Segment], a: float, b: float, crop: str, threshold: float,
                 work: Path, ffmpeg: str = DEFAULT_FFMPEG) -> list[tuple[float, float]]:
     """(time, score) of picture changes in [a, b], at full frame rate."""
-    args = [ffmpeg, "-hide_banner", "-nostats", *open_range_args(segments, a, b, work), "-map", "0:v:0", "-an",
+    args = [ffmpeg, "-hide_banner", "-nostats", *open_range_args(segments, a, b, work, skip_ahead=True, ffmpeg=ffmpeg), "-map", "0:v:0", "-an",
             "-vf", f"bwdif,{crop},scale=320:-2,select='gt(scene,{threshold})',metadata=print:file=-", "-f", "null", "-"]
     out = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace",
                          creationflags=NO_WINDOW).stdout

@@ -61,7 +61,7 @@ def decode_gray(args: list[str], ffmpeg: str) -> list[bytes]:
 
 def decode(segs: list[Segment], a: float, b: float, work: Path, ffmpeg: str) -> list[tuple[float, bytes]]:
     """Every frame of ch04 in [a, b] as 32x18 gray, scaled the same way the scan scales the tape."""
-    frames = decode_gray(open_range_args(segs, a, b, work), ffmpeg)
+    frames = decode_gray(open_range_args(segs, a, b, work, skip_ahead=True, ffmpeg=ffmpeg), ffmpeg)
     return [(a + i / CH04_FPS, f) for i, f in enumerate(frames)]
 
 

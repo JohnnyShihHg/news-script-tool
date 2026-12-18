@@ -32,7 +32,8 @@ DEFAULTS = {
     "live_max": 600.0,
     "live_credit_words": ["記", "者:", "氣象", "預報", "主播"],
     "live_lead_search": 8.0,             # how far before the first bar the cut into the story may be
-    "live_early": True,                   # LIVE 看到下一則標題條站穩就剪，不等滿 live_window_after
+    "live_dual_lookback": 60.0,          # how far before the first bar a dual-box lead-in may sit
+    "live_early": True,                   # LIVE 看到下一則標題條站穩或持續消失就剪，不等滿 live_window_after
     "live_early_confirm": 20.0,           # 下一則標題條出現後，再錄這麼久都沒回到這則才算播完
     "live_tail_search": 40.0,            # how far after the last bar another story's bar may come
     "live_move": 8.0,                    # mean gray change (0-255) between frames that counts as changing
@@ -143,7 +144,9 @@ DEFAULTS = {
     "tail_check_window": 3.0,             # search +/- around start + tail_offset
     "tail_match_min": 0.9,
     "tail_shift_max": 1.0,
-    "inews_length_after_minutes": 5,      # wait this long for 2B before falling back to iNEWS length
+    "inews_length_after_minutes": 2,      # wait this long for 2B (30s scan) before falling back to iNEWS length
+    "live_fallback_after_minutes": 2,     # no 2B after this long (weather non-prerecorded / no-length clip) -> LIVE
+    "no_tape_as_live": True,              # 播出後無 2B 且無 iNEWS 帶長時改走 LIVE 標題條剪，不等滿 180 分鐘
 }
 
 WAIT = "等待中"
