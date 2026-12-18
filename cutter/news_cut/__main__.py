@@ -169,9 +169,15 @@ def main() -> int:
             src = fast or segs
             if a.cmd == "preview":
                 from .recording import FRAME, frame_time
-                # 預覽檔每格都是關鍵格：直接剪接（約 0.5 秒）；沒有就照舊從 ch04 做（5–10 秒）
-                out = (review.preview_copy(fast, lo, hi, Path(a.out), cfg["ffmpeg"]) if fast
-                       else review.preview(segs, lo, hi, Path(a.out), cfg["ffmpeg"]))
+                # 預覽檔每 15 格一個關鍵格：對齊關鍵格直接剪接（約 0.3–0.5 秒）；沒有就照舊從 ch04 做（5–10 秒）
+                if fast:
+                    pv = review.preview_copy(fast, lo, hi, Path(a.out), cfg["ffmpeg"])
+                    out, pv_start, pv_frames, pv_first_pts = pv["out"], pv["start"], pv["frames"], pv["first_pts"]
+                else:
+                    out = review.preview(segs, lo, hi, Path(a.out), cfg["ffmpeg"])
+                    pv_start = round(frame_time(segs, lo), 6)
+                    pv_frames = max(round((hi - lo) / FRAME), 1)
+                    pv_first_pts = 0.0
                 marks: dict = {}
                 if not a.no_marks:
                     try:
@@ -179,8 +185,8 @@ def main() -> int:
                     except (OSError, subprocess.CalledProcessError) as e:  # the clip is fine without them
                         marks = {"cuts": [], "wave": "", "marks_error": str(e)}
                 # the page counts frames from here (spec §4.4.1): frame i of the clip is start + i × FRAME
-                emit({"ok": True, "out": str(out), "start": round(frame_time(segs, lo), 6),
-                      "frames": max(round((hi - lo) / FRAME), 1), "frame": FRAME,
+                emit({"ok": True, "out": str(out), "start": pv_start,
+                      "frames": pv_frames, "frame": FRAME, "firstPts": pv_first_pts,
                       "source": "proxy" if fast else "ch04", **marks})
             else:
                 emit({"ok": True, "source": "proxy" if fast else "ch04",

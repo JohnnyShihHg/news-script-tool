@@ -1,6 +1,8 @@
-"""預覽檔（12/09 使用者定）：ch04 每個 10 分鐘檔錄完，就先轉一份小的（960×540、去交錯、每格都是關鍵格），
+"""預覽檔（12/09 使用者定；12/18 改短 GOP 與 CUDA 管線）：ch04 每個 10 分鐘檔錄完，
+就先轉一份小的（960×540、去交錯、每 15 格＝0.5 秒一個關鍵格、無 B-frame），
 剪輯頁的預覽和縮圖改從這裡做，不用每次解 1080i 原檔（目標：像剪映點了就播）。
-每格都是關鍵格：預覽直接從確切那一格剪接（-c copy），不用重新編碼。大小跟每 15 格一個關鍵格差不多（12/09 實測）。
+每 15 格關鍵格＋無 B-frame：單檔約 90–140 MB（比全關鍵格小 3–5 倍），
+預覽時由 review.preview_copy 往前對齊到最近關鍵格直接 -c copy（最多多切 0.47 秒，0 格誤差），不用重新編碼。
 
 使用者定的條件：
 - 只轉當天 07:00–01:00（watch_from–watch_until）的錄影，而且從監看的起點（since）開始。
@@ -20,15 +22,18 @@ import traceback
 from datetime import date, datetime
 from pathlib import Path
 
-from .recording import NO_WINDOW, Segment, parse_clock, read_json_dict
+from .recording import Segment, parse_clock, read_json_dict
+from .render import CUDA_DEINT_FILTER, NVENC_PRESET, cuda_input_args, run_with_cuda_fallback
 
 PROXY_DIR = "proxy"
 ALIVE_FILE = "app-alive.json"
 ALIVE_SECONDS = 90          # App 每 30 秒寫一次；超過這麼久沒寫＝文稿工具關了
 KEEP_HOURS = 20             # 「保留一天」：07:00–01:00 是 18 小時
-MIN_FREE_GB = 20            # 磁碟剩不到這麼多就不轉（每格關鍵格，cq 32 約每分鐘 30 MB，整天約 33 GB）
+MIN_FREE_GB = 20            # 磁碟剩不到這麼多就不轉（-g 15 cq 32 約每 10 分鐘 130 MB，整天約 12–14 GB）
 SEGMENT_SECONDS = 600
+PROXY_GOP = 15              # 每 0.5 秒一個關鍵格，無 B-frame：兼顧體積、-c copy 預覽與逐格微調
 VIDEO_FILTER = "bwdif=mode=send_frame:parity=tff,scale=960:540"
+CUDA_VIDEO_FILTER = f"{CUDA_DEINT_FILTER},scale_cuda=960:540"
 
 
 def proxy_path(root: Path, seg: Segment) -> Path:
@@ -63,18 +68,55 @@ def wanted(segs: list[Segment], root: Path, since: str, watch_from: str, watch_u
     return sorted(out, key=lambda s: -s.start)
 
 
-def make(seg: Segment, out: Path, ffmpeg: str, nvenc: bool, cq: int = 32) -> None:
+def _build_make_cmd(
+    seg: Segment,
+    part: Path,
+    ffmpeg: str,
+    cq: int,
+    use_nvenc: bool,
+    use_cuda: bool,
+) -> list[str]:
+    in_args = cuda_input_args() if use_cuda else []
+    vf = CUDA_VIDEO_FILTER if use_cuda else VIDEO_FILTER
+    if use_nvenc:
+        video = ["-c:v", "h264_nvenc", "-preset", NVENC_PRESET, "-bf", "0",
+                 "-rc", "vbr", "-cq", str(cq), "-b:v", "0", "-g", str(PROXY_GOP)]
+    else:
+        video = ["-c:v", "libx264", "-preset", "veryfast", "-bf", "0",
+                 "-crf", str(cq - 4), "-g", str(PROXY_GOP), "-keyint_min", str(PROXY_GOP)]
+    return [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *in_args, "-i", str(seg.path),
+        "-map", "0:v:0", "-map", "0:a:0", "-vf", vf, *video,
+        "-fps_mode", "passthrough", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(part),
+    ]
+
+
+def make(
+    seg: Segment,
+    out: Path,
+    ffmpeg: str,
+    nvenc: bool | None = None,
+    cq: int = 32,
+    cuda: bool | None = None,
+) -> None:
     """一個 10 分鐘檔 → 預覽檔。先寫 .part，做完才改名：剪輯頁不會拿到做一半的。"""
     out.parent.mkdir(parents=True, exist_ok=True)
     part = out.with_name(out.stem + ".part.mp4")
-    # p1：NVENC 只有這個速度檔接受 -g 1（每格關鍵格）；p4 會回「Gop Length should be greater than B frames + 1」
-    video = (["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(cq)] if nvenc
-             else ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(cq - 4)])
-    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(seg.path),
-                    "-map", "0:v:0", "-map", "0:a:0", "-vf", VIDEO_FILTER, *video, "-g", "1",
-                    "-fps_mode", "passthrough", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(part)],
-                   check=True, creationflags=NO_WINDOW)
-    os.replace(part, out)
+    try:
+        run_with_cuda_fallback(
+            lambda use_nvenc, use_cuda: _build_make_cmd(seg, part, ffmpeg, cq, use_nvenc, use_cuda),
+            ffmpeg,
+            nvenc=nvenc,
+            cuda=cuda,
+            run_fn=subprocess.run,
+        )
+        os.replace(part, out)
+    except Exception:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def cleanup(root: Path, now: float | None = None) -> int:

@@ -90,7 +90,7 @@ DEFAULTS = {
     "poll_seconds": 20,
     "proxy": True,                        # 錄影錄完就轉預覽檔，剪輯頁點了就播
     "deliver_root": "",                   # 上傳資料夾（MMDD早播／MMDD晚播）；空的＝不複製
-    "proxy_cq": 32,                       # 預覽檔壓縮值（28 約 45 GB/天、32 約 33 GB/天）
+    "proxy_cq": 32,                       # 預覽檔壓縮值（-g 15：32 約 13 GB/天、36 約 8–9 GB/天）
     "index_threads": 3,
     "ocr_workers": 6,
     "clip_keep_days": 3,                  # 成品日期資料夾（MMDD）保留幾天，0＝不刪

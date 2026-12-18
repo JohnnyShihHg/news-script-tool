@@ -18,8 +18,8 @@ from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .recording import (FRAME, NO_WINDOW, archive_old_clip, concat_list, format_clock, frame_time, open_range_args,
-                        read_json_dict, segments_between, write_json)
+from .recording import (FRAME, HALF_FRAME, NO_WINDOW, archive_old_clip, concat_list, ffprobe_keyframes, format_clock,
+                        frame_time, open_range_args, read_json_dict, segments_between, write_json)
 from .render import has_nvenc, render, safe_name
 
 HUMAN = "人工"                 # Record.check of a clip cut by hand: never recomputed
@@ -280,8 +280,46 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
     return out
 
 
-def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
-    """Fast `-c copy` cut of `preview` from pre-transcoded all-keyframe proxy files (no re-encode)."""
+def first_video_pts(path: Path, ffmpeg: str = "") -> float:
+    """Return pts_time of the first video packet in `path` (0.0 on error or missing ffprobe)."""
+    probe = "ffprobe" if not ffmpeg or ffmpeg == "ffmpeg" else str(Path(ffmpeg).with_name("ffprobe.exe"))
+    cmd = [probe, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+0.2",
+           "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(path)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, creationflags=NO_WINDOW)
+    except OSError:
+        return 0.0
+    for raw in r.stdout.split():
+        try:
+            v = float(raw.strip(","))
+            if v >= 0.0:
+                return v
+        except ValueError:
+            continue
+    return 0.0
+
+
+def _proxy_keyframe_before(path: Path, target_t: float, ffmpeg: str) -> float | None:
+    """Latest keyframe pts_time <= target_t + HALF_FRAME in `path`, or None if ffprobe cannot inspect it."""
+    for lo in (max(target_t - 5.0, 0.0), 0.0):
+        try:
+            keys = [p for p in ffprobe_keyframes(path, ffmpeg, f"{lo:.3f}%{target_t + HALF_FRAME:.3f}")
+                    if p <= target_t + HALF_FRAME]
+        except OSError:
+            return None
+        if keys:
+            return max(keys)
+        if lo == 0.0:
+            break
+    return None
+
+
+def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> dict:
+    """Fast `-c copy` cut of `preview` from proxy files (both `-g 1` and `-g 15`), aligned to keyframe.
+
+    Returns `{"out": Path, "start": float, "frames": int, "first_pts": float}` so the timeline maps every
+    frame with 0-frame error even when the start snaps back to an earlier keyframe or audio shifts PTS[0].
+    """
     if not 0.5 <= b - a <= 1200:
         raise ValueError(f"預覽範圍 {b - a:.1f} 秒不在 0.5～1200 秒")
     chosen = segments_between(proxy_segs, a, b)
@@ -289,21 +327,34 @@ def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> Path
         raise FileNotFoundError(f"沒有預覽檔涵蓋 {format_clock(a)}-{format_clock(b)}")
     first = round(max(a - chosen[0].start, 0.0) / FRAME)
     count = max(round((b - a) / FRAME), 1)
+    if first == 0:
+        k_first, inpoint = 0, 0.0
+    else:
+        kf_t = _proxy_keyframe_before(chosen[0].path, first * FRAME, ffmpeg)
+        if kf_t is None:
+            # ffprobe 不可用或找不到關鍵格：退回重編碼，絕不對非關鍵格硬切導致花屏／掉格
+            preview(proxy_segs, a, b, out, ffmpeg)
+            return {"out": out, "start": round(frame_time(proxy_segs, a), 6), "frames": count, "first_pts": 0.0}
+        k_first = min(max(round(kf_t / FRAME), 0), first)
+        # a quarter frame past the keyframe: the joiner also passes the packet the in-point falls after
+        # (half a frame before, as open_range_args, came out one frame early, 12/09 measured)
+        inpoint = kf_t + FRAME / 4 if k_first else 0.0
+    actual_frames = (first - k_first) + count
+    actual_start = chosen[0].start + k_first * FRAME
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
     try:
         listing = work / "copy.ffconcat"
-        # a quarter frame past the frame: the joiner also passes the packet the in-point falls after
-        # (half a frame before, as open_range_args, came out one frame early, 12/09 measured)
-        listing.write_text(concat_list(chosen, first * FRAME + FRAME / 4 if first else 0.0), encoding="utf-8")
+        listing.write_text(concat_list(chosen, inpoint), encoding="utf-8")
         subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-                        "-i", str(listing), "-map", "0:v:0", "-map", "0:a:0", "-frames:v", str(count),
-                        "-t", f"{count * FRAME:.6f}", "-c", "copy", "-avoid_negative_ts", "make_zero",
-                        "-movflags", "+faststart", str(out)],
+                        "-i", str(listing), "-map", "0:v:0", "-map", "0:a:0", "-frames:v", str(actual_frames),
+                        "-t", f"{actual_frames * FRAME + HALF_FRAME:.6f}", "-c", "copy",
+                        "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(out)],
                        check=True, creationflags=NO_WINDOW)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    return out
+    first_pts = first_video_pts(out, ffmpeg)
+    return {"out": out, "start": round(actual_start, 6), "frames": actual_frames, "first_pts": round(first_pts, 6)}
 
 
 def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3) -> dict:
@@ -334,7 +385,9 @@ def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3) -> dict:
     _, wave_err = p_wave.communicate()
     if p_wave.returncode != 0:
         raise subprocess.CalledProcessError(p_wave.returncode, p_wave.args, stderr=wave_err)
-    cuts = sorted({round(float(m) / FRAME) for m in re.findall(r"pts_time:([0-9.]+)", scene_err)})
+    first_pts = first_video_pts(clip, ffmpeg)
+    cuts = sorted({max(round((float(m) - first_pts) / FRAME), 0)
+                   for m in re.findall(r"pts_time:([0-9.]+)", scene_err)})
     return {"cuts": cuts, "wave": str(wave)}
 
 
