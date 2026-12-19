@@ -576,15 +576,15 @@
       const msg = res.message ?? "整批都已經在文件裡了，這次沒有寫入。";
       dateHeaderWritten();
       S.prelistDoneFor = L.prelistDoneAfterWrite(S.prelistDoneFor, S.prelistAttemptFor, true);
-      L.recordAutoWrite(outgoing, {
+      const actualOutgoing = L.recordAutoWrite(outgoing, {
         writtenKeys: S.writtenKeys,
         writtenSlugs: S.writtenSlugs,
         writtenStories: S.writtenStories,
         writtenPrints: S.writtenPrints,
-      }, slugOf);
-      L.noteWriteTimes(outgoing, writeAt, S.writeSync, slugOf);
+      }, slugOf, res.dropped);
+      L.noteWriteTimes(actualOutgoing, writeAt, S.writeSync, slugOf);
       App.saveWriteSession();
-      if (res.message) App.noteWriteForStatusBar(outgoing.length);
+      if (res.message) App.noteWriteForStatusBar(actualOutgoing.length);
       setBanner("compareStatus", `✅ ${msg}`);
       renderFunnel();
       render();

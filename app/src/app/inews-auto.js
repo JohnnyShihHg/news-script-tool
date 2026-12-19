@@ -667,16 +667,16 @@
       }
       dateHeaderWritten();
       S.prelistDoneFor = L.prelistDoneAfterWrite(S.prelistDoneFor, S.prelistAttemptFor, true);
-      L.recordAutoWrite(written, {
+      const actualWritten = L.recordAutoWrite(written, {
         writtenKeys: S.writtenKeys,
         writtenSlugs: S.writtenSlugs,
         writtenStories: S.writtenStories,
         writtenPrints: S.writtenPrints,
-      }, slugOf);
-      L.noteWriteTimes(written, writeAt, S.writeSync, slugOf);
+      }, slugOf, res.dropped);
+      L.noteWriteTimes(actualWritten, writeAt, S.writeSync, slugOf);
       S.lastWrittenShow = lastShow;
       saveWriteSession();
-      noteWriteForStatusBar(written.length);
+      noteWriteForStatusBar(actualWritten.length);
       hideInewsConfirm();
       setBanner(
         "compareStatus",

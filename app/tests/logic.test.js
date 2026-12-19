@@ -1787,6 +1787,53 @@ test("a manual write records the same as the auto write (v0.3.44): a re-keyed sa
   assert.deepEqual(L.freshForWrite([rekeyed], r.writtenKeys, r.writtenSlugs, appSlugOf), []);
 });
 
+test("recordAutoWrite skips dropped items from own-written state so next round logs [別台寫入]", () => {
+  const rec = { writtenKeys: new Set(), writtenSlugs: new Set(), writtenStories: new Map(), writtenPrints: new Set() };
+  const [droppedItem, keptItem] = L.inewsItemsFromSummary(
+    inewsSummary("1800", [
+      { slug: "合成搶寫甲1800", key: "A:1", version: "v1" },
+      { slug: "合成自寫乙1800", key: "A:2", version: "v1" },
+    ])
+  );
+  droppedItem.time = "18:31:44";
+  keptItem.time = "18:32:10";
+  for (const item of [droppedItem, keptItem]) {
+    item.matchStatus = "to_cut";
+    item.keywords = "#焦點";
+  }
+  const actual = L.recordAutoWrite([droppedItem, keptItem], rec, appSlugOf, ["==== 18 ====", "合成搶寫甲1800"]);
+  assert.deepEqual(actual.map(appSlugOf), ["合成自寫乙1800"]);
+  // 兩則 UI 狀態皆標為已在文件、取消勾選
+  assert.equal(droppedItem.alreadyInDoc, true);
+  assert.equal(droppedItem.included, false);
+  assert.equal(keptItem.alreadyInDoc, true);
+  assert.equal(keptItem.included, false);
+  // 被寫入前重比對濾掉的稿不進本台自寫紀錄，僅實際寫入的進紀錄
+  assert.equal(rec.writtenKeys.has("A:1|v1"), false);
+  assert.equal(rec.writtenSlugs.has("合成搶寫甲1800"), false);
+  assert.equal(rec.writtenStories.has("A:1"), false);
+  assert.equal(rec.writtenPrints.has(L.contentPrint(droppedItem)), false);
+  assert.equal(rec.writtenKeys.has("A:2|v1"), true);
+  assert.equal(rec.writtenSlugs.has("合成自寫乙1800"), true);
+  assert.equal(rec.writtenPrints.has(L.contentPrint(keptItem)), true);
+  // 下一輪比對看到兩則都在文件裡時，被濾掉那則仍會正確產生 [別台寫入]，本台自寫的不重複記
+  droppedItem.matchStatus = "in_doc";
+  droppedItem.docInShow = true;
+  keptItem.matchStatus = "in_doc";
+  keptItem.docInShow = true;
+  const loggedSlugs = new Set();
+  const res = L.collectOtherWritten([droppedItem, keptItem], {
+    writtenStories: rec.writtenStories,
+    writtenSlugs: rec.writtenSlugs,
+    writtenPrints: rec.writtenPrints,
+    loggedSlugs,
+    slugOf: appSlugOf,
+    timeOf: (i) => i.time ?? "",
+  });
+  assert.deepEqual(res.entries.map((e) => e.slug), ["合成搶寫甲1800"]);
+  assert.equal(res.logLine, "[別台寫入] 已在文件、不是這台寫的：1 則（合成搶寫甲1800）｜播出 18:31:44");
+});
+
 test("a story released for rewrite is fresh again, so its show can close (11/21 1400 stall, v0.3.45)", () => {
   const rec = { writtenKeys: new Set(), writtenSlugs: new Set(), writtenStories: new Map(), writtenPrints: new Set() };
   // 12:03 寫了 1200 的 (寰)川逼烏俄和1100。

@@ -19,8 +19,11 @@ PRELIST_RE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[預列\] 讀 [^：]*
 # the morning's pre-listed stories: the tool writes them with (X) in front, i.e. not for the web
 # 12/09: also the tool's "[別台寫入]" line -- another PC wrote the story first, this PC only found it in the doc.
 # Without it a story written from the other PC was never cut here.
-WRITE_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(?:寫入\] 成功|別台寫入\] 已在文件、不是這台寫的)："
-                      r"(手動寫入 )?\d+ 則（([^）]*)）(?:.*?｜播出 ([^｜]*))?(?:.*?｜抓新 ([^｜]*))?")
+WRITE_RE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) "
+    r"\[(?:寫入\] (?:成功|整批都已經在文件裡，沒有寫入)|別台寫入\] 已在文件、不是這台寫的)："
+    r"(手動寫入 )?\d+ 則（([^）]*)）(?:.*?｜播出 ([^｜]*))?(?:.*?｜抓新 ([^｜]*))?"
+)
 REFRESH_LOG_RE = re.compile(
     r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (?:\[重播抓新\] ([^：]+)：|\[校正略過\] ([^：]+)：[^\n]*抓新)"
 )
@@ -173,7 +176,7 @@ def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -
         m = WRITE_RE.match(line)
         if not m:
             continue
-        other = "[別台寫入]" in line
+        other = "[別台寫入]" in line or "整批都已經在文件裡，沒有寫入" in line
         when = datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S")
         times = [t.strip() for t in m[4].split("、")] if m[4] else []
         refreshed = {s.strip() for s in m[5].split("、") if s.strip()} if m[5] else set()

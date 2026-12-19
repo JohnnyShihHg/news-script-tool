@@ -268,21 +268,32 @@
     );
   }
 
-  /** 自動／手動寫入成功後的共用狀態更新：寫入記錄與卡片狀態同步標為已在文件。 */
-  function recordAutoWrite(written, rec, slugOf) {
+  /**
+   * 自動／手動寫入後的共用狀態更新：
+   * 全部卡片同步標為已在文件；但寫入前重比對因別台已寫而 `dropped` 的稿不記為本台自寫
+   * （不進 writtenKeys／writtenSlugs／writtenStories／writtenPrints），避免下一輪漏記 `[別台寫入]`。
+   * 回傳實際由本台寫入的項目清單。
+   */
+  function recordAutoWrite(written, rec, slugOf, dropped = []) {
+    const droppedSet = new Set(dropped ?? []);
+    const actual = [];
     for (const i of written ?? []) {
-      const key = writtenKey(i);
-      if (key) rec.writtenKeys.add(key);
-      rec.writtenSlugs.add(slugOf(i));
-      rec.writtenSlugs.add(`${slugOf(i)}|${i.inews?.version ?? ""}`);
-      if (i.inews) rec.writtenStories.set(i.inews.key, { slug: slugOf(i), show: i.inews.show });
-      const print = contentPrint(i);
-      if (print) rec.writtenPrints.add(print);
+      const slug = slugOf(i);
       i.included = false;
       i.defaultIncluded = false;
       delete i.userIncluded;
       i.alreadyInDoc = true;
+      if (droppedSet.has(slug)) continue;
+      actual.push(i);
+      const key = writtenKey(i);
+      if (key) rec.writtenKeys.add(key);
+      rec.writtenSlugs.add(slug);
+      rec.writtenSlugs.add(`${slug}|${i.inews?.version ?? ""}`);
+      if (i.inews) rec.writtenStories.set(i.inews.key, { slug, show: i.inews.show });
+      const print = contentPrint(i);
+      if (print) rec.writtenPrints.add(print);
     }
+    return actual;
   }
 
   /** 寫進決策紀錄的一行：幾則、哪些 slug、分隔線、播出時間（`WRITE_RE` 依此定位）。 */

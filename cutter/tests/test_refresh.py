@@ -518,5 +518,23 @@ class PostSwitchBackfillShowTests(unittest.TestCase):
                             self.assertEqual(recs[tail_slug].show, "1700")
 
 
+    def test_all_dropped_in_doc_write_is_parsed_as_other_and_deduped_with_followup(self) -> None:
+        day = date(2026, 12, 19)
+        log_text = "\n".join([
+            "2026-12-19 18:32:15 [自動] 節次 1800｜範圍 17:43:30（硬時間）～ 19:55:00（2000 硬時間）",
+            "2026-12-19 18:32:21 [寫入] 整批都已經在文件裡，沒有寫入：1 則（合成搶寫稿1800）｜分隔線 ==== 18 ====｜播出 18:31:44",
+            # 下一輪前端若補記 [別台寫入]（15 分鐘內、同節次）：應去重不重複觸發
+            "2026-12-19 18:33:56 [別台寫入] 已在文件、不是這台寫的：1 則（合成搶寫稿1800）｜播出 18:33:28",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "inews-20261219.log").write_text(log_text, encoding="utf-8")
+            evs = sources.write_events(day, Path(td), start="02:00")
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0].slug, "合成搶寫稿1800")
+            self.assertTrue(evs[0].other)
+            self.assertEqual(evs[0].show, "1800")
+            self.assertEqual(evs[0].aired, datetime(2026, 12, 19, 18, 31, 44))
+
+
 if __name__ == "__main__":
     unittest.main()
