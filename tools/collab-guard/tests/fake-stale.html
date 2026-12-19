@@ -48,17 +48,10 @@
   window.__pagehides = 0;
   window.addEventListener("pagehide", () => { window.__pagehides += 1; });
   window.__backfillInits = [];
-  if (mode === "tabreturn") {
-    setTimeout(() => {
-      isHidden = false;
-      document.dispatchEvent(new Event("visibilitychange"));
-    }, 2000);
-  }
   const n = Number(localStorage.getItem("fakeLoads") || 0) + 1;
   localStorage.setItem("fakeLoads", String(n));
   document.title = `loads=${n}`;
   window.__reqs = [];
-  window.__t0 = Date.now();
   let serverCursor = 100;
   let cursor = 100;
   window.fetch = async (input, init) => {
@@ -101,6 +94,19 @@
     }
     return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
   };
+</script>
+<script src="../collab-guard.user.js"></script>
+<pre id="verdict">judging…</pre>
+<script>
+  // 等守門員腳本載入並註冊好 fetch 攔截、hiddenSince、visibilitychange 與 MutationObserver 後再啟動劇本計時器，
+  // 避免 CI runner 讀檔較慢時在 --virtual-time-budget 下讓一次性定時器（tabreturn／bigpush）搶先跑完（0.5.3 實際遇到）。
+  window.__t0 = Date.now();
+  if (mode === "tabreturn") {
+    setTimeout(() => {
+      isHidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, 2000);
+  }
   setInterval(async () => {
     if (mode === "echo") await window.fetch("/api/sync", { method: "POST" });
     if (mode === "bigpush" && !window.__pushedOnce) {
@@ -140,10 +146,7 @@
   if (mode === "typing") {
     setInterval(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" })), 2000);
   }
-</script>
-<script src="../collab-guard.user.js"></script>
-<pre id="verdict">judging…</pre>
-<script>
+
   // 自動判定（AUDIT_REPORT #12）：載入後 JUDGE_MS 毫秒依上面每個 mode 的預期判 PASS/FAIL，
   // 寫在 #verdict 和 window.__verdict。check.ps1 用 Edge headless（每次全新的設定檔，所以
   // localStorage 是空的）逐一開每個 mode 讀這一行。手動測的話照上面說明先清掉 storage。
@@ -248,7 +251,7 @@
         [Number(sessionStorage.getItem("buFired") || 0) === 1, `守門員主動重整時放行不觸發 beforeunload（實際觸發 ${sessionStorage.getItem("buFired")} 次）`],
       ],
       tabreturn: () => [
-        [backfills().length >= 1, "背景切回前景後主動補讀一次"],
+        [backfills().length >= 1, `背景切回前景後主動補讀一次（實際 ${backfills().length} 次、events=${events().join("/") || "無"}）`],
         [window.__backfillInits.some((i) => i.cache === "no-store"), "補讀帶 cache: no-store"],
       ],
       stalenopush: () => [
