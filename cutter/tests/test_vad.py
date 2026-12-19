@@ -32,7 +32,7 @@ def _row(t: float, bar: str = "", *, has_bar: bool = True, blue_tag: bool = Fals
 class VadModelDiscoveryAndFallbackTests(unittest.TestCase):
     def test_find_vad_model_priority_and_missing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             env_dir = root / "env_models"
             env_dir.mkdir()
             env_model = env_dir / "silero_vad.onnx"
