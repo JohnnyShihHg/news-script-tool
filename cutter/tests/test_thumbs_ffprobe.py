@@ -1,10 +1,13 @@
 """Unit tests for cross-segment preview/thumbs ffmpeg forwarding and keyframe_before ffprobe handling."""
 from __future__ import annotations
 
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from news_cut import recording, review
 from news_cut.recording import Segment

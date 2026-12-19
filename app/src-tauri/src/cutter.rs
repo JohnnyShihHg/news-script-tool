@@ -5,12 +5,17 @@ use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
-/// 剪輯元件的版本。換 Python／Pillow／ffmpeg 時加一，並重跑 `.github/workflows/cutter-runtime.yml`。
-pub const RUNTIME_VERSION: &str = "1";
+/// 剪輯元件的版本。換 Python／Pillow／ffmpeg／OCR／VAD 時加一，並重跑 `.github/workflows/cutter-runtime.yml`。
+pub const RUNTIME_VERSION: &str = "2";
 const RUNTIME_URL: &str =
-    "https://github.com/JohnnyShihHg/news-script-tool/releases/download/cutter-runtime-1/cutter-runtime-1.zip";
+    "https://github.com/JohnnyShihHg/news-script-tool/releases/download/cutter-runtime-2/cutter-runtime-2.zip";
 /// 下載的壓縮檔一定要是這個 SHA-256（小寫 hex）。空字串＝這一版還沒有元件可下載。
-const RUNTIME_SHA256: &str = "b7155335c34d394f78aeaf4a8c63ed67731153651b6807e795a613351399729a";
+/// 本機 M1 試跑 `tools/cutter-runtime/build.ps1 -Version 2 -Out dist` 實測：
+/// 壓縮檔大小 178,358,846 bytes（170.10 MB），SHA-256 = `06b31f717e38e7a99f38d46027ed082ac96818978fc69270bcbec0fdc26f049e`。
+/// Stage-1 維持空字串；待 `cutter-runtime-2` GitHub Release 發布後，於 Stage-2 回填正式 Release 的 SHA-256。
+const RUNTIME_SHA256: &str = "";
+/// 剪輯元件壓縮檔預估大小（MB），供前端顯示統一引用。
+pub const RUNTIME_SIZE_MB: u64 = 170;
 
 /// 剪輯程式這次要怎麼叫。
 pub struct Cutter {
@@ -19,7 +24,7 @@ pub struct Cutter {
     pub env: Vec<(&'static str, String)>,
 }
 
-pub const RUNTIME_MISSING: &str = "這台還沒有剪輯元件：請到剪輯頁按「下載剪輯元件」（約 80 MB，只要一次）";
+pub const RUNTIME_MISSING: &str = "這台還沒有剪輯元件 v2：請到「設定 → 剪輯 → 程式」或剪輯頁下載安裝";
 
 fn runtime_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -34,6 +39,71 @@ fn runtime_python(dir: &Path) -> PathBuf {
 
 fn runtime_ffmpeg(dir: &Path) -> PathBuf {
     dir.join("ffmpeg").join("ffmpeg.exe")
+}
+
+fn runtime_models(dir: &Path) -> PathBuf {
+    dir.join("models")
+}
+
+fn runtime_vad_model(dir: &Path) -> PathBuf {
+    runtime_models(dir).join("silero_vad.onnx")
+}
+
+fn runtime_complete(dir: &Path) -> bool {
+    runtime_python(dir).is_file() && runtime_ffmpeg(dir).is_file() && runtime_vad_model(dir).is_file()
+}
+
+fn is_staging_dir_name(name: &str) -> bool {
+    name.ends_with(".extracting") || name.ends_with(".part") || name.ends_with(".old")
+}
+
+pub(super) fn has_old_version_in(base: &Path, current_version: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == current_version || is_staging_dir_name(name) {
+            continue;
+        }
+        if runtime_python(&path).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn cleanup_old_runtimes(base: &Path, current_version: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let entries = match std::fs::read_dir(base) {
+        Ok(e) => e,
+        Err(err) => {
+            warnings.push(format!("讀取剪輯元件目錄 {} 失敗：{err}", base.display()));
+            return warnings;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == current_version || is_staging_dir_name(name) {
+            continue;
+        }
+        if let Err(err) = std::fs::remove_dir_all(&path) {
+            warnings.push(format!("清理舊版剪輯元件 {} 失敗：{err}", path.display()));
+        }
+    }
+    warnings
 }
 
 /// 空白或舊版預設 `python`（Store 空殼）改用下載的剪輯元件。
@@ -51,15 +121,21 @@ fn pick_python(setting: &str, runtime: Option<&Path>) -> Result<PathBuf, String>
         .ok_or_else(|| RUNTIME_MISSING.to_string())
 }
 
-/// 帶給剪輯程式的環境變數：設定有填的才帶；ffmpeg 沒填但有剪輯元件就用元件裡的。
-fn cutter_env(cfg: &CutConfig, runtime_ffmpeg: Option<&Path>) -> Vec<(&'static str, String)> {
+/// 帶給剪輯程式的環境變數：設定有填的才帶；ffmpeg 沒填但有剪輯元件就用元件裡的；有 models 資料夾就帶 `NEWS_CUT_MODELS`。
+fn cutter_env(
+    cfg: &CutConfig,
+    runtime_ffmpeg: Option<&Path>,
+    runtime_models: Option<&Path>,
+) -> Vec<(&'static str, String)> {
     let mut env = vec![("NEWS_CUT_ROOT", cfg.root.trim().to_string())];
     let ffmpeg = match cfg.ffmpeg.trim() {
         "" => runtime_ffmpeg.map(|p| p.display().to_string()).unwrap_or_default(),
         set => set.to_string(),
     };
+    let models = runtime_models.map(|p| p.display().to_string()).unwrap_or_default();
     for (key, value) in [
         ("NEWS_CUT_FFMPEG", ffmpeg),
+        ("NEWS_CUT_MODELS", models),
         ("NEWS_CUT_RECORDINGS", cfg.recording_root.trim().to_string()),
         ("NEWS_CUT_TAPES", cfg.tape_dir.trim().to_string()),
         ("NEWS_CUT_RUNDOWN_URL", cfg.rundown_url.trim().to_string()),
@@ -119,13 +195,18 @@ pub fn resolve(app: &tauri::AppHandle, cfg: &CutConfig) -> Result<Cutter, String
         return Err(format!("找不到剪輯程式：{}（設定 → 剪輯 → 剪輯程式資料夾）", dir.display()));
     }
     let rt = runtime_dir(app)?;
-    let installed = runtime_python(&rt).is_file();
+    let installed = runtime_complete(&rt);
     let python = pick_python(&cfg.python, installed.then(|| runtime_python(&rt)).as_deref())?;
     if installed && python == runtime_python(&rt) {
         write_pth(&rt.join("python"), &dir)?;
     }
     let ffmpeg = runtime_ffmpeg(&rt);
-    let env = cutter_env(cfg, ffmpeg.is_file().then_some(ffmpeg.as_path()));
+    let models = runtime_models(&rt);
+    let env = cutter_env(
+        cfg,
+        ffmpeg.is_file().then_some(ffmpeg.as_path()),
+        models.is_dir().then_some(models.as_path()),
+    );
     Ok(Cutter { python, dir, env })
 }
 
@@ -152,12 +233,18 @@ pub fn cut_runtime_status(
     super::require_main_window(&window)?;
     let cfg = super::lock_or_recover(&state.config).cut.clone();
     let rt = runtime_dir(&app)?;
+    let has_old = rt
+        .parent()
+        .is_some_and(|base| has_old_version_in(base, RUNTIME_VERSION));
     Ok(serde_json::json!({
-        "installed": runtime_python(&rt).is_file(),
+        "installed": runtime_complete(&rt),
         // 設定指定了自己的 Python（例：這台的桌面版）就不需要元件
         "needed": wants_runtime_python(&cfg.python),
         "available": !RUNTIME_SHA256.is_empty(),
         "version": RUNTIME_VERSION,
+        "zip_name": format!("cutter-runtime-{RUNTIME_VERSION}.zip"),
+        "size_mb": RUNTIME_SIZE_MB,
+        "has_old_version": has_old,
         "dir": rt.display().to_string(),
     }))
 }
@@ -180,7 +267,7 @@ pub async fn cut_runtime_install(window: tauri::Window, app: tauri::AppHandle) -
         return Err("這一版還沒有剪輯元件可以下載".into());
     }
     let rt = runtime_dir(&app)?;
-    if runtime_python(&rt).is_file() {
+    if runtime_complete(&rt) {
         return Ok(());
     }
     if RUNTIME_INSTALLING
@@ -198,7 +285,14 @@ pub async fn cut_runtime_install(window: tauri::Window, app: tauri::AppHandle) -
     let base = rt.parent().ok_or("剪輯元件資料夾不對")?.to_path_buf();
     std::fs::create_dir_all(&base).map_err(|e| format!("建立 {} 失敗：{e}", base.display()))?;
     let zip = base.join(format!("cutter-runtime-{RUNTIME_VERSION}.zip.part"));
-    download(&window, RUNTIME_URL, &zip).await?;
+    if let Err(err) = download(&window, RUNTIME_URL, &zip).await {
+        if zip.exists() {
+            if let Err(e) = std::fs::remove_file(&zip) {
+                eprintln!("[剪輯] 下載暫存檔刪不掉：{}：{e}", zip.display());
+            }
+        }
+        return Err(err);
+    }
     let (zip2, rt2) = (zip.clone(), rt.clone());
     let result = tauri::async_runtime::spawn_blocking(move || verify_and_extract(&zip2, &rt2))
         .await
@@ -206,7 +300,11 @@ pub async fn cut_runtime_install(window: tauri::Window, app: tauri::AppHandle) -
     if let Err(e) = std::fs::remove_file(&zip) {
         eprintln!("[剪輯] 下載暫存檔刪不掉：{}：{e}", zip.display());
     }
-    result
+    let warnings = result?;
+    for w in warnings {
+        crate::storage::log_decision(&format!("[剪輯] {w}"));
+    }
+    Ok(())
 }
 
 /// 離線安裝剪輯元件：讓使用者從本機挑選預先保存的 `cutter-runtime-*.zip` 直接解壓安裝，
@@ -218,7 +316,7 @@ pub async fn cut_runtime_install_from_file(
 ) -> Result<Option<String>, String> {
     super::require_main_window(&window)?;
     let rt = runtime_dir(&app)?;
-    if runtime_python(&rt).is_file() {
+    if runtime_complete(&rt) {
         return Ok(Some(format!("剪輯元件已經安裝在 {}，不需重複安裝。", rt.display())));
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -251,11 +349,14 @@ pub async fn cut_runtime_install_from_file(
     std::fs::create_dir_all(&base).map_err(|e| format!("建立 {} 失敗：{e}", base.display()))?;
     let zip2 = zip.clone();
     let rt2 = rt.clone();
-    tauri::async_runtime::spawn_blocking(move || extract_runtime_zip(&zip2, &rt2))
+    let warnings = tauri::async_runtime::spawn_blocking(move || extract_runtime_zip(&zip2, &rt2))
         .await
         .map_err(|e| e.to_string())??;
+    for w in warnings {
+        crate::storage::log_decision(&format!("[剪輯] {w}"));
+    }
     crate::storage::log_decision(&format!(
-        "[剪輯] 已從本機壓縮檔安裝剪輯元件：{} → {}",
+        "[剪輯] 已從本機壓縮檔安裝剪輯元件 v{RUNTIME_VERSION}：{} → {}",
         zip.display(),
         rt.display()
     ));
@@ -286,7 +387,7 @@ async fn download(window: &tauri::Window, url: &str, to: &Path) -> Result<(), St
     file.flush().map_err(|e| format!("寫入 {} 失敗：{e}", to.display()))
 }
 
-fn verify_and_extract(zip: &Path, rt: &Path) -> Result<(), String> {
+fn verify_and_extract(zip: &Path, rt: &Path) -> Result<Vec<String>, String> {
     let got = sha256_of(zip)?;
     if !got.eq_ignore_ascii_case(RUNTIME_SHA256) {
         return Err(format!("剪輯元件檔案不對（SHA-256 {got}），沒有安裝。請重試；一直這樣請回報"));
@@ -294,7 +395,7 @@ fn verify_and_extract(zip: &Path, rt: &Path) -> Result<(), String> {
     extract_runtime_zip(zip, rt)
 }
 
-pub(super) fn extract_runtime_zip(zip: &Path, rt: &Path) -> Result<(), String> {
+pub(super) fn extract_runtime_zip(zip: &Path, rt: &Path) -> Result<Vec<String>, String> {
     let tmp = rt.with_extension("extracting");
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp).map_err(|e| format!("清不掉 {}：{e}", tmp.display()))?;
@@ -319,10 +420,52 @@ pub(super) fn extract_runtime_zip(zip: &Path, rt: &Path) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err("剪輯元件不完整：裡面沒有 python\\python.exe".into());
     }
-    std::fs::rename(&tmp, rt).map_err(|e| {
+    if !runtime_ffmpeg(&tmp).is_file() {
         let _ = std::fs::remove_dir_all(&tmp);
-        format!("安裝剪輯元件失敗：{e}")
-    })
+        return Err("剪輯元件不完整：裡面沒有 ffmpeg\\ffmpeg.exe".into());
+    }
+    if !runtime_vad_model(&tmp).is_file() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("剪輯元件不完整：裡面沒有 models\\silero_vad.onnx".into());
+    }
+    let mut warnings = Vec::new();
+    let backup = rt.with_extension("old");
+    let had_rt = rt.exists();
+    if had_rt {
+        if backup.exists() {
+            std::fs::remove_dir_all(&backup).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&tmp);
+                format!("清不掉舊備份 {}：{e}", backup.display())
+            })?;
+        }
+        std::fs::rename(rt, &backup).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            format!("備份既有剪輯元件失敗：{e}")
+        })?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, rt) {
+        if had_rt && backup.exists() {
+            if let Err(re) = std::fs::rename(&backup, rt) {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(format!("安裝剪輯元件失敗：{e}（還原舊版也失敗：{re}）"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!("安裝剪輯元件失敗：{e}"));
+    }
+    if had_rt && backup.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&backup) {
+            warnings.push(format!("清理舊元件備份 {} 失敗：{e}", backup.display()));
+        }
+    }
+    if let Some(base) = rt.parent() {
+        let current = rt
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(RUNTIME_VERSION);
+        warnings.extend(cleanup_old_runtimes(base, current));
+    }
+    Ok(warnings)
 }
 
 /// 用 Get-FileHash 算 SHA-256；路徑透過 `$env:NST_HASH_PATH` 帶入以避開 PowerShell `-Command` 參數注入與空白解析錯誤。

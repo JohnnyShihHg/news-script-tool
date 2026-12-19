@@ -52,10 +52,15 @@ def check_machine() -> dict:
         add("ffmpeg", v.returncode == 0, (v.stdout.splitlines() or ["?"])[0][:80])
     except (OSError, subprocess.SubprocessError) as e:
         add("ffmpeg", False, f"{cfg['ffmpeg']}：{e}")
+    ocr_logs: list[str] = []
     try:
-        from .ocr import Ocr
-        Ocr().close()
-        add("繁中文字辨識（Windows OCR）", True, "可用")
+        from .ocr import create_ocr
+        with create_ocr(log=ocr_logs.append) as ocr:
+            if getattr(ocr, "handles_color", False):
+                add("繁中文字辨識（RapidOCR）", True, "可用")
+            else:
+                detail = f"可用（{ocr_logs[0]}）" if ocr_logs else "可用"
+                add("繁中文字辨識（Windows OCR）", True, detail)
     except Exception as e:  # noqa: BLE001 — shown to the user as is
         add("繁中文字辨識（Windows OCR）", False,
             f"{e}；請在 Windows 設定 → 時間與語言 → 語言 加入「中文（台灣）」並勾選光學字元辨識")

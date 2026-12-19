@@ -211,13 +211,14 @@
     const btn = el("cutWatchBtn");
     btn.disabled = true;
     try {
-      const step = L.cutRuntimeStep(await invoke("cut_runtime_status"));
+      const rt = await invoke("cut_runtime_status");
+      const step = L.cutRuntimeStep(rt);
       if (step === "unavailable") {
-        cutMsg("⚠ 這台還沒有剪輯元件，這一版也還沒有元件可下載。請在設定 → 剪輯指定 Python 和 ffmpeg。", "error");
+        cutMsg(L.cutRuntimeUnavailableText(rt), "error");
         return false;
       }
       if (step === "download") {
-        if (!window.confirm("這台第一次用自動剪輯，要先下載剪輯元件（Python、ffmpeg，約 80 MB，只要一次；裝在 App 自己的資料夾，不動系統）。現在下載？")) return false;
+        if (!window.confirm(L.cutRuntimeConfirmText(rt, "cut"))) return false;
         const stop = await listen("cut-runtime-progress", (e) => {
           el("cutWatchText").textContent = L.cutRuntimeProgressText(e.payload);
         });

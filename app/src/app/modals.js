@@ -4,7 +4,7 @@
 (function (root) {
   const App = (root.App = root.App || {});
   const S = App.state;
-  const { invoke } = App.tauri;
+  const { invoke, listen } = App.tauri;
   const L = window.AppLogic;
   const {
     el,
@@ -342,8 +342,9 @@
   // --- Settings modal ---
   const PUNCT_LABELS = { ",": "， (逗號)", ":": "： (冒號)", ";": "； (分號)", "?": "？ (問號)", "!": "！ (驚嘆號)", "(": "（ (左括號)", ")": "） (右括號)" };
 
-  function settingsModalHtml(config, apiStatus, inewsCred, autostart = false) {
+  function settingsModalHtml(config, apiStatus, inewsCred, autostart = false, cutRuntime = null) {
     const s = config.inews ?? {};
+    const rtView = L.cutRuntimeStatusView(cutRuntime);
     const styleField = (label, key, value) =>
       `<div class="field"><label>${label}（逗號分隔）</label><input type="text" data-cfg="${key}" value="${escapeHtml(value.join(", "))}" /></div>`;
     const punctRows = Object.entries(config.punctuation.map)
@@ -517,11 +518,16 @@ ${sec("cut", "剪輯", `
               ${text("Python", "cut.python", config.cut.python)}
               ${text("ffmpeg.exe", "cut.ffmpeg", config.cut.ffmpeg)}
               ${text("預覽暫存資料夾（空白＝系統暫存的 news-cut-preview）", "cut.preview_dir", config.cut.preview_dir)}
-              <div class="muted">剪輯程式跟著 App 安裝；Python、ffmpeg 這些剪輯元件第一次在剪輯頁按「啟動」會自動下載到 App 自己的資料夾（不動系統）。這幾個欄位填了就改用你指定的。</div>
+              <div class="muted">剪輯程式跟著 App 安裝；Python、ffmpeg、OCR 與語音模型等剪輯元件可在此下載／離線安裝，或於剪輯頁按「啟動」自動下載到 App 自己的資料夾（不動系統）。這幾個欄位填了就改用你指定的。</div>
               <div class="field">
-                <div class="keywords-row"><button id="cutInstallZipBtn" type="button">從本機 .zip 離線安裝剪輯元件</button></div>
-                <div class="muted">新環境若無法連 GitHub 下載剪輯元件，可直接挑選預先保存的 <code>cutter-runtime-1.zip</code> 離線安裝。</div>
-                <div id="cutInstallZipStatus" class="muted"></div>
+                <label>剪輯元件狀態：<span id="cutRuntimeStatusBadge" class="badge ${escapeHtml(rtView.badgeClass)}">${escapeHtml(rtView.label)}</span></label>
+                <div id="cutRuntimeStatusDetail" class="muted">${escapeHtml(rtView.detail)}</div>
+                <div class="keywords-row">
+                  <button id="cutDownloadRuntimeBtn" type="button" ${rtView.canDownload ? "" : "disabled"}>${escapeHtml(rtView.downloadLabel)}</button>
+                  <button id="cutInstallZipBtn" type="button">從本機 .zip 離線安裝剪輯元件</button>
+                </div>
+                <div id="cutRuntimeOfflineHint" class="muted">${escapeHtml(rtView.offlineHint)}</div>
+                <div id="cutRuntimeActionStatus" class="muted"></div>
               </div>`)}
 ${sec("handover", "設定範本與交接", `
               <div class="field">
@@ -641,14 +647,24 @@ ${sec("misc", "提醒、外觀與維護", `
     if (first) setOpen(first);
   }
 
+  async function fetchCutRuntimeStatus() {
+    try {
+      return await invoke("cut_runtime_status");
+    } catch (err) {
+      console.warn("讀取剪輯元件狀態失敗", err);
+      return null;
+    }
+  }
+
   async function openSettings() {
-    const [config, apiStatus, inewsCred, autostart] = await Promise.all([
+    const [config, apiStatus, inewsCred, autostart, cutRuntime] = await Promise.all([
       invoke("get_config"),
       invoke("get_api_key_status"),
       invoke("get_inews_credential_status").catch(() => ({ has_credentials: false, username: "" })),
       invoke("get_autostart").catch(() => false),
+      fetchCutRuntimeStatus(),
     ]);
-    document.body.insertAdjacentHTML("beforeend", settingsModalHtml(config, apiStatus, inewsCred, autostart));
+    document.body.insertAdjacentHTML("beforeend", settingsModalHtml(config, apiStatus, inewsCred, autostart, cutRuntime));
     el("autostartToggle")?.addEventListener("change", async (e) => {
       const on = e.target.checked;
       try {
@@ -758,20 +774,96 @@ ${sec("misc", "提醒、外觀與維護", `
       const folder = await invoke("pick_folder", { startDir: el("defaultFolderInput").value || null });
       if (folder) el("defaultFolderInput").value = folder;
     });
+    let cutRuntimeBusy = false;
+    const applyCutRuntimeView = (rt) => {
+      const view = L.cutRuntimeStatusView(rt);
+      const badge = el("cutRuntimeStatusBadge");
+      if (badge) {
+        badge.className = `badge ${view.badgeClass}`;
+        badge.textContent = view.label;
+      }
+      const detail = el("cutRuntimeStatusDetail");
+      if (detail) detail.textContent = view.detail;
+      const dlBtn = el("cutDownloadRuntimeBtn");
+      if (dlBtn) {
+        dlBtn.textContent = view.downloadLabel;
+        dlBtn.disabled = !view.canDownload || cutRuntimeBusy;
+      }
+      const hint = el("cutRuntimeOfflineHint");
+      if (hint) hint.textContent = view.offlineHint;
+    };
+    el("cutDownloadRuntimeBtn").addEventListener("click", async () => {
+      if (cutRuntimeBusy) return;
+      const rt = await fetchCutRuntimeStatus();
+      applyCutRuntimeView(rt);
+      const view = L.cutRuntimeStatusView(rt);
+      if (!view.canDownload) return;
+      if (!window.confirm(L.cutRuntimeConfirmText(rt, "settings"))) return;
+      const dlBtn = el("cutDownloadRuntimeBtn");
+      const zipBtn = el("cutInstallZipBtn");
+      const out = el("cutRuntimeActionStatus");
+      cutRuntimeBusy = true;
+      dlBtn.disabled = true;
+      zipBtn.disabled = true;
+      out.textContent = "準備下載剪輯元件…";
+      out.style.color = "var(--muted)";
+      let stop = null;
+      try {
+        stop = await listen("cut-runtime-progress", (e) => {
+          const statusEl = el("cutRuntimeActionStatus");
+          if (statusEl) statusEl.textContent = L.cutRuntimeProgressText(e.payload);
+        });
+        logDecision("[設定] 下載／更新剪輯元件");
+        await invoke("cut_runtime_install");
+        logDecision("[設定] 剪輯元件下載／更新完成");
+        const statusEl = el("cutRuntimeActionStatus");
+        if (statusEl) {
+          statusEl.textContent = "✅ 剪輯元件安裝完成";
+          statusEl.style.color = "var(--ok)";
+        }
+      } catch (err) {
+        const statusEl = el("cutRuntimeActionStatus");
+        if (statusEl) {
+          statusEl.textContent = `⚠ 下載／更新剪輯元件失敗：${err}`;
+          statusEl.style.color = "var(--danger)";
+        }
+        logDecision(`[設定] 下載／更新剪輯元件失敗：${err}`);
+      } finally {
+        if (stop) stop();
+        cutRuntimeBusy = false;
+        const zipBtnAfter = el("cutInstallZipBtn");
+        if (zipBtnAfter) zipBtnAfter.disabled = false;
+        applyCutRuntimeView(await fetchCutRuntimeStatus());
+      }
+    });
     el("cutInstallZipBtn").addEventListener("click", async () => {
-      const btn = el("cutInstallZipBtn");
-      const out = el("cutInstallZipStatus");
-      btn.disabled = true;
+      if (cutRuntimeBusy) return;
+      const dlBtn = el("cutDownloadRuntimeBtn");
+      const zipBtn = el("cutInstallZipBtn");
+      const out = el("cutRuntimeActionStatus");
+      cutRuntimeBusy = true;
+      dlBtn.disabled = true;
+      zipBtn.disabled = true;
       out.textContent = "解壓安裝中…";
       out.style.color = "var(--muted)";
       try {
         const res = await invoke("cut_runtime_install_from_file");
-        out.textContent = res ? `✅ ${res}` : "";
+        const statusEl = el("cutRuntimeActionStatus");
+        if (statusEl) {
+          statusEl.textContent = res ? `✅ ${res}` : "";
+          if (res) statusEl.style.color = "var(--ok)";
+        }
       } catch (err) {
-        out.textContent = `⚠ 離線安裝失敗：${err}`;
-        out.style.color = "var(--danger)";
+        const statusEl = el("cutRuntimeActionStatus");
+        if (statusEl) {
+          statusEl.textContent = `⚠ 離線安裝失敗：${err}`;
+          statusEl.style.color = "var(--danger)";
+        }
       } finally {
-        btn.disabled = false;
+        cutRuntimeBusy = false;
+        const zipBtnAfter = el("cutInstallZipBtn");
+        if (zipBtnAfter) zipBtnAfter.disabled = false;
+        applyCutRuntimeView(await fetchCutRuntimeStatus());
       }
     });
     el("exportConfigTemplateBtn").addEventListener("click", async () => {
@@ -848,6 +940,7 @@ ${sec("misc", "提醒、外觀與維護", `
         await App.syncInewsRefreshLoop("設定已更新");
         if (!S.currentFolder && newFolder) await App.importFolder(newFolder);
         else if (newFolder !== S.currentFolder) App.setCurrentFolder(newFolder);
+        applyCutRuntimeView(await fetchCutRuntimeStatus());
         status.textContent = "已儲存";
         status.style.color = "var(--ok)";
       } catch (err) {

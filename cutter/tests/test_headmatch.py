@@ -1,9 +1,13 @@
 """Unit tests for 2B tail-to-head reverse lookup and extended bar lead-in search."""
 from __future__ import annotations
 
+import sys
 import unittest
 from datetime import datetime
+from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from news_cut import auto, headmatch, sources
 from news_cut.index import Row

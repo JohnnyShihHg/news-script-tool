@@ -10,7 +10,12 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from . import sources
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+from . import sources, vad
 from .cut_config import DRAFT, Record
 from .headmatch import choose, corr, decode, earlier_repeat, find_head, tail_head_places
 from .index import Row
@@ -23,11 +28,17 @@ CHANGE_FPS = 10
 PIXEL_DELTA = 14                # gray levels
 
 HEAD_CLEAN_W, HEAD_CLEAN_H = 64, 36
-# Main picture area at 64x36: skip top-left logo/天標 (rows 0..2), location tag/bar/ticker (rows 26..35),
-# and morning L-frame sidebars (cols 0..7, 56..63).
+# Main picture area at 64x36: skip top bar/天標 (rows 0..2), location tag/bar/ticker (rows 26..35),
+# morning L-frame sidebars (cols 0..7, 56..63), top-left corner card (x < 16, y < 10), and
+# top-right logo/breaking column (x >= 46, y < 12), retaining 958 clean-center pixels.
 HEAD_CLEAN_ROWS = range(3, 26)
 HEAD_CLEAN_COLS = range(8, 56)
-HEAD_CLEAN_MASK = tuple(y * HEAD_CLEAN_W + x for y in HEAD_CLEAN_ROWS for x in HEAD_CLEAN_COLS)
+HEAD_CLEAN_MASK = tuple(
+    y * HEAD_CLEAN_W + x
+    for y in HEAD_CLEAN_ROWS
+    for x in HEAD_CLEAN_COLS
+    if not (x < 16 and y < 10) and not (x >= 46 and y < 12)
+)
 
 
 def _changes(segments: list[Segment], a: float, b: float, work: Path, ffmpeg: str) -> list[tuple[float, float]]:
@@ -37,12 +48,18 @@ def _changes(segments: list[Segment], a: float, b: float, work: Path, ffmpeg: st
             "-f", "rawvideo", "-"]
     raw = subprocess.run(args, capture_output=True, creationflags=NO_WINDOW).stdout
     size = CHANGE_W * CHANGE_H
+    n_frames = len(raw) // size
+    if n_frames < 2:
+        return []
+    if np is not None:
+        arr = np.frombuffer(raw[:n_frames * size], dtype=np.uint8).reshape(n_frames, size).astype(np.int16)
+        shares = (np.abs(arr[1:] - arr[:-1]) > PIXEL_DELTA).mean(axis=1)
+        return [(a + i / CHANGE_FPS, float(shares[i - 1])) for i in range(1, n_frames)]
     out = []
-    prev = None
-    for i in range(len(raw) // size):
+    prev = raw[:size]
+    for i in range(1, n_frames):
         cur = raw[i * size:(i + 1) * size]
-        if prev is not None:
-            out.append((a + i / CHANGE_FPS, sum(abs(x - y) > PIXEL_DELTA for x, y in zip(cur, prev)) / size))
+        out.append((a + i / CHANGE_FPS, sum(abs(x - y) > PIXEL_DELTA for x, y in zip(cur, prev)) / size))
         prev = cur
     return out
 
@@ -116,6 +133,8 @@ def title_rises(rows: list[Row], s: float, cfg: dict) -> bool:
 
 
 EDGE_CELLS = [(x, y) for y in range(0, 14) for x in (0, 1, 30, 31)] + [(x, 0) for x in range(2, 30)]
+_EDGE_IDX = tuple(y * 32 + x for x, y in EDGE_CELLS)
+_EDGE_IDX_ARR = np.array(_EDGE_IDX, dtype=np.intp) if np is not None else None
 
 
 def edge_change(rows: list[Row], s: float, cfg: dict) -> float | None:
@@ -125,10 +144,18 @@ def edge_change(rows: list[Row], s: float, cfg: dict) -> float | None:
     if not before or not after:
         return None
     pb = bytes.fromhex(before[-1].thumb)
+    if np is not None:
+        idx = _EDGE_IDX_ARR if _EDGE_IDX_ARR is not None else _EDGE_IDX
+        pb_arr = np.frombuffer(pb, dtype=np.uint8)[idx].astype(np.int16)
+        best = 0.0
+        for r in after:
+            pa_arr = np.frombuffer(bytes.fromhex(r.thumb), dtype=np.uint8)[idx].astype(np.int16)
+            best = max(best, float(np.abs(pb_arr - pa_arr).mean()))
+        return best
     best = 0.0
     for r in after:
         pa = bytes.fromhex(r.thumb)
-        best = max(best, sum(abs(pb[y * 32 + x] - pa[y * 32 + x]) for x, y in EDGE_CELLS) / len(EDGE_CELLS))
+        best = max(best, sum(abs(pb[i] - pa[i]) for i in _EDGE_IDX) / len(_EDGE_IDX))
     return best
 
 
@@ -220,15 +247,30 @@ def cut_by_head(rec: Record, rows: list[Row], segs: list[Segment], tape: sources
         end = start + rec.tape_seconds - tail
         rec.score = round(m.score, 3)
         rec.notes.append(f"起點用帶子首幀比對（相似 {m.score:.2f}，1 秒後 {m.score2:.2f}）")
+        spans: list[tuple[float, float]] | None = None
+        spans_fetched = False
+        next_cuts: list[float] = []
         if cfg["end_snap"]:
             lo, hi = end - cfg["end_snap_before"], end + cfg["end_snap_after"]
             runs = change_runs(_changes(segs, lo - 1.2, hi + 0.2, work, cfg["ffmpeg"]), cfg)
             cuts = [first - cfg["end_before_change"] for first, _, _ in runs if lo <= first - cfg["end_before_change"] <= hi]
             if cuts:
-                snapped = min(cuts, key=lambda e: abs(e - end))
+                if len(cuts) > 1:
+                    spans = vad.speech_segments(segs, min(cuts) - 2.0, max(cuts) + 2.0, cfg["ffmpeg"])
+                    spans_fetched = True
+                snapped = vad.pick_gap_cut(cuts, spans, target=end)
                 rec.picture_end = round(snapped, 3)
                 rec.notes.append(f"結尾對齊畫面切換（{snapped - end:+.1f} 秒）")
                 end = snapped
+            next_cuts = [first - cfg["end_before_change"] for first, _, _ in runs if first - cfg["end_before_change"] > end + 0.05]
+        tape_cap = (start + rec.tape_seconds) if rec.tape_seconds > 0 else float("inf")
+        hard_ceiling = min(next_cuts + [tape_cap, start + cfg["length_max"]])
+        if not spans_fetched and segs:
+            spans = vad.speech_segments(segs, end - 3.0, end + 3.0, cfg["ffmpeg"])
+        new_end, delta = vad.guard_end_tail(end, spans, hard_ceiling=hard_ceiling)
+        if delta > 0:
+            end = new_end
+            rec.notes.append(f"語音護欄微調 +{delta:.1f}s，避免削尾音")
     key = round(start)
     if not cfg["length_min"] <= end - start <= cfg["length_max"]:
         rec.reason = f"長度 {end - start:.0f} 秒不在合理範圍"
@@ -554,26 +596,31 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
                                             "crop=1920:96:0:867", cfg["bar_peak"], work, ffmpeg)
                                 if abs(t - END_BEFORE_DISSOLVE - want) <= cfg["end_agree"]]
                     if near:
-                        e = min(near, key=lambda e: abs(e - want))
+                        if len(near) > 1:
+                            gap_spans = vad.speech_segments(segs, min(near) - 2.0, max(near) + 2.0, ffmpeg)
+                            e = vad.pick_gap_cut(near, gap_spans, target=want)
+                        else:
+                            e = near[0]
                         pairs.append((tail, s, e, quiet))
                 if pairs:
                     break
-            return starts, pairs
+            return starts, pairs, full_ends
 
-        starts, pairs = try_lead(cfg["lead_max"])
+        starts, pairs, full_ends = try_lead(cfg["lead_max"])
         if (not pairs or pairs[0][0] != cfg["tail_seconds"][0]) and cfg["bar_last_slack"] > 0:
             # Keyframes sample every 1.5 s: allow bar_last_slack past the last seen bar only if primary tail fits.
-            slack_starts, slack_pairs = try_lead(cfg["lead_max"], cfg["bar_last_slack"])
+            slack_starts, slack_pairs, slack_ends = try_lead(cfg["lead_max"], cfg["bar_last_slack"])
             if slack_pairs and slack_pairs[0][0] == cfg["tail_seconds"][0]:
-                starts, pairs = slack_starts, slack_pairs
+                starts, pairs, full_ends = slack_starts, slack_pairs, slack_ends
         wide = False
         if not pairs and cfg["draft_lead_max"] > cfg["lead_max"]:
             # Long studio lead-in fallback: accept match as a draft for human confirmation.
-            wide_starts, wide_pairs = try_lead(cfg["draft_lead_max"])
+            wide_starts, wide_pairs, wide_ends = try_lead(cfg["draft_lead_max"])
             if wide_pairs:
-                starts, pairs, wide = wide_starts, wide_pairs, True
+                starts, pairs, full_ends, wide = wide_starts, wide_pairs, wide_ends, True
         relaxed_b1 = False
         relaxed_b1_draft = False
+        b1_ends: list[float] = []
         if not pairs:
             # Intro bar only (e.g. 東森深度報導): allow non-quiet cut near b1 disappearance into the package.
             b1_runs = change_runs(
@@ -616,7 +663,11 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
                                 if abs(t - END_BEFORE_DISSOLVE - want) <= agree
                             ]
                         if near:
-                            e = min(near, key=lambda e: abs(e - want))
+                            if len(near) > 1:
+                                gap_spans = vad.speech_segments(segs, min(near) - 2.0, max(near) + 2.0, ffmpeg)
+                                e = vad.pick_gap_cut(near, gap_spans, target=want)
+                            else:
+                                e = near[0]
                             out.append((tail, s, e, quiet))
                     if out:
                         break
@@ -654,6 +705,8 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
         return
     tail, start, pic_end, quiet = min(pairs, key=lambda p: (not p[3], p[1]))
     end = start + rec.tape_seconds - tail if cfg["end_from"] == "tape" else pic_end
+    shortened = False
+    after_rows: list[Row] = []
     if not rec.tape_file and cfg["end_from"] == "tape" and pic_end < end:
         after_rows = sorted((r for r in rows if pic_end < r.t <= pic_end + 3.0), key=lambda r: r.t)
         if (
@@ -663,9 +716,20 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
         ):
             tape_end = end
             end = pic_end
+            shortened = True
             rec.notes.append(
                 f"無 2B 採 iNEWS 帶長，{format_clock(pic_end)[:8]} 後已切回棚／換則，結尾改採畫面切換點（比帶長少 {tape_end - pic_end:.1f} 秒）"
             )
+    if cfg["end_from"] != "tape" or shortened:
+        end_pool = b1_ends if relaxed_b1 else full_ends
+        next_cuts = [e for e in end_pool if e > end + 0.05]
+        ceilings = next_cuts + ([after_rows[0].t] if shortened else []) + [start + cfg["length_max"]]
+        hard_ceiling = min(ceilings)
+        spans = vad.speech_segments(segs, end - 3.0, end + 3.0, ffmpeg) if segs else None
+        new_end, delta = vad.guard_end_tail(end, spans, hard_ceiling=hard_ceiling)
+        if delta > 0:
+            end = new_end
+            rec.notes.append(f"語音護欄微調 +{delta:.1f}s，避免削尾音")
     rec.picture_end = round(pic_end, 3)
     if tail != cfg["tail_seconds"][0]:
         rec.notes.append(f"帶子尾端安全秒用 {tail:g} 秒才對得上")
@@ -848,8 +912,16 @@ def _transitions(segs: list[Segment], lo: float, hi: float, work: Path, cfg: dic
     if hi - lo < 0.1:
         return []
     frames = decode(segs, lo, hi, work, cfg["ffmpeg"])
-    diffs = [(t1, sum(abs(x - y) for x, y in zip(f0[:32 * 14], f1[:32 * 14])) / (32 * 14))
-             for (_, f0), (t1, f1) in zip(frames, frames[1:])]
+    if len(frames) < 2:
+        diffs = []
+    elif np is not None:
+        n_px = 32 * 14
+        arr = np.frombuffer(b"".join(f[:n_px] for _, f in frames), dtype=np.uint8).reshape(len(frames), n_px).astype(np.int16)
+        means = np.abs(arr[1:] - arr[:-1]).mean(axis=1)
+        diffs = [(frames[i + 1][0], float(means[i])) for i in range(len(means))]
+    else:
+        diffs = [(t1, sum(abs(x - y) for x, y in zip(f0[:32 * 14], f1[:32 * 14])) / (32 * 14))
+                 for (_, f0), (t1, f1) in zip(frames, frames[1:])]
     out, i = [], 0
     while i < len(diffs):
         if diffs[i][1] < cfg["live_move"]:
@@ -965,10 +1037,29 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
         # Start 1.6s before last.t because the bar may linger past the cut.
         cuts = _transitions(segs, last.t - 1.6, hi + 0.1, work, cfg)
     big = [c for c in cuts if c[2] >= cfg["live_cut_big"]]
-    cut = (big or cuts)[-1] if cuts else None
-    end = cut[0] if cut else last.t + 1.0
+    pool = big or cuts
+    spans: list[tuple[float, float]] | None = None
+    spans_fetched = False
+    if pool:
+        cands = [c[0] for c in pool]
+        if len(cands) > 1:
+            spans = vad.speech_segments(segs, min(cands) - 2.0, max(cands) + 2.0, cfg["ffmpeg"])
+            spans_fetched = True
+        end = vad.pick_gap_cut(cands, spans, pick="last")
+        cut = next(c for c in reversed(pool) if c[0] == end)
+    else:
+        cut = None
+        end = last.t + 1.0
     if cut is None:
         rec.notes.append("找不到切出這則的畫面切換，終點用標題條最後一次出現")
+    next_cuts = [c[0] for c in cuts if c[0] > end + 0.05]
+    hard_ceiling = min([hi] + next_cuts + [start + cfg["live_max"]])
+    if not spans_fetched and segs:
+        spans = vad.speech_segments(segs, end - 3.0, end + 3.0, cfg["ffmpeg"])
+    new_end, delta = vad.guard_end_tail(end, spans, hard_ceiling=hard_ceiling)
+    if delta > 0:
+        end = new_end
+        rec.notes.append(f"語音護欄微調 +{delta:.1f}s，避免削尾音")
     rec.notes.append(f"連線：標題條 {format_clock(first.t)[:8]}–{format_clock(last.t)[:8]}")
     key = round(start)
     if not cfg["live_min"] <= end - start <= cfg["live_max"]:

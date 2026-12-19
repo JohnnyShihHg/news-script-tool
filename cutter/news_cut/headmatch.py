@@ -18,21 +18,44 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
 from .index import Row
 from .recording import NO_WINDOW, Segment, open_range_args
 
 W, H = 32, 18
 # The middle of the picture only: ch04 adds the 天標 and logo at the top, the location tag, bar and ticker at
 # the bottom, and in the morning show's L-frame a QR code on the left and a 最新 column on the right.
-# On 12/03 tapes vs hand-made clips this took the median likeness from 0.88 to 0.98.
+# Also exclude the top-left corner graphic card zone (x < 8, y < 5) and top-right logo/breaking column
+# (x >= 23, y < 6), retaining 164 clean-center pixels.
 COLS = range(4, 27)
 ROWS = range(3, 11)
-MASK = [y * W + x for y in ROWS for x in COLS]
+MASK = [
+    y * W + x
+    for y in ROWS
+    for x in COLS
+    if not (x < 8 and y < 5) and not (x >= 23 and y < 6)
+]
+_MASK_ARR = np.array(MASK, dtype=np.intp) if np is not None else None
 CH04_FPS = 30000 / 1001
 
 
 def corr(a: bytes, b: bytes) -> float:
-    """Pearson correlation of two 32x18 gray pictures over the middle of the picture."""
+    """Pearson correlation of two 32x18 gray pictures over the clean center of the picture."""
+    if np is not None:
+        idx = _MASK_ARR if _MASK_ARR is not None else MASK
+        xs = np.frombuffer(a, dtype=np.uint8)[idx].astype(np.float64)
+        ys = np.frombuffer(b, dtype=np.uint8)[idx].astype(np.float64)
+        dx = xs - xs.mean()
+        dy = ys - ys.mean()
+        sxx = float(np.dot(dx, dx))
+        syy = float(np.dot(dy, dy))
+        if sxx < 1e-6 or syy < 1e-6:
+            return 0.0
+        return float(np.dot(dx, dy) / math.sqrt(sxx * syy))
     xs = [a[i] for i in MASK]
     ys = [b[i] for i in MASK]
     n = len(xs)

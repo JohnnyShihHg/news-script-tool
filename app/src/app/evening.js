@@ -301,13 +301,14 @@
     let stopProgress = null;
     try {
       await saveEveningNow();
-      const step = L.cutRuntimeStep(await invoke("cut_runtime_status"));
+      const rt = await invoke("cut_runtime_status");
+      const step = L.cutRuntimeStep(rt);
       if (step === "unavailable") {
-        evStatus("⚠ 這台還沒有剪輯元件，請到設定 → 剪輯指定 Python 和 ffmpeg。", true);
+        evStatus(L.cutRuntimeUnavailableText(rt), true);
         return;
       }
       if (step === "download") {
-        if (!window.confirm("這台第一次使用剪輯功能，要先下載剪輯元件（Python、ffmpeg，約 80 MB，只要一次）。現在下載？")) return;
+        if (!window.confirm(L.cutRuntimeConfirmText(rt, "evening"))) return;
         const stopDl = await listen("cut-runtime-progress", (e) => {
           evStatus(L.cutRuntimeProgressText(e.payload));
         });

@@ -165,10 +165,10 @@ class P1BlueBarAndIntroCutTests(unittest.TestCase):
         self.assertEqual(red_row.text, "合成紅底白字新聞標題測試文字")
         self.assertGreaterEqual(cutting.row_score(red_texts, red_row, cfg), cfg["match_min"])
 
-    # ── P1-1: INDEX_VERSION = 8 fast-upgrade vs suspicious v7 re-index ──
+    # ── P1-1: INDEX_VERSION = 9 fast-upgrade vs suspicious v7 re-index ──
 
     def test_p1_1_index_version_8_fast_upgrade_and_suspicious_v7_reindex(self) -> None:
-        self.assertEqual(INDEX_VERSION, 8)
+        self.assertEqual(INDEX_VERSION, 9)
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             cache = td_path / "cache"
@@ -200,7 +200,7 @@ class P1BlueBarAndIntroCutTests(unittest.TestCase):
                 got_clean = index_segment(clean_seg, cache, lambda _p: "", ffmpeg="ffmpeg")
             m_run.assert_not_called()
             self.assertEqual(len(got_clean), 1)
-            self.assertEqual(json.loads(clean_cache.read_text(encoding="utf-8"))["version"], 8)
+            self.assertEqual(json.loads(clean_cache.read_text(encoding="utf-8"))["version"], 9)
 
             # Suspicious v7 segment (has_bar=True, effective bar < 8, bar2="") -> re-index
             bad_seg = Segment(td_path / "suspicious.mp4", 200.0)
@@ -245,7 +245,7 @@ class P1BlueBarAndIntroCutTests(unittest.TestCase):
                 got_bad = index_segment(bad_seg, cache, fake_ocr, ffmpeg="ffmpeg")
             m_run2.assert_called_once()
             self.assertEqual(got_bad[0].bar2, "合成重建藍底黃字有效標題內容")
-            self.assertEqual(json.loads(bad_cache.read_text(encoding="utf-8"))["version"], 8)
+            self.assertEqual(json.loads(bad_cache.read_text(encoding="utf-8"))["version"], 9)
 
     # ── P1-2: Intro-bar no-2B SOT with quiet=False cut near b1, inside lead_win, and rec.guess ──
 

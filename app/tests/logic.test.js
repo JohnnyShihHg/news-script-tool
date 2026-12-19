@@ -2454,6 +2454,87 @@ test("cut start: download the runtime only when needed and available; check list
   assert.equal(L.cutRuntimeProgressText({ done: 3 * 1048576, total: 0 }), "下載剪輯元件中… 3 MB");
 });
 
+test("cutRuntimeConfirmText／cutRuntimeStatusView／cutRuntimeUnavailableText：依元件狀態動態顯示版本、大小與升級提示", () => {
+  const firstInstall = {
+    installed: false,
+    needed: true,
+    available: true,
+    version: "2",
+    zip_name: "cutter-runtime-2.zip",
+    size_mb: 170,
+    has_old_version: false,
+    dir: "C:\\rt\\2",
+  };
+  const upgrade = { ...firstInstall, has_old_version: true };
+  const installed = { ...firstInstall, installed: true };
+  const stage1 = { ...firstInstall, available: false };
+  const stage1Upgrade = { ...upgrade, available: false };
+  const customPy = { ...firstInstall, needed: false };
+
+  // confirm 文案動態帶入版本與 MB，不含舊版寫死的 80 MB / cutter-runtime-1.zip
+  const cutConfirm = L.cutRuntimeConfirmText(firstInstall, "cut");
+  assert.match(cutConfirm, /v2/);
+  assert.match(cutConfirm, /170 MB/);
+  assert.match(cutConfirm, /cutter-runtime-2\.zip/);
+  assert.ok(!cutConfirm.includes("80 MB"));
+  assert.match(L.cutRuntimeConfirmText(upgrade, "cut"), /升級為 v2/);
+  assert.match(L.cutRuntimeConfirmText(upgrade, "evening"), /升級為 v2/);
+  assert.match(L.cutRuntimeConfirmText(upgrade, "settings"), /自動清理舊版/);
+  assert.match(L.cutRuntimeConfirmText(firstInstall, "settings"), /安裝剪輯元件 v2/);
+
+  // 尚未開放線上元件下載時的動態提示
+  const unavail = L.cutRuntimeUnavailableText(stage1);
+  assert.match(unavail, /v2/);
+  assert.match(unavail, /cutter-runtime-2\.zip/);
+  assert.match(unavail, /設定 → 剪輯 → 程式/);
+
+  // 設定頁狀態 view：六種情境
+  const vInstalled = L.cutRuntimeStatusView(installed);
+  assert.equal(vInstalled.kind, "installed");
+  assert.equal(vInstalled.badgeClass, "passed");
+  assert.equal(vInstalled.label, "已安裝 v2");
+  assert.equal(vInstalled.canDownload, false);
+  assert.equal(vInstalled.downloadLabel, "已安裝最新元件");
+
+  const vUpgrade = L.cutRuntimeStatusView(upgrade);
+  assert.equal(vUpgrade.kind, "upgrade");
+  assert.equal(vUpgrade.badgeClass, "pending");
+  assert.equal(vUpgrade.label, "尚未安裝 v2（可升級）");
+  assert.equal(vUpgrade.canDownload, true);
+  assert.match(vUpgrade.detail, /170 MB/);
+
+  const vMissing = L.cutRuntimeStatusView(firstInstall);
+  assert.equal(vMissing.kind, "missing");
+  assert.equal(vMissing.badgeClass, "failed");
+  assert.equal(vMissing.label, "尚未安裝 v2");
+  assert.equal(vMissing.canDownload, true);
+
+  const vStage1 = L.cutRuntimeStatusView(stage1);
+  assert.equal(vStage1.kind, "unavailable");
+  assert.equal(vStage1.badgeClass, "failed");
+  assert.equal(vStage1.label, "尚未安裝 v2");
+  assert.equal(vStage1.canDownload, false);
+  assert.match(vStage1.detail, /cutter-runtime-2\.zip/);
+
+  const vStage1Upgrade = L.cutRuntimeStatusView(stage1Upgrade);
+  assert.equal(vStage1Upgrade.kind, "unavailable");
+  assert.equal(vStage1Upgrade.badgeClass, "pending");
+  assert.equal(vStage1Upgrade.label, "尚未安裝 v2（可升級）");
+  assert.equal(vStage1Upgrade.canDownload, false);
+
+  const vCustom = L.cutRuntimeStatusView(customPy);
+  assert.equal(vCustom.kind, "custom");
+  assert.equal(vCustom.badgeClass, "manual");
+  assert.equal(vCustom.label, "改用自訂 Python");
+  assert.equal(vCustom.canDownload, true);
+
+  const vNull = L.cutRuntimeStatusView(null);
+  assert.equal(vNull.kind, "unknown");
+  assert.equal(vNull.badgeClass, "failed");
+  assert.equal(vNull.label, "讀取失敗");
+  assert.equal(vNull.canDownload, false);
+});
+
 test("collab health: white window on another PC (12/09) is told apart: no reply / reloading / blank / login / ok", () => {
   const base = { webview: "158.0.4370.61", openedSecs: 20, started: 1, finished: 0 };
   const noLoad = L.collabHealthView({ ...base, probe: null });

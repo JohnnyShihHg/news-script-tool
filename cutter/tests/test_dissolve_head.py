@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import random
+import sys
 import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from news_cut import auto, cutting, headmatch, sources
 from news_cut.recording import Segment

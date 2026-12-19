@@ -30,15 +30,15 @@ jobs:
         with:
           shared-key: "windows-ci"
 
-      # 剪輯程式測試（check.ps1 第 7 段）要 Pillow；版本跟剪輯元件一樣（tools/cutter-runtime/build.ps1）
+      # 剪輯程式測試（check.ps1 第 7 段）要 Python 依賴；版本跟剪輯元件一樣（tools/cutter-runtime/build.ps1）
       - uses: actions/setup-python@v6
         id: py
         with:
           python-version: "3.14"
-      - name: Pillow for cutter tests
+      - name: Python deps for cutter tests
         shell: powershell
         run: |
-          & "${{ steps.py.outputs.python-path }}" -m pip install --disable-pip-version-check Pillow==12.3.0
+          & "${{ steps.py.outputs.python-path }}" -m pip install --disable-pip-version-check --only-binary=:all: pillow==13.0.0 numpy==2.5.5 rapidfuzz==4.0.1 onnxruntime==1.32.0 rapidocr-onnxruntime==1.2.3 opencv-python==5.1.0.95 pyclipper==1.4.0 shapely==2.2.0 PyYAML==6.0.5 six==1.17.0 protobuf==7.37.1 flatbuffers==26.12.11 packaging==26.4
       # 發版前必過 check.ps1；任何一項失敗就直接中止，不會建置或發布安裝檔。
       - name: check.ps1
         shell: powershell

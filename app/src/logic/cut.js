@@ -686,6 +686,107 @@
     return rt.available ? "download" : "unavailable";
   }
 
+  function cutRuntimeMeta(rt) {
+    const ver = rt?.version ? `v${rt.version}` : "新版";
+    const zip = rt?.zip_name || (rt?.version ? `cutter-runtime-${rt.version}.zip` : "剪輯元件 .zip");
+    const sizeText = Number.isFinite(rt?.size_mb) && rt.size_mb > 0 ? `約 ${rt.size_mb} MB` : "完整元件包";
+    return { ver, zip, sizeText };
+  }
+
+  function cutRuntimeConfirmText(rt, mode = "cut") {
+    const { ver, zip, sizeText } = cutRuntimeMeta(rt);
+    const hasOld = Boolean(rt?.has_old_version);
+    if (mode === "settings") {
+      return hasOld
+        ? `要下載並更新剪輯元件 ${ver}（${sizeText}，${zip}，完成後會自動清理舊版）嗎？`
+        : `要下載並安裝剪輯元件 ${ver}（${sizeText}，${zip}）嗎？`;
+    }
+    if (mode === "evening") {
+      return hasOld
+        ? `偵測到舊版剪輯元件，要先下載升級為 ${ver}（內含 Python、ffmpeg、OCR 與語音模型，${sizeText}，${zip}，只要一次；會自動取代舊版）。現在下載？`
+        : `這台第一次使用剪輯功能，要先下載剪輯元件 ${ver}（Python、ffmpeg、OCR 與語音模型，${sizeText}，${zip}，只要一次）。現在下載？`;
+    }
+    return hasOld
+      ? `偵測到舊版剪輯元件，要先下載升級為 ${ver}（內含 Python、ffmpeg、OCR 與語音模型，${sizeText}，${zip}，只要一次；裝在 App 自己的資料夾，不動系統）。現在下載？`
+      : `這台第一次用自動剪輯，要先下載剪輯元件 ${ver}（Python、ffmpeg、OCR 與語音模型，${sizeText}，${zip}，只要一次；裝在 App 自己的資料夾，不動系統）。現在下載？`;
+  }
+
+  function cutRuntimeUnavailableText(rt) {
+    const { ver, zip } = cutRuntimeMeta(rt);
+    return `⚠ 這台還沒有剪輯元件 ${ver}，目前版本尚未開放線上元件下載。請到「設定 → 剪輯 → 程式」從本機 ${zip} 離線安裝，或指定 Python 和 ffmpeg。`;
+  }
+
+  function cutRuntimeStatusView(rt) {
+    const { ver, zip, sizeText } = cutRuntimeMeta(rt);
+    const offlineHint = `新環境若無法連 GitHub 下載剪輯元件，可直接挑選預先保存的 ${zip}（${sizeText}）離線安裝。`;
+    if (!rt) {
+      return {
+        kind: "unknown",
+        badgeClass: "failed",
+        label: "讀取失敗",
+        detail: "讀不到剪輯元件狀態（預覽模式或後端未就緒）。",
+        canDownload: false,
+        downloadLabel: "下載／更新剪輯元件",
+        offlineHint,
+      };
+    }
+    if (!rt.needed) {
+      return {
+        kind: "custom",
+        badgeClass: "manual",
+        label: "改用自訂 Python",
+        detail: rt.installed
+          ? `目前「Python」欄位已指定自訂路徑，將直接使用自訂 Python（本機另有 ${ver}）。`
+          : "目前「Python」欄位已指定自訂路徑，不需使用下載的剪輯元件。",
+        canDownload: Boolean(rt.available),
+        downloadLabel: "下載／更新剪輯元件",
+        offlineHint,
+      };
+    }
+    if (rt.installed) {
+      return {
+        kind: "installed",
+        badgeClass: "passed",
+        label: `已安裝 ${ver}`,
+        detail: rt.dir ? `已安裝至 ${rt.dir}（含 Python、ffmpeg、OCR 與語音模型）。` : `已安裝剪輯元件 ${ver}。`,
+        canDownload: false,
+        downloadLabel: "已安裝最新元件",
+        offlineHint: `已安裝 ${ver}；如需移轉到其他電腦，可保存 ${zip}（${sizeText}）供離線安裝。`,
+      };
+    }
+    if (!rt.available) {
+      return {
+        kind: "unavailable",
+        badgeClass: rt.has_old_version ? "pending" : "failed",
+        label: rt.has_old_version ? `尚未安裝 ${ver}（可升級）` : `尚未安裝 ${ver}`,
+        detail: `目前版本尚未開放線上元件下載，請使用「從本機 .zip 離線安裝剪輯元件」安裝 ${zip}（${sizeText}）。`,
+        canDownload: false,
+        downloadLabel: "下載／更新剪輯元件",
+        offlineHint,
+      };
+    }
+    if (rt.has_old_version) {
+      return {
+        kind: "upgrade",
+        badgeClass: "pending",
+        label: `尚未安裝 ${ver}（可升級）`,
+        detail: `偵測到舊版剪輯元件，按「下載／更新剪輯元件」即可升級為 ${ver}（${sizeText}），完成後會自動清理舊版。`,
+        canDownload: true,
+        downloadLabel: "下載／更新剪輯元件",
+        offlineHint,
+      };
+    }
+    return {
+      kind: "missing",
+      badgeClass: "failed",
+      label: `尚未安裝 ${ver}`,
+      detail: `尚未安裝剪輯元件 ${ver}（${sizeText}），請按「下載／更新剪輯元件」或從本機 .zip 離線安裝。`,
+      canDownload: true,
+      downloadLabel: "下載／更新剪輯元件",
+      offlineHint,
+    };
+  }
+
   function cutCheckSummary(res) {
     const items = Array.isArray(res?.items) ? res.items : [];
     const line = (i) => `${i.name}：${i.detail}`;
@@ -760,6 +861,9 @@
     cutRequestState,
     cutWatchView,
     cutRuntimeStep,
+    cutRuntimeConfirmText,
+    cutRuntimeUnavailableText,
+    cutRuntimeStatusView,
     cutCheckSummary,
     cutRuntimeProgressText,
   };
