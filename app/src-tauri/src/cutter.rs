@@ -10,10 +10,8 @@ pub const RUNTIME_VERSION: &str = "2";
 const RUNTIME_URL: &str =
     "https://github.com/JohnnyShihHg/news-script-tool/releases/download/cutter-runtime-2/cutter-runtime-2.zip";
 /// 下載的壓縮檔一定要是這個 SHA-256（小寫 hex）。空字串＝這一版還沒有元件可下載。
-/// 本機 M1 試跑 `tools/cutter-runtime/build.ps1 -Version 2 -Out dist` 實測：
-/// 壓縮檔大小 178,358,846 bytes（170.10 MB），SHA-256 = `06b31f717e38e7a99f38d46027ed082ac96818978fc69270bcbec0fdc26f049e`。
-/// Stage-1 維持空字串；待 `cutter-runtime-2` GitHub Release 發布後，於 Stage-2 回填正式 Release 的 SHA-256。
-const RUNTIME_SHA256: &str = "";
+/// `cutter-runtime-2` GitHub Release 正式產物（178,358,846 bytes，170.10 MB）。
+const RUNTIME_SHA256: &str = "6d29b35c21356e0db688b43099cd1533173d85a75386f0cbc1c8b3f829c1ecda";
 /// 剪輯元件壓縮檔預估大小（MB），供前端顯示統一引用。
 pub const RUNTIME_SIZE_MB: u64 = 170;
 
