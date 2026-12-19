@@ -33,14 +33,19 @@
 
   /**
    * 比對後「已在文件但非本台寫入」的項目（供記 `[別台寫入]`，避免另一台先寫入後本機剪輯漏剪）：
-   * 須為輸出分類、已在文件、非跨日/預列/hold、且 `docInShow !== false`，並排除本台寫過或指紋相符者。
+   * 須為輸出分類、非跨日/預列/hold、且屬本節次寫入（無前綴 `alreadyInDoc` 且 `docInShow !== false`，
+   * 或本機暫停錯過無前綴階段、同事已加領稿代號如 `U`/`UP`/`kk` 使 `matchStatus === "removed"` 且 `docInShow === true`），
+   * 並排除本台寫過或指紋相符者。
    */
   function otherWrittenEntries(items, written, logged, slugOf, prints = new Set()) {
     const out = [];
     const seen = new Set();
     for (const i of items ?? []) {
       const slug = slugOf(i);
-      if (!slug || !i.alreadyInDoc || i.crossDay || i.prelisted || i.docInShow === false || !isOutputBucket(i.bucket)) continue;
+      const inDocThisShow = i.alreadyInDoc
+        ? i.docInShow !== false
+        : i.matchStatus === "removed" && i.docInShow === true;
+      if (!slug || !inDocThisShow || i.crossDay || i.prelisted || !isOutputBucket(i.bucket)) continue;
       if (i.inews?.hold) continue;
       const showKey = i.inews?.show ? `${i.inews.show}|${slug}` : slug;
       if (written.has(slug) || written.has(showKey) || logged.has(slug) || logged.has(showKey) || seen.has(showKey)) continue;

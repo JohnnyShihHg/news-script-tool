@@ -73,7 +73,8 @@ class Texts:
 
 def row_score(t: Texts, r: Row, cfg: dict) -> float:
     """How much this keyframe's text says it is this story: the bar, or (weaker) the top-left title."""
-    sc = bar_score(t.bars, r.text) if r.text else 0.0
+    cands = [s for s in (r.text, r.bar, r.bar2) if s]
+    sc = max((bar_score(t.bars, s) for s in cands), default=0.0)
     if t.tops and len(r.top) >= cfg["top_min_chars"]:
         top = bar_score(t.tops, r.top)
         if top >= cfg["top_match_min"]:
@@ -199,9 +200,10 @@ def cut_by_head(rec: Record, rows: list[Row], segs: list[Segment], tape: sources
             # First shot shorter than keyframe spacing: probe frame-by-frame after bar appears (up to lead_max).
             lead_span = max(20, min(int(cfg["lead_max"]), 60))
             offsets = tuple(float(k) for k in range(4, lead_span + 1, 8))
-            max_t = rows[-1].t if (early and rows) else float("inf")
+            max_t = min(hint_b, rows[-1].t) if (early and rows) else (hint_b if early else float("inf"))
             extra = [t + k for t in bar_starts(rows, texts, hint_a, hint_b, cfg) for k in offsets if t + k <= max_t]
-            found, m, why = _retry_head(work, found, m, why, hint_b + lead_span + 5.0, extra, "首幀在標題條出現後找到")
+            retry_hi = hint_b if early else hint_b + lead_span + 5.0
+            found, m, why = _retry_head(work, found, m, why, retry_hi, extra, "首幀在標題條出現後找到")
         if m is not None and cfg["head_repeat"]:
             lo = max(hint_a, m.t - max(cfg["head_cluster"], rec.tape_seconds - 5.0))
             rep = earlier_repeat(segs, m.t, lo, tape.head, tape.head2, work, cfg["ffmpeg"], cfg)
@@ -570,6 +572,66 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
             wide_starts, wide_pairs = try_lead(cfg["draft_lead_max"])
             if wide_pairs:
                 starts, pairs, wide = wide_starts, wide_pairs, True
+        relaxed_b1 = False
+        relaxed_b1_draft = False
+        if not pairs:
+            # Intro bar only (e.g. 東森深度報導): allow non-quiet cut near b1 disappearance into the package.
+            b1_runs = change_runs(
+                _changes(segs, b1 - 6.0, b1 + 4.0 + rec.tape_seconds + 4.0, work, ffmpeg), cfg
+            )
+            b1_starts = [
+                (last + cfg["start_after_change"], quiet)
+                for first, last, quiet in b1_runs
+                if b1 - 4.0 <= last <= b1 + 4.0
+            ]
+            b1_starts = [(s, q) for s, q in b1_starts if not others_bar_after(rows, s, texts, others, cfg)]
+            edge_ok = [
+                (s, q)
+                for s, q in b1_starts
+                if edge_change(rows, s, cfg) is None or edge_change(rows, s, cfg) >= cfg["edge_change_min"]
+            ]
+            if edge_ok:
+                b1_starts = edge_ok
+            b1_ends = [first - cfg["end_before_change"] for first, _, _ in b1_runs]
+
+            def _pair_b1(agree: float) -> list[tuple[float, float, float, bool]]:
+                out = []
+                for tail in cfg["tail_seconds"]:
+                    length = rec.tape_seconds - tail
+                    for s, quiet in b1_starts:
+                        want = s + length
+                        near = [e for e in b1_ends if abs(e - want) <= agree]
+                        if not near:
+                            near = [
+                                t - END_BEFORE_DISSOLVE
+                                for t, _ in scene_peaks(
+                                    segs,
+                                    want - agree - 0.2,
+                                    want + agree + 0.2,
+                                    "crop=1920:96:0:867",
+                                    cfg["bar_peak"],
+                                    work,
+                                    ffmpeg,
+                                )
+                                if abs(t - END_BEFORE_DISSOLVE - want) <= agree
+                            ]
+                        if near:
+                            e = min(near, key=lambda e: abs(e - want))
+                            out.append((tail, s, e, quiet))
+                    if out:
+                        break
+                return out
+
+            b1_pairs = _pair_b1(cfg["end_agree"])
+            if not b1_pairs and max(cfg["end_agree"], 2.5) > cfg["end_agree"]:
+                b1_pairs = _pair_b1(max(cfg["end_agree"], 2.5))
+                if b1_pairs:
+                    relaxed_b1_draft = True
+            if b1_pairs:
+                starts, pairs = b1_starts, b1_pairs
+                relaxed_b1 = True
+            elif b1_starts:
+                starts = b1_starts
     if starts:
         rec.guess = starts[0][0]
     if not starts:
@@ -592,6 +654,18 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
         return
     tail, start, pic_end, quiet = min(pairs, key=lambda p: (not p[3], p[1]))
     end = start + rec.tape_seconds - tail if cfg["end_from"] == "tape" else pic_end
+    if not rec.tape_file and cfg["end_from"] == "tape" and pic_end < end:
+        after_rows = sorted((r for r in rows if pic_end < r.t <= pic_end + 3.0), key=lambda r: r.t)
+        if (
+            after_rows
+            and not any(_still_mine_after(r, texts, cfg) for r in after_rows)
+            and (_is_blank_bar(after_rows[0], texts, cfg) or _other_row(after_rows[0], texts, cfg))
+        ):
+            tape_end = end
+            end = pic_end
+            rec.notes.append(
+                f"無 2B 採 iNEWS 帶長，{format_clock(pic_end)[:8]} 後已切回棚／換則，結尾改採畫面切換點（比帶長少 {tape_end - pic_end:.1f} 秒）"
+            )
     rec.picture_end = round(pic_end, 3)
     if tail != cfg["tail_seconds"][0]:
         rec.notes.append(f"帶子尾端安全秒用 {tail:g} 秒才對得上")
@@ -600,7 +674,12 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
     if wide:
         rec.notes.append(f"主播導言超過 {cfg['lead_max']:g} 秒，放寬到 {cfg['draft_lead_max']:g} 秒才找到起點")
         rec.check = DRAFT
-    inside = sum(start - cfg["lead_max"] <= r.t <= end + 2 for r in chain) / len(chain)
+    if relaxed_b1:
+        rec.notes.append(f"標題條結束後放寬靜止限制，從 {format_clock(start)[:8]} 切入正片")
+        if relaxed_b1_draft:
+            rec.check = DRAFT
+    lead_win = cfg["draft_lead_max"] if wide else (max(cfg["lead_max"], (b1 - b0) + 10.0) if relaxed_b1 else cfg["lead_max"])
+    inside = sum(start - lead_win <= r.t <= end + 2 for r in chain) / len(chain)
     key = round(start)
     if inside < 0.8:
         rec.reason = "標題條大多在剪輯範圍外，可能對錯段落"
@@ -618,12 +697,101 @@ def cut_points(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, 
 WEATHER_RE = re.compile(r"\d+\D{0,2}/\D{0,2}\d+")   # rotating temperature box in the bar row
 
 
-def _other_row(r: Row, texts: Texts, cfg: dict) -> bool:
+def _same_live_credit(r: Row, credit_samples: tuple[str, ...] | list[str]) -> bool:
+    """True when r.credit closely matches a reporter credit already seen in this live link."""
+    cred = r.credit.strip()
+    if not credit_samples or not cred:
+        return False
+    return any(SequenceMatcher(None, s, cred).ratio() >= 0.55 for s in credit_samples)
+
+
+def _other_row(
+    r: Row, texts: Texts, cfg: dict, *, credit_samples: tuple[str, ...] | list[str] = ()
+) -> bool:
     """This keyframe's bar is clearly some other story's (not this one's, not the temperature box)."""
+    if _same_live_credit(r, credit_samples):
+        return False
     t = WEATHER_RE.sub("", r.text)
     cjk = sum("一" <= c <= "鿿" for c in t)
     return (len(t) >= cfg["others_min_chars"] and cjk >= 0.6 * len(t)
             and row_score(texts, r, cfg) < cfg["match_min"])
+
+
+def _is_blank_bar(r: Row, texts: Texts, cfg: dict) -> bool:
+    """True when this keyframe has no headline bar, no location tag, no credit, and no other-story bar."""
+    return (
+        not r.has_bar
+        and not r.blue_tag
+        and not r.credit
+        and row_score(texts, r, cfg) < cfg["match_min"]
+        and all(len(WEATHER_RE.sub("", s)) < cfg["others_min_chars"] for s in (r.bar, r.bar2))
+    )
+
+
+def _still_mine_after(r: Row, texts: Texts, cfg: dict) -> bool:
+    """True when r after pic_end still shows signs of belonging to this story."""
+    return (
+        "報導" in (r.bar + r.bar2 + r.credit)
+        or row_score(texts, r, cfg) >= cfg["match_min"]
+        or (r.blue_tag and not _other_row(r, texts, cfg))
+        or (bool(r.credit) and any(w in r.credit for w in cfg["credit_words"]) and not _other_row(r, texts, cfg))
+    )
+
+
+def shorten_cut_short_tail(
+    rec: Record,
+    rows: list[Row],
+    segs: list[Segment],
+    texts: Texts,
+    cfg: dict,
+) -> bool:
+    """Shorten a 2B clip whose tail check failed because broadcast cut back to studio early."""
+    if not rec.tape_file or rec.check != "對不上" or rec.start is None or rec.end is None:
+        return False
+    mid = sorted((r for r in rows if rec.start + cfg["length_min"] < r.t < rec.end), key=lambda r: r.t)
+    first_other: Row | None = None
+    for i in range(len(mid) - 1):
+        if (
+            _other_row(mid[i], texts, cfg)
+            and _other_row(mid[i + 1], texts, cfg)
+            and SequenceMatcher(None, mid[i].text, mid[i + 1].text).ratio() >= 0.6
+        ):
+            first_other = mid[i]
+            break
+    if first_other is None:
+        return False
+    mine_rows = [r for r in rows if rec.start <= r.t < first_other.t and row_score(texts, r, cfg) >= cfg["match_min"]]
+    if not mine_rows:
+        return False
+    prev_mine = max(mine_rows, key=lambda r: r.t)
+    hi_candidates = sorted(
+        (
+            r for r in rows
+            if prev_mine.t < r.t <= first_other.t
+            and (_is_blank_bar(r, texts, cfg) or _other_row(r, texts, cfg))
+        ),
+        key=lambda r: r.t,
+    )
+    hi_row = hi_candidates[0] if hi_candidates else first_other
+    hi = hi_row.t
+    lo = max(rec.start, prev_mine.t - 1.6)
+    with tempfile.TemporaryDirectory(prefix="autocut_") as td:
+        cuts = _transitions(segs, lo, hi + 0.1, Path(td), cfg)
+    if cuts:
+        before_hi = [c for c in cuts if c[0] <= hi]
+        pool = before_hi or cuts
+        big = [c for c in pool if c[2] >= cfg["live_cut_big"]]
+        new_end = (big or pool)[-1][0]
+    else:
+        new_end = min(hi, prev_mine.t + 1.0)
+    if not (new_end < rec.end - 1.0 and cfg["length_min"] <= new_end - rec.start <= cfg["length_max"]):
+        return False
+    rec.end = round(new_end, 3)
+    rec.end_clock = format_clock(rec.end)
+    rec.notes.append(
+        f"實播提前切回棚（{format_clock(first_other.t)[:8]} 出現他則標題條），結尾提前收至 {format_clock(rec.end)[:8]}，請確認"
+    )
+    return True
 
 
 def cut_bs(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, hint_a: float, hint_b: float,
@@ -706,14 +874,33 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
     first, last = chain[0], chain[-1]
     rec.guess = first.t
     rec.score = round(max(row_score(texts, r, cfg) for r in chain), 2)
+    credit_samples = [
+        r.credit.strip()
+        for r in rows
+        if first.t <= r.t <= last.t
+        and len(r.credit.strip()) >= 4
+        and any(w in r.credit for w in cfg["live_credit_words"])
+    ]
+    orig_last_t = last.t
+    if credit_samples:
+        for r in sorted((r for r in rows if r.t > orig_last_t), key=lambda r: r.t):
+            if r.t > last.t + cfg["live_tail_search"]:
+                break
+            if _same_live_credit(r, credit_samples):
+                last = r
+            elif _is_blank_bar(r, texts, cfg) or _other_row(r, texts, cfg, credit_samples=credit_samples):
+                break
+        if last.t > orig_last_t:
+            rec.notes.append(f"連線記者署名延續至 {format_clock(last.t)[:8]}")
     # End: first other story's bar or genuinely empty bar row (ignore yellow bar misreads/weather box).
     after = [r for r in rows if last.t < r.t <= last.t + cfg["live_tail_search"]
-             and (_other_row(r, texts, cfg)
+             and not _same_live_credit(r, credit_samples)
+             and (_other_row(r, texts, cfg, credit_samples=credit_samples)
                   or (not r.has_bar and not r.credit and row_score(texts, r, cfg) < cfg["match_min"]
                       and all(len(WEATHER_RE.sub("", s)) < cfg["others_min_chars"] for s in (r.bar, r.bar2))))]
     hi = after[0].t if after else last.t + 3.0
     if early:
-        nxt = next((r for r in after if _other_row(r, texts, cfg)), None)
+        nxt = next((r for r in after if _other_row(r, texts, cfg, credit_samples=credit_samples)), None)
         by_other = (
             nxt is not None
             and bool(rows)
@@ -750,7 +937,7 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
             else:
                 lookback = cfg.get("live_dual_lookback", 60.0)
                 o_before = [r.t for r in rows if first.t - lookback <= r.t < first.t and _other_row(r, texts, cfg)]
-                o_after = [r.t for r in rows if first.t < r.t and _other_row(r, texts, cfg)]
+                o_after = [r.t for r in rows if first.t < r.t and _other_row(r, texts, cfg, credit_samples=credit_samples)]
                 lead_lo = max(first.t - lookback, max(o_before) if o_before else -1e9)
                 lim = min([first.t + 60.0] + o_after)
                 lead = [r for r in rows if lead_lo < r.t <= lim and (r.credit.startswith("BR") or r.dual)]

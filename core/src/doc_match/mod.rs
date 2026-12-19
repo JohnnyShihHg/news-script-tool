@@ -52,7 +52,8 @@ pub struct MatchResult {
     pub matched_line: Option<String>,
     /// Match came from the previous day's section (same slug and title): re-run, not new.
     pub cross_day: bool,
-    /// `status == InDoc` 且命中行確實屬於「本節次」寫入紀錄（非前節遺留或未到點的 `(抓18)`），防 `[別台寫入]` 誤送剪輯。
+    /// 命中行確實屬於「本節次」寫入紀錄（`InDoc` 或同事已加領稿代號如 `U`/`UP`/`kk` 的 `Removed`，
+    /// 非前節遺留、非未到點 `(抓18)`、非不上網標記），供 `[別台寫入]` 通知剪輯且防誤送舊稿。
     pub same_show_in_doc: bool,
 }
 
@@ -148,6 +149,16 @@ pub(super) fn refresh_marker_minute(prefix: &str) -> Option<i64> {
 /// 工具寫在電連類 slug 前面的 `(TEL)` 不算「已處理前綴」，以免下一輪誤判成已剔除（晚報照舊算括號標記）。
 pub(super) fn strip_tel_marker(prefix: &str) -> String {
     TEL_MARKER_RE.replace_all(prefix, "").trim().to_string()
+}
+
+/// 同事領稿／上傳的純英數短代號（如 `U`、`UP`、`kk`、`k`、`YH`、`00`），不含括號、連字號、中文字或剔除字（`X`/`XX`/`NO`/`NG`）。
+/// 用於本機暫停錯過無前綴階段時，仍能辨識本節次已被別台寫入並領稿的稿件以補記 `[別台寫入]`。
+pub(super) fn is_claim_prefix(prefix: &str) -> bool {
+    let s = prefix.trim();
+    if !(1..=4).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    !matches!(s.to_ascii_lowercase().as_str(), "x" | "xx" | "no" | "ng" | "del" | "skip")
 }
 
 /// `HH:MM:SS` → 秒。

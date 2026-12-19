@@ -1,7 +1,7 @@
 use super::sections::{is_prelisted, normalize_title, show_divider_key, DaySections};
 use super::{
-    broadcast_minute, clock_secs, is_refresh_prefix, refresh_marker_minute, strip_tel_marker,
-    MatchResult, MatchStatus, ShowRange,
+    broadcast_minute, clock_secs, is_claim_prefix, is_refresh_prefix, refresh_marker_minute,
+    strip_tel_marker, MatchResult, MatchStatus, ShowRange,
 };
 use crate::text_fold::fold_whitespace;
 use once_cell::sync::Lazy;
@@ -188,7 +188,7 @@ fn line_status(line: &str, ctx: &LineCtx<'_>) -> Option<MatchResult> {
             _ => (MatchStatus::KeepRefresh, false),
         }
     } else {
-        (MatchStatus::Removed, false)
+        (MatchStatus::Removed, is_claim_prefix(prefix) && time_in_show(line_time.as_deref()))
     };
     Some(MatchResult { status, matched_line: Some(line.trim().to_string()), cross_day: false, same_show_in_doc })
 }

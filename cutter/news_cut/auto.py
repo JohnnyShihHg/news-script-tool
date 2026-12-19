@@ -18,7 +18,7 @@ from .cut_config import (CONFIG_VERSION, CUTTABLE, DEFAULTS, DONE, DRAFT, ENV_KE
 from .cutting import (EDGE_CELLS, WEATHER_RE, Texts, _changes, _other_row, _pick_bar_chain, _transitions,
                       bar_chains, bar_starts, bar_support, change_runs, check_tail, credit_spans,
                       cut_bs, cut_by_head, cut_live, cut_points, draft_points, edge_change,
-                      others_bar_after, row_score, skip_dissolve_head, title_rises)
+                      others_bar_after, row_score, shorten_cut_short_tail, skip_dissolve_head, title_rises)
 from .headmatch import choose, corr, decode, earlier_repeat, find_head, tail_head_places
 from .index import Index, Row, cache_path, index_segment
 from .recording import (DEFAULT_FFMPEG, DEFAULT_ROOT, Segment, archive_old_clip, covering, day_segments,
@@ -125,6 +125,18 @@ def _prepare_same_show_refresh(
     return f"{why}，重剪覆蓋舊版（原 {prev_rec.written[:8]}）"
 
 
+def _late_air_deadline(ev: sources.WriteEvent, show: str, midnight: datetime, cfg: dict) -> datetime:
+    """Deadline for a same-show delayed 2B story before finalizing NOCLIP."""
+    base_min = ev.when + timedelta(minutes=30)
+    show_t0 = show_start(show)
+    if show_t0 is not None:
+        show_grace = midnight + timedelta(seconds=show_t0 + 3600 + 600)
+        deadline = max(base_min, show_grace)
+    else:
+        deadline = base_min
+    return min(deadline, ev.when + timedelta(minutes=90))
+
+
 def _try_cut(rec: Record, log, fn) -> None:
     try:
         fn()
@@ -146,6 +158,18 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             for ev in reversed(sources.write_events(day - timedelta(days=1)))}
     for s in sources.renewed(day):
         prev.pop(s, None)
+    prev_state = load_state(root, day - timedelta(days=1))
+    if prev_state:
+        prev_statuses: dict[str, list[str]] = {}
+        for pk, pv in prev_state.items():
+            pslug = pv.get("slug") or pk
+            pstatus = pv.get("status", "")
+            prev_statuses.setdefault(pslug, []).append(pstatus)
+            if pk != pslug:
+                prev_statuses.setdefault(pk, []).append(pstatus)
+        for s, statuses in prev_statuses.items():
+            if statuses and all(st in (SKIP, NOCLIP) for st in statuses):
+                prev.pop(s, None)
     recs: dict[str, Record] = {}
     events = sources.write_events(day) + sources.extra_writes(day, root)
     if since:
@@ -178,6 +202,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     refreshes = sources.refresh_signals(day)
     last_key: dict[str, str] = {}
     quiet: dict[int, float] = {}
+    ev_of_rec: dict[int, sources.WriteEvent] = {}
     replace_old: dict[str, str] = {}
     prev_done: dict[str, dict] = {}
     for ev in events:
@@ -244,6 +269,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         if refresh_note:
             rec.notes.append(refresh_note)
         recs[key] = rec
+        ev_of_rec[id(rec)] = ev
         if ev.quiet_since is not None and ev.aired is None:
             quiet[id(rec)] = (ev.quiet_since - midnight).total_seconds()
         if ev.slug in xlist:
@@ -252,12 +278,6 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         if ev.slug in noted:
             rec.status, rec.reason = SKIP, "不上網：" + noted[ev.slug]
             continue
-        if ev.slug in prev:
-            if not cfg["prev_day_draft"]:
-                rec.status, rec.reason = SKIP, f"前一天 {prev[ev.slug]['written'][:5]} 已寫入過（重播）"
-                continue
-            rec.hold = True
-            rec.notes.append(f"前一天 {prev[ev.slug]['written'][:5]} 寫過、今天又抓新：只給草稿不出片，按「對」才出片")
         hint, air, used_air = _resolve_search_hint(ev, airs, midnight, cfg)
         r, notes = find_story(rundowns, ev.slug, day, hint)
         rec.notes += notes
@@ -299,6 +319,12 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 rec.notes.append(f"類型「{r.style or '空白'}」不是 SOT，但 slug 是「{bare[0]}」字頭，照 SOT 剪")
             else:
                 rec.notes.append(f"類型「{r.style or '空白'}」不是 SOT，但 slug 含「{matched_term}」，照剪輯流程處理")
+        if ev.slug in prev and not live and not matched_term:
+            if not cfg["prev_day_draft"]:
+                rec.status, rec.reason = SKIP, f"前一天 {prev[ev.slug]['written'][:5]} 已寫入過（重播）"
+                continue
+            rec.hold = True
+            rec.notes.append(f"前一天 {prev[ev.slug]['written'][:5]} 寫過、今天又抓新：只給草稿不出片，按「對」才出片")
         tp = sources.tape_for(tapes, ev.slug, ev.when) if not live else sources.Tape("", cfg["live_window_after"] - cfg["window_after"], ev.when)
         if tp is None:
             waited = now - ev.when
@@ -336,7 +362,9 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             continue
         before, after = ((cfg["manual_window_before"], cfg["manual_window_after"]) if ev.manual
                          else (cfg["window_before"], cfg["window_after"]))
-        a, b = hint - before, hint + after
+        written_sec = (ev.when - midnight).total_seconds()
+        hi_base = max(hint, written_sec)
+        a, b = hint - before, hi_base + after
         need_a, need_b = a - 80.0, b + tp.seconds + 10.0
         early = False
         if not recording_ready(segs, need_a, need_b, day, now, cfg["recording_settle_seconds"]):
@@ -356,19 +384,20 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 continue
         if ev.manual:
             rec.notes.append("手動寫入，寫入時間不是播出時間，搜尋範圍放大")
-        plan.append((rec, texts, a, b, need_a, need_b, hint, None if live else tp, early))
+        plan.append((rec, texts, a, b, need_a, need_b, hint, hi_base, None if live else tp, early))
 
     active_recs = {id(v) for v in recs.values()}
     plan = [p for p in plan if id(p[0]) in active_recs]
     if plan:
         # Never index an in-progress segment file (unreadable moov atom fails the round).
-        need = {s.path: s for _, _, _, _, na, nb, _, _, _ in plan for s in covering(segs, na, nb)
+        need = {s.path: s for _, _, _, _, na, nb, _, _, _, _ in plan for s in covering(segs, na, nb)
                 if now >= midnight + timedelta(seconds=s.start + 600 + cfg["recording_settle_seconds"])}
         index.ensure(sorted(need.values(), key=lambda s: s.start))
     claimed: dict[int, str] = {v.package_t0: v.slug for v in recs.values()
                                if v.status in (DONE, CUTTABLE) and v.package_t0 is not None}
     jobs: list[tuple[Record, Path]] = []
-    for rec, texts, a, b, na, nb, hint, tp, early in plan:
+    for rec, texts, a, b, na, nb, hint, hi_base, tp, early in plan:
+        ev = ev_of_rec[id(rec)]
         core = slug_core(rec.slug)
         others = [ob for oh, os, ob in written_bars
                   if os != rec.slug and slug_core(os) != core and abs(oh - hint) <= cfg["others_window"]]
@@ -391,7 +420,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 continue
             rec.notes.append("提早剪：本則已確認播完，不等滿 15 分鐘" if tp is None
                              else "提早剪：帶子首幀已找到，錄影錄到播完就剪")
-        wide_b = hint + cfg["window_after_wide"]
+        wide_b = hi_base + cfg["window_after_wide"]
         if (rec.start is None and not early and tp is not None and wide_b > b
                 and not rec.reason.startswith("程式錯誤")):
             wide_nb = wide_b + tp.seconds + 10.0
@@ -428,6 +457,27 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                     rec.notes.append(f"寫入時間附近沒找到（{first_try}），往前放寬到{where}才找到")
                 if where.endswith("節開頭"):
                     back_a = lo
+        deadline_dt: datetime | None = None
+        deadline_ready = False
+        eligible = tp is not None and bool(rec.tape_file) and not ev.manual
+        if rec.start is None and not early and eligible and not rec.reason.startswith("程式錯誤"):
+            deadline_dt = _late_air_deadline(ev, rec.show, midnight, cfg)
+            deadline_sec = (deadline_dt - midnight).total_seconds()
+            full_deadline_nb = deadline_sec + tp.seconds + 10.0
+            deadline_ready = recording_ready(segs, na, full_deadline_nb, day, now, cfg["recording_settle_seconds"])
+            ru = ready_until(segs, na, day, now, cfg["recording_settle_seconds"])
+            avail_b = deadline_sec if deadline_ready else (min(deadline_sec, ru - tp.seconds - 10.0) if ru is not None else b)
+            if avail_b > wide_b + 10.0:
+                index.ensure([s for s in covering(segs, wide_b - 30.0, avail_b + tp.seconds + 10.0)
+                              if now >= midnight + timedelta(seconds=s.start + 600 + cfg["recording_settle_seconds"])])
+                rec.reason, rec.notes, rec.guess, rec.picture_end, rec.check = "", list(kept), None, None, ""
+                _try_cut(rec, log, lambda: cut_points(
+                    rec,
+                    index.rows_between(segs, max(na, wide_b - 110.0), avail_b + tp.seconds + 10.0),
+                    segs, texts, others, max(a, wide_b - 30.0), avail_b, claimed, cfg, tp,
+                ))
+                if rec.start is not None:
+                    rec.notes.append(f"寫入後 {cfg['window_after_wide']:g} 秒內沒找到，延後到 {format_clock(rec.start)[:8]} 播出才找到")
         blind_credit_tail_checked = False
         if rec.start is None and cfg["draft"] and not rec.reason.startswith("程式錯誤"):
             span = None
@@ -504,6 +554,12 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 else:
                     draft_points(rec, hint, cfg, span)
         if rec.start is None:
+            if (eligible and rec.reason.startswith(NOT_SEEN) and not deadline_ready
+                    and deadline_dt is not None and now < deadline_dt + timedelta(minutes=20)
+                    and now <= midnight + timedelta(days=2)):
+                rec.status = WAIT
+                rec.reason = f"畫面上還找不到，同節次等待延後播出（最多等到 {deadline_dt:%H:%M}）"
+                continue
             rec.status = NOCLIP
             log(f"不出片 {rec.slug}：{rec.reason}")
             continue
@@ -519,6 +575,9 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             rec.start_clock = format_clock(rec.start)
         if tp is not None and rec.tape_file and not blind_credit_tail_checked:
             check_tail(rec, segs, tp, cfg)
+            if (rec.check == "對不上" and rec.start is not None and rec.end is not None
+                    and not drafted and rec.slug not in bs_slugs):
+                shorten_cut_short_tail(rec, index.rows_between(segs, rec.start, rec.end), segs, texts, cfg)
         if drafted and rec.check != "對上":
             rec.check = DRAFT
         if rec.hold:
@@ -534,9 +593,21 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     if cfg["render"]:
         reviews = load_reviews(root, day)
         for k, v in recs.items():
-            if v.hold and v.status == DONE and not v.output and v.start is not None and \
+            if v.hold and v.status == DONE and not v.output and v.start is not None and v.end is not None and \
                     (reviews.get(k) or {}).get("verdict") == "對":
                 jobs.append((v, root / f"{day:%m%d}" / (v.show or "未知節次") / (safe_name(v.title or v.slug) + ".mp4")))
+        for k, raw in on_file.items():
+            if k in recs:
+                continue
+            if only and raw.get("slug") not in only:
+                continue
+            if (reviews.get(k) or {}).get("verdict") != "對":
+                continue
+            v = Record(**raw)
+            if v.hold and v.status == DONE and not v.output and v.start is not None and v.end is not None:
+                if recording_ready(segs, v.start, v.end, day, now, cfg["recording_settle_seconds"]):
+                    recs[k] = v
+                    jobs.append((v, root / f"{day:%m%d}" / (v.show or "未知節次") / (safe_name(v.title or v.slug) + ".mp4")))
 
     key_of_rec = {id(v): k for k, v in recs.items()}
 
@@ -605,6 +676,60 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     save_state(root, day, kept)
     write_report(root, day, kept)
     return recs
+
+
+def render_confirmed_holds(
+    root: Path,
+    day: date,
+    st: dict[str, dict],
+    reviews: dict[str, dict],
+    cfg: dict,
+    log,
+    now: datetime,
+) -> bool:
+    """Render `hold=True` clips confirmed 「對」 after `process_day()` no longer re-evaluates them."""
+    if not cfg.get("render", True):
+        return False
+    targets: list[tuple[str, Record]] = []
+    for k, raw in st.items():
+        if (reviews.get(k) or {}).get("verdict") != "對":
+            continue
+        rec = Record(**raw)
+        if rec.hold and rec.status == DONE and not rec.output and rec.start is not None and rec.end is not None:
+            targets.append((k, rec))
+    if not targets:
+        return False
+    segs = day_segments(day, cfg["recording_root"])
+    changed = False
+    for k, rec in targets:
+        if not recording_ready(segs, rec.start, rec.end, day, now, cfg["recording_settle_seconds"]):
+            continue
+        out = root / f"{day:%m%d}" / (rec.show or "未知節次") / (safe_name(rec.title or rec.slug) + ".mp4")
+        tmp_out = out.with_name(out.stem + ".new.mp4")
+        try:
+            render(segs, rec.start, rec.end, cfg["bar_png"], tmp_out, cfg["ffmpeg"])
+            if out.exists():
+                moved = _archive_old_clip(root, day, out)
+                if moved is not None:
+                    rec.notes.append(f"舊版已移至 舊版\\{moved.name}")
+            os.replace(tmp_out, out)
+            rec.output = str(out)
+            rec.finished = f"{now:%Y-%m-%d %H:%M:%S}"
+            rec.notes.append("草稿人工確認「對」，補出片")
+            log(f"草稿人工確認「對」，補出片 {rec.slug} {rec.start_clock}-{rec.end_clock} → {out}")
+        except Exception as e:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+            rec.status = NOCLIP
+            rec.reason = f"輸出失敗：{e}"
+            rec.finished = f"{now:%Y-%m-%d %H:%M:%S}"
+            log(f"補出片失敗 {rec.slug}\n{traceback.format_exc()}")
+        st[k] = asdict(rec)
+        changed = True
+    return changed
 
 
 _RENAME_WARNED: set[str] = set()

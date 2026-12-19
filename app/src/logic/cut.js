@@ -310,9 +310,15 @@
     return (neg ? "前一天 " : "") + (withMs ? `${text}.${p(ms % 1000, 3)}` : text);
   }
 
+  const CUT_PREVIEW_MAX_SECONDS = 1200;
+
   function cutView(baseIn, baseOut, extra = 0) {
-    const len = (baseOut - baseIn + 1) * CUT_FRAME;
-    const pad = Math.round((Math.max(8, len * 0.25) + 30 * extra) / CUT_FRAME);
+    const lenFrames = baseOut - baseIn + 1;
+    const len = lenFrames * CUT_FRAME;
+    const rawPad = Math.round((Math.max(8, len * 0.25) + 30 * extra) / CUT_FRAME);
+    const maxTotalFrames = Math.floor(CUT_PREVIEW_MAX_SECONDS / CUT_FRAME);
+    const maxPad = Math.max(0, Math.floor((maxTotalFrames - lenFrames) / 2));
+    const pad = Math.min(rawPad, maxPad);
     return { a: baseIn - pad, b: baseOut + pad };
   }
 
@@ -328,7 +334,11 @@
   function cutEditForRecord(rec) {
     const edit = cutEditFor(rec);
     if (edit || !rec || rec.status !== "不出片") return edit;
-    const t = Number.isFinite(rec.guess) ? rec.guess : cutAiredAt(rec);
+    if (rec.guess !== undefined && rec.guess !== null) {
+      if (!Number.isFinite(rec.guess) || rec.guess < -7200) return null;
+      return cutEditMoveTo(null, rec.guess, rec.tape_seconds > 0 ? rec.tape_seconds : 90);
+    }
+    const t = cutAiredAt(rec);
     if (!(t >= 0)) return null;
     return cutEditMoveTo(null, t, rec.tape_seconds > 0 ? rec.tape_seconds : 90);
   }
@@ -348,12 +358,10 @@
     return h * 3600 + mi * 60 + se + (m[4] ? Number(`0.${m[4]}`) : 0);
   }
 
-  const CUT_PREVIEW_MAX_SECONDS = 1200;
-
   function cutCanWiden(edit) {
     if (!edit) return false;
     const next = cutView(edit.baseIn, edit.baseOut, (edit.extra ?? 0) + 1);
-    return (next.b - next.a + 1) * CUT_FRAME <= CUT_PREVIEW_MAX_SECONDS;
+    return (next.a < edit.view.a || next.b > edit.view.b) && (next.b - next.a + 1) * CUT_FRAME <= CUT_PREVIEW_MAX_SECONDS;
   }
 
   function cutWiden(edit) {
@@ -575,6 +583,16 @@
     return !!stopAtOut && !!edit && Number.isFinite(frame) && frame >= edit.outF;
   }
 
+  /** 重建 DOM（例如按「對」或輪詢更新）時，是否應把既有 ch04 預覽重新掛回 <video>。 */
+  function cutShouldReattachPreview({ player, pv, mediaSeq } = {}) {
+    return player === "preview" && Boolean(pv && pv.url && pv.token === mediaSeq);
+  }
+
+  /** ch04 預覽載入失敗後，點擊「ch04」按鈕是否應重新觸發載入。 */
+  function cutShouldRetryPreview({ pv, edit } = {}) {
+    return Boolean(pv && pv.error && edit);
+  }
+
   function cutPos(f, view) {
     return (f - view.a) / (view.b - view.a + 1);
   }
@@ -729,6 +747,8 @@
     cutGrabTarget,
     cutShouldStopAtOut,
     cutHitOutStop,
+    cutShouldReattachPreview,
+    cutShouldRetryPreview,
     cutPos,
     cutTicks,
     cutTimeOf,

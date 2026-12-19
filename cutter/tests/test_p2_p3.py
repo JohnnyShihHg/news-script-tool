@@ -1,0 +1,658 @@
+"""Unit tests for Milestone C (P0-3 wiring, P2-1 delayed airing, P3-3 confirmed holds, P3-4 prev_day_draft)."""
+from __future__ import annotations
+
+import contextlib
+import json
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from news_cut import auto, cutting, sources, watch
+from news_cut.index import Row
+from news_cut.recording import Segment
+from news_cut.rundown import RundownStory
+
+
+class _DummyIndex:
+    def __init__(self, rows: list[Row] | None = None):
+        self._rows = rows or []
+        self.ensured: list[list[Segment]] = []
+
+    def ensure(self, segs) -> None:
+        self.ensured.append(list(segs))
+
+    def rows_between(self, _segs, a: float, b: float) -> list[Row]:
+        return [r for r in self._rows if a <= r.t <= b]
+
+
+def _base_cfg(root: Path) -> dict:
+    cfg = dict(auto.DEFAULTS)
+    cfg.update({
+        "output_root": str(root),
+        "render": True,
+        "bar_png": "bar.png",
+        "ffmpeg": "ffmpeg",
+        "start_trim_frames": 0,
+        "collab_title_sync": False,
+        "window_back_to_show": False,
+        "deliver_root": "",
+    })
+    return cfg
+
+
+def _make_tape(name: str = "t1.mxf", seconds: float = 115.0, mod: datetime | None = None) -> sources.Tape:
+    return sources.Tape(
+        name,
+        seconds,
+        mod or datetime(2026, 12, 19, 13, 30, 0),
+        head_offset=0.5,
+        head=b"\x01" * 16,
+        head2=b"\x02" * 16,
+        tail_offset=seconds - 5.0,
+        tail=b"\x03" * 16,
+        tail2=b"\x04" * 16,
+    )
+
+
+class P03AutoWiringTests(unittest.TestCase):
+    def test_process_day_calls_shorten_cut_short_tail_and_keeps_unconfirmed_folder(self) -> None:
+        day = date(2026, 12, 19)
+        slug = "合成提前切斷1400"
+        title = "合成提前切斷標題"
+        story = RundownStory(slug=slug, style="SOT", tape_seconds=110, bars=[title], show="1400")
+        ev = sources.WriteEvent(datetime(2026, 12, 19, 14, 10, 0), slug, False)
+        tp = _make_tape(seconds=115.0)
+        segs = [Segment(Path("seg1400.mp4"), 14 * 3600)]
+        rows = [
+            Row(t=14 * 3600 + 600.0, bar=title, blue_tag=True, left_tag=False, has_bar=True, dual=False),
+            Row(t=14 * 3600 + 650.0, bar=title, blue_tag=True, left_tag=False, has_bar=True, dual=False),
+            Row(t=14 * 3600 + 652.0, bar="", blue_tag=False, left_tag=False, has_bar=False, dual=False),
+            Row(t=14 * 3600 + 654.0, bar="他則合成標題甲乙丙丁戊己庚", blue_tag=False, left_tag=False, has_bar=True, dual=False),
+            Row(t=14 * 3600 + 655.5, bar="他則合成標題甲乙丙丁戊己庚", blue_tag=False, left_tag=False, has_bar=True, dual=False),
+        ]
+
+        def fake_cut_points(rec, *_a, **_kw):
+            rec.start = 14 * 3600 + 600.0
+            rec.end = 14 * 3600 + 710.0
+            rec.start_clock = auto.format_clock(rec.start)
+            rec.end_clock = auto.format_clock(rec.end)
+            rec.score = 1.0
+
+        def fake_check_tail(rec, *_a, **_kw):
+            rec.check = "對不上"
+            rec.notes.append("片尾幀對不上")
+
+        def fake_render(_segs, _s, _e, _bar, out_path, _ff):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"MP4")
+            return out_path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            idx = _DummyIndex(rows)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sources, "write_events", side_effect=lambda d: [ev] if d == day else []))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value={slug: [tp]}))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={slug: ("", title)}))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 19, 13, 55, 0), "1400")]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value={day: {"1400": [story]}}))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=segs))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", return_value=True))
+                stack.enter_context(mock.patch.object(auto, "cut_points", side_effect=fake_cut_points))
+                stack.enter_context(mock.patch.object(auto, "skip_dissolve_head"))
+                stack.enter_context(mock.patch.object(auto, "check_tail", side_effect=fake_check_tail))
+                stack.enter_context(mock.patch.object(cutting, "_transitions", return_value=[(14 * 3600 + 651.2, 14 * 3600 + 651.3, 40.0)]))
+                stack.enter_context(mock.patch.object(auto, "render", side_effect=fake_render))
+                recs = auto.process_day(day, cfg, idx, lambda _m: None, datetime(2026, 12, 19, 14, 30, 0))
+
+            rec = recs[slug]
+            self.assertEqual(rec.status, auto.DONE)
+            self.assertEqual(rec.check, "對不上")
+            self.assertAlmostEqual(rec.end, 14 * 3600 + 651.2, places=3)
+            self.assertIn("待確認", rec.output)
+            self.assertTrue(any("實播提前切回棚" in n for n in rec.notes))
+
+    def test_process_day_skips_shorten_cut_short_tail_for_draft_and_no_2b(self) -> None:
+        day = date(2026, 12, 19)
+        slug_draft = "合成草稿不縮1400"
+        story = RundownStory(slug=slug_draft, style="SOT", tape_seconds=110, bars=["合成草稿標題"], show="1400")
+        ev = sources.WriteEvent(datetime(2026, 12, 19, 14, 10, 0), slug_draft, False)
+        tp = _make_tape(seconds=115.0)
+        segs = [Segment(Path("seg1400.mp4"), 14 * 3600)]
+
+        def fake_cut_points(rec, *_a, **_kw):
+            rec.guess = 14 * 3600 + 600.0
+            rec.reason = "找不到切點"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            cfg["render"] = False
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sources, "write_events", side_effect=lambda d: [ev] if d == day else []))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value={slug_draft: [tp]}))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={slug_draft: ("", "合成草稿標題")}))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 19, 13, 55, 0), "1400")]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value={day: {"1400": [story]}}))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=segs))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", return_value=True))
+                stack.enter_context(mock.patch.object(auto, "cut_points", side_effect=fake_cut_points))
+                stack.enter_context(mock.patch.object(auto, "credit_spans", return_value=[]))
+                stack.enter_context(mock.patch.object(auto, "check_tail", side_effect=lambda rec, *_a: setattr(rec, "check", "對不上")))
+                shorten_mock = stack.enter_context(mock.patch.object(auto, "shorten_cut_short_tail"))
+                recs = auto.process_day(day, cfg, _DummyIndex(), lambda _m: None, datetime(2026, 12, 19, 14, 30, 0))
+
+            self.assertEqual(recs[slug_draft].check, auto.DRAFT)
+            shorten_mock.assert_not_called()
+
+
+class P21DelayedAiringTests(unittest.TestCase):
+    def test_late_air_deadline_rules(self) -> None:
+        day = date(2026, 12, 19)
+        midnight = datetime.combine(day, datetime.min.time())
+        cfg = dict(auto.DEFAULTS)
+
+        # Normal show: max(ev + 30m, show_end + 10m)
+        ev1 = sources.WriteEvent(datetime(2026, 12, 19, 14, 20, 0), "合成甲1400", False)
+        self.assertEqual(auto._late_air_deadline(ev1, "1400", midnight, cfg), datetime(2026, 12, 19, 15, 10, 0))
+
+        # Write near end of show: ev + 30m wins over show + 70m
+        ev2 = sources.WriteEvent(datetime(2026, 12, 19, 14, 55, 0), "合成乙1400", False)
+        self.assertEqual(auto._late_air_deadline(ev2, "1400", midnight, cfg), datetime(2026, 12, 19, 15, 25, 0))
+
+        # Anomalous future show code: capped at ev + 90m
+        ev3 = sources.WriteEvent(datetime(2026, 12, 19, 14, 5, 0), "合成丙1600", False)
+        self.assertEqual(auto._late_air_deadline(ev3, "1600", midnight, cfg), datetime(2026, 12, 19, 15, 35, 0))
+
+        # 2400 post-midnight show
+        ev4 = sources.WriteEvent(datetime(2026, 12, 20, 0, 5, 0), "合成丁2400", False)
+        self.assertEqual(auto._late_air_deadline(ev4, "2400", midnight, cfg), datetime(2026, 12, 20, 1, 10, 0))
+
+    def test_used_air_never_shrinks_forward_window_b_or_wide_b(self) -> None:
+        day = date(2026, 12, 19)
+        slug = "合成晚寫展延1400"
+        title = "合成晚寫展延標題"
+        story = RundownStory(slug=slug, style="SOT", tape_seconds=60, bars=[title], show="1400")
+        ev = sources.WriteEvent(
+            datetime(2026, 12, 19, 14, 30, 0),
+            slug,
+            False,
+            aired=datetime(2026, 12, 19, 14, 15, 0),
+        )
+        tp = _make_tape(seconds=65.0)
+        segs = [Segment(Path("s1.mp4"), 14 * 3600)]
+        bounds: list[tuple[float, float]] = []
+
+        def fake_cut_points(rec, _rows, _segs, _texts, _others, a, b, *_rest):
+            bounds.append((a, b))
+            rec.reason = "寫入時間附近的 ch04 畫面找不到這則的標題條"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            cfg["render"] = False
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sources, "write_events", side_effect=lambda d: [ev] if d == day else []))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value={slug: [tp]}))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={slug: ("", title)}))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 19, 13, 55, 0), "1400")]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value={day: {"1400": [story]}}))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=segs))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", return_value=True))
+                stack.enter_context(mock.patch.object(auto, "cut_points", side_effect=fake_cut_points))
+                stack.enter_context(mock.patch.object(auto, "credit_spans", return_value=[]))
+                auto.process_day(day, cfg, _DummyIndex(), lambda _m: None, datetime(2026, 12, 19, 16, 0, 0))
+
+        written_sec = 14 * 3600 + 30 * 60
+        aired_hint = 14 * 3600 + 16 * 60
+        self.assertGreaterEqual(len(bounds), 2)
+        self.assertAlmostEqual(bounds[0][0], aired_hint - cfg["window_before"])
+        self.assertAlmostEqual(bounds[0][1], written_sec + cfg["window_after"])
+        self.assertAlmostEqual(bounds[1][1], written_sec + cfg["window_after_wide"])
+
+    def test_2b_delayed_airing_waits_then_cuts_or_closes_noclip_after_deadline(self) -> None:
+        day = date(2026, 12, 19)
+        midnight = datetime.combine(day, datetime.min.time())
+        slug = "合成延後播出1400"
+        title = "合成延後播出標題"
+        story = RundownStory(slug=slug, style="SOT", tape_seconds=60, bars=[title], show="1400")
+        ev = sources.WriteEvent(datetime(2026, 12, 19, 14, 20, 0), slug, False)
+        tp = _make_tape(seconds=65.0)
+        # 10-minute ch04 segments covering 14:10 .. 15:20
+        segs = [Segment(Path(f"seg_{h}_{m}.mp4"), h * 3600 + m * 60)
+                for h, m in [(14, 10), (14, 20), (14, 30), (14, 40), (14, 50), (15, 0), (15, 10)]]
+
+        def fake_recording_ready(_segs, na, nb, _day, now, settle):
+            # Settled segments cover up to floor_10m(now - settle)
+            avail = max(s.start + 600 for s in segs if now >= midnight + timedelta(seconds=s.start + 600 + settle))
+            return na >= 14 * 3600 + 600 and nb <= avail
+
+        def fake_ready_until(_segs, _na, _day, now, settle):
+            settled = [s.start + 600 for s in segs if now >= midnight + timedelta(seconds=s.start + 600 + settle)]
+            return float(max(settled)) if settled else None
+
+        delayed_air_t = 14 * 3600 + 44 * 60 + 10.0
+
+        def run_round(root: Path, now: datetime, hit_at_delayed: bool):
+            cfg = _base_cfg(root)
+            rendered: list[Path] = []
+
+            def fake_cut_points(rec, _rows, _segs, _texts, _others, a, b, *_rest):
+                if hit_at_delayed and a <= delayed_air_t <= b:
+                    rec.start = delayed_air_t
+                    rec.end = delayed_air_t + 60.0
+                    rec.start_clock = auto.format_clock(rec.start)
+                    rec.end_clock = auto.format_clock(rec.end)
+                    rec.score = 1.0
+                    return
+                rec.reason = "寫入時間附近的 ch04 畫面找不到這則的標題條"
+
+            def fake_render(_segs, _s, _e, _bar, out_path, _ff):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"MP4")
+                rendered.append(out_path)
+                return out_path
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sources, "write_events", side_effect=lambda d: [ev] if d == day else []))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value={slug: [tp]}))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={slug: ("", title)}))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 19, 13, 55, 0), "1400")]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value={day: {"1400": [story]}}))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=segs))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", side_effect=fake_recording_ready))
+                stack.enter_context(mock.patch.object(auto, "ready_until", side_effect=fake_ready_until))
+                stack.enter_context(mock.patch.object(auto, "cut_points", side_effect=fake_cut_points))
+                stack.enter_context(mock.patch.object(auto, "credit_spans", return_value=[]))
+                stack.enter_context(mock.patch.object(auto, "skip_dissolve_head"))
+                stack.enter_context(mock.patch.object(auto, "check_tail", side_effect=lambda rec, *_a: setattr(rec, "check", "對上")))
+                stack.enter_context(mock.patch.object(auto, "render", side_effect=fake_render))
+                return auto.process_day(day, cfg, _DummyIndex(), lambda _m: None, now), rendered
+
+        # Scenario A: Round 1 at 14:35 (segments settled to 14:30) -> WAIT; Round 2 at 14:52 (settled to 14:50) -> cuts!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            recs1, ren1 = run_round(root, datetime(2026, 12, 19, 14, 35, 0), hit_at_delayed=False)
+            self.assertEqual(ren1, [])
+            self.assertEqual(recs1[slug].status, auto.WAIT)
+            self.assertIn("15:10", recs1[slug].reason)
+
+            recs2, ren2 = run_round(root, datetime(2026, 12, 19, 14, 52, 0), hit_at_delayed=True)
+            self.assertEqual(len(ren2), 1)
+            self.assertEqual(recs2[slug].status, auto.DONE)
+            self.assertAlmostEqual(recs2[slug].start, delayed_air_t, places=3)
+            self.assertTrue(any("延後到 14:44:10 播出才找到" in n for n in recs2[slug].notes))
+
+        # Scenario B: Truly unaired -> once deadline_dt (15:10 + 65 + 10 = 15:11:15) settles at 15:21 -> NOCLIP
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            recs_wait, _ = run_round(root, datetime(2026, 12, 19, 14, 35, 0), hit_at_delayed=False)
+            self.assertEqual(recs_wait[slug].status, auto.WAIT)
+
+            recs_noclip, ren_noclip = run_round(root, datetime(2026, 12, 19, 15, 21, 0), hit_at_delayed=False)
+            self.assertEqual(ren_noclip, [])
+            self.assertEqual(recs_noclip[slug].status, auto.NOCLIP)
+            self.assertTrue(recs_noclip[slug].reason.startswith(auto.NOT_SEEN))
+
+        # Scenario C: Segments past deadline never arrive -> now >= deadline + 20m (15:31) still closes NOCLIP
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            segs[:] = segs[:4]  # stops at 14:50
+            recs_timeout, _ = run_round(root, datetime(2026, 12, 19, 15, 31, 0), hit_at_delayed=False)
+            self.assertEqual(recs_timeout[slug].status, auto.NOCLIP)
+            self.assertTrue(recs_timeout[slug].reason.startswith(auto.NOT_SEEN))
+
+
+class P33ConfirmedHoldRenderTests(unittest.TestCase):
+    def test_process_day_renders_on_file_hold_confirmed_even_past_since(self) -> None:
+        day = date(2026, 12, 19)
+        slug = "合成草稿確認1400"
+        title = "合成草稿確認標題"
+        held = auto.Record(
+            slug=slug,
+            written="14:10:00",
+            status=auto.DONE,
+            show="1400",
+            style="SOT",
+            title=title,
+            tape_file="t1.mxf",
+            tape_seconds=65.0,
+            start=14 * 3600 + 600.0,
+            end=14 * 3600 + 660.0,
+            start_clock="14:10:00.000",
+            end_clock="14:11:00.000",
+            hold=True,
+            output="",
+        )
+        rendered: list[Path] = []
+
+        def fake_render(_segs, _s, _e, _bar, out_path, _ff):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"HELD_MP4")
+            rendered.append(out_path)
+            return out_path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            auto.save_state(root, day, {slug: held})
+            rev_dir = root / "review" / f"{day:%Y%m%d}"
+            rev_dir.mkdir(parents=True)
+            (rev_dir / f"{slug}.json").write_text(json.dumps({"slug": slug, "verdict": "對"}), encoding="utf-8")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sources, "write_events", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 14 * 3600)]))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", return_value=True))
+                stack.enter_context(mock.patch.object(auto, "render", side_effect=fake_render))
+                recs = auto.process_day(
+                    day, cfg, _DummyIndex(), lambda _m: None,
+                    datetime(2026, 12, 19, 19, 0, 0), since="18:00",
+                )
+
+            self.assertEqual(len(rendered), 1)
+            self.assertIn(slug, recs)
+            expected = root / "1219" / "1400" / f"{title}.mp4"
+            self.assertEqual(recs[slug].output, str(expected))
+            self.assertTrue(expected.is_file())
+            saved = auto.load_state(root, day)
+            self.assertEqual(saved[slug]["output"], str(expected))
+
+    def test_watch_maintain_prev_day_renders_confirmed_hold_updates_report_and_delivers(self) -> None:
+        d_prev = date(2026, 12, 18)
+        slug = "合成跨夜確認2400"
+        title = "合成跨夜確認標題"
+        held = auto.Record(
+            slug=slug,
+            written="24:10:00",
+            status=auto.DONE,
+            show="2400",
+            style="SOT",
+            title=title,
+            tape_file="t24.mxf",
+            tape_seconds=65.0,
+            start=24 * 3600 + 600.0,
+            end=24 * 3600 + 660.0,
+            start_clock="24:10:00.000",
+            end_clock="24:11:00.000",
+            hold=True,
+            output="",
+        )
+        render_calls: list[Path] = []
+
+        def fake_render(_segs, _s, _e, _bar, out_path, _ff):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"PREV_DAY_MP4")
+            render_calls.append(out_path)
+            return out_path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            (upload / "1219早播").mkdir(parents=True)
+            cfg = _base_cfg(root)
+            cfg["deliver_root"] = str(upload)
+            auto.save_state(root, d_prev, {slug: held})
+            rev_dir = root / "review" / f"{d_prev:%Y%m%d}"
+            rev_dir.mkdir(parents=True)
+            (rev_dir / f"{slug}.json").write_text(json.dumps({"slug": slug, "verdict": "對"}), encoding="utf-8")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg24.mp4"), 24 * 3600)]))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", return_value=True))
+                stack.enter_context(mock.patch.object(auto, "render", side_effect=fake_render))
+                now = datetime(2026, 12, 19, 9, 0, 0)
+                watch.maintain_day_post_process(root, d_prev, True, cfg, lambda _m: None, now)
+                # Second round must be idempotent
+                watch.maintain_day_post_process(root, d_prev, True, cfg, lambda _m: None, now + timedelta(seconds=20))
+
+            self.assertEqual(len(render_calls), 1)
+            expected_local = root / "1218" / "2400" / f"{title}.mp4"
+            expected_upload = upload / "1219早播" / f"{title}.mp4"
+            self.assertTrue(expected_local.is_file())
+            self.assertTrue(expected_upload.is_file())
+            st = auto.load_state(root, d_prev)
+            self.assertEqual(st[slug]["output"], str(expected_local))
+            self.assertIn("草稿人工確認「對」，補出片", st[slug]["notes"])
+            self.assertTrue((root / "1218" / "報表_1218.csv").is_file())
+            self.assertTrue((root / "1218" / "報表_1218.txt").is_file())
+
+    def test_render_confirmed_holds_skips_day_segments_when_empty_and_cleans_up_on_error(self) -> None:
+        day = date(2026, 12, 18)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            with mock.patch.object(auto, "day_segments") as ds_mock:
+                self.assertFalse(auto.render_confirmed_holds(root, day, {}, {}, cfg, lambda _m: None, datetime(2026, 12, 19, 9, 0, 0)))
+                ds_mock.assert_not_called()
+
+            rec = auto.Record(
+                slug="合成失敗稿1400",
+                written="14:00:00",
+                status=auto.DONE,
+                show="1400",
+                title="合成失敗標題",
+                start=14 * 3600,
+                end=14 * 3600 + 60.0,
+                hold=True,
+                output="",
+            )
+            st = {"合成失敗稿1400": vars(rec).copy()}
+            rv = {"合成失敗稿1400": {"verdict": "對"}}
+
+            def fail_render(_segs, _s, _e, _bar, out_path, _ff):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"PARTIAL")
+                raise RuntimeError("disk error")
+
+            with mock.patch.object(auto, "day_segments", return_value=[Segment(Path("s.mp4"), 14 * 3600)]), \
+                 mock.patch.object(auto, "recording_ready", return_value=True), \
+                 mock.patch.object(auto, "render", side_effect=fail_render):
+                changed = auto.render_confirmed_holds(root, day, st, rv, cfg, lambda _m: None, datetime(2026, 12, 19, 9, 0, 0))
+
+            self.assertTrue(changed)
+            self.assertEqual(st["合成失敗稿1400"]["status"], auto.NOCLIP)
+            self.assertIn("輸出失敗：disk error", st["合成失敗稿1400"]["reason"])
+            self.assertEqual(st["合成失敗稿1400"]["output"], "")
+            self.assertFalse((root / "1218" / "1400" / "合成失敗標題.new.mp4").exists())
+
+
+class P34PrevDayDraftExclusionTests(unittest.TestCase):
+    def test_prev_day_draft_excludes_skip_noclip_live_and_always_cut_terms(self) -> None:
+        day = date(2026, 12, 19)
+        yday = day - timedelta(days=1)
+        prev_events = [
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 0, 0), "合成昨略過1800", False),
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 5, 0), "合成昨不出片1800", False),
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 10, 0), "合成昨已出片1800", False),
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 15, 0), "合成昨兩筆一成1800", False),
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 20, 0), "合成昨缺紀錄1800", False),
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 25, 0), "合成昨連線1800", False),
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 30, 0), "氣象預報1800", False),
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 35, 0), "合成昨非SOT1800", False),
+        ]
+        prev_state = {
+            "合成昨略過1800": vars(auto.Record("合成昨略過1800", "18:00:00", status=auto.SKIP)),
+            "合成昨不出片1800": vars(auto.Record("合成昨不出片1800", "18:05:00", status=auto.NOCLIP)),
+            "合成昨已出片1800": vars(auto.Record("合成昨已出片1800", "18:10:00", status=auto.DONE)),
+            "合成昨兩筆一成1800": vars(auto.Record("合成昨兩筆一成1800", "18:15:00", status=auto.NOCLIP)),
+            "合成昨兩筆一成1800｜2000": vars(auto.Record("合成昨兩筆一成1800", "20:00:00", status=auto.DONE)),
+            "合成昨連線1800": vars(auto.Record("合成昨連線1800", "18:25:00", status=auto.DONE)),
+            "氣象預報1800": vars(auto.Record("氣象預報1800", "18:30:00", status=auto.DONE)),
+            "合成昨非SOT1800": vars(auto.Record("合成昨非SOT1800", "18:35:00", status=auto.DONE)),
+        }
+        today_events = [
+            sources.WriteEvent(datetime(2026, 12, 19, 14, i * 2, 0), ev.slug, False)
+            for i, ev in enumerate(prev_events)
+        ]
+        stories = [
+            RundownStory("合成昨略過1800", "SOT", 60, ["標題1"], show="1400"),
+            RundownStory("合成昨不出片1800", "SOT", 60, ["標題2"], show="1400"),
+            RundownStory("合成昨已出片1800", "SOT", 60, ["標題3"], show="1400"),
+            RundownStory("合成昨兩筆一成1800", "SOT", 60, ["標題4"], show="1400"),
+            RundownStory("合成昨缺紀錄1800", "SOT", 60, ["標題5"], show="1400"),
+            RundownStory("合成昨連線1800", "LIVE", 0, ["標題6"], show="1400"),
+            RundownStory("氣象預報1800", "預錄", 60, ["標題7"], show="1400"),
+            RundownStory("合成昨非SOT1800", "口播", 0, ["標題8"], show="1400"),
+        ]
+        tapes = {s.slug: [_make_tape(f"{s.slug}.mxf", 65.0)] for s in stories if s.style != "LIVE"}
+
+        def fake_cut(rec, *_a, **_kw):
+            rec.start, rec.end = 14 * 3600 + 100.0, 14 * 3600 + 160.0
+            rec.start_clock, rec.end_clock = auto.format_clock(rec.start), auto.format_clock(rec.end)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            cfg["render"] = False
+            auto.write_json(auto.state_path(root, yday), prev_state)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(
+                    sources, "write_events",
+                    side_effect=lambda d: today_events if d == day else (prev_events if d == yday else []),
+                ))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value=tapes))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 19, 13, 55, 0), "1400")]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value={day: {"1400": stories}}))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=[Segment(Path("s14.mp4"), 14 * 3600)]))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", return_value=True))
+                stack.enter_context(mock.patch.object(auto, "cut_points", side_effect=fake_cut))
+                stack.enter_context(mock.patch.object(auto, "cut_live", side_effect=fake_cut))
+                stack.enter_context(mock.patch.object(auto, "skip_dissolve_head"))
+                stack.enter_context(mock.patch.object(auto, "check_tail"))
+                recs = auto.process_day(day, cfg, _DummyIndex(), lambda _m: None, datetime(2026, 12, 19, 15, 0, 0))
+
+        self.assertFalse(recs["合成昨略過1800"].hold)
+        self.assertEqual(recs["合成昨略過1800"].status, auto.CUTTABLE)
+        self.assertFalse(recs["合成昨不出片1800"].hold)
+        self.assertEqual(recs["合成昨不出片1800"].status, auto.CUTTABLE)
+        self.assertTrue(recs["合成昨已出片1800"].hold)
+        self.assertEqual(recs["合成昨已出片1800"].status, auto.DONE)
+        self.assertTrue(recs["合成昨兩筆一成1800"].hold)
+        self.assertTrue(recs["合成昨缺紀錄1800"].hold)
+        self.assertFalse(recs["合成昨連線1800"].hold)
+        self.assertEqual(recs["合成昨連線1800"].status, auto.CUTTABLE)
+        self.assertFalse(recs["氣象預報1800"].hold)
+        self.assertEqual(recs["氣象預報1800"].status, auto.CUTTABLE)
+        self.assertEqual(recs["合成昨非SOT1800"].status, auto.SKIP)
+        self.assertIn("不是 SOT", recs["合成昨非SOT1800"].reason)
+
+    def test_prev_day_draft_false_skips_repeat_sot_but_allows_live_and_always_cut_terms(self) -> None:
+        day = date(2026, 12, 19)
+        yday = day - timedelta(days=1)
+        prev_events = [
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 0, 0), "合成重播SOT1800", False),
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 5, 0), "合成重播連線1800", False),
+            sources.WriteEvent(datetime(2026, 12, 18, 18, 10, 0), "氣象重播1800", False),
+        ]
+        prev_state = {ev.slug: vars(auto.Record(ev.slug, f"{ev.when:%H:%M:%S}", status=auto.DONE)) for ev in prev_events}
+        today_events = [
+            sources.WriteEvent(datetime(2026, 12, 19, 14, i * 2, 0), ev.slug, False)
+            for i, ev in enumerate(prev_events)
+        ]
+        stories = [
+            RundownStory("合成重播SOT1800", "SOT", 60, ["標題1"], show="1400"),
+            RundownStory("合成重播連線1800", "4G", 0, ["標題2"], show="1400"),
+            RundownStory("氣象重播1800", "SOT", 60, ["標題3"], show="1400"),
+        ]
+        tapes = {
+            "合成重播SOT1800": [_make_tape("a.mxf", 65.0)],
+            "氣象重播1800": [_make_tape("b.mxf", 65.0)],
+        }
+
+        def fake_cut(rec, *_a, **_kw):
+            rec.start, rec.end = 14 * 3600 + 100.0, 14 * 3600 + 160.0
+            rec.start_clock, rec.end_clock = auto.format_clock(rec.start), auto.format_clock(rec.end)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            cfg["render"] = False
+            cfg["prev_day_draft"] = False
+            auto.write_json(auto.state_path(root, yday), prev_state)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(
+                    sources, "write_events",
+                    side_effect=lambda d: today_events if d == day else (prev_events if d == yday else []),
+                ))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value=tapes))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 19, 13, 55, 0), "1400")]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value={day: {"1400": stories}}))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=[Segment(Path("s14.mp4"), 14 * 3600)]))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", return_value=True))
+                stack.enter_context(mock.patch.object(auto, "cut_points", side_effect=fake_cut))
+                stack.enter_context(mock.patch.object(auto, "cut_live", side_effect=fake_cut))
+                stack.enter_context(mock.patch.object(auto, "skip_dissolve_head"))
+                stack.enter_context(mock.patch.object(auto, "check_tail"))
+                recs = auto.process_day(day, cfg, _DummyIndex(), lambda _m: None, datetime(2026, 12, 19, 15, 0, 0))
+
+        self.assertEqual(recs["合成重播SOT1800"].status, auto.SKIP)
+        self.assertIn("已寫入過（重播）", recs["合成重播SOT1800"].reason)
+        self.assertEqual(recs["合成重播連線1800"].status, auto.CUTTABLE)
+        self.assertEqual(recs["氣象重播1800"].status, auto.CUTTABLE)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2868,6 +2868,39 @@ test("otherWrittenEntries：排除較早節次重播（docInShow: false）與暫
   assert.deepEqual(entries.map((e) => e.showKey), ["1500|合成當節新稿1500"]);
 });
 
+test("otherWrittenEntries：本機暫停後同事已加領稿前綴（removed + docInShow: true）仍補記 [別台寫入]，但不誤記不上網或本台稿", () => {
+  const slugOf = (i) => i.slug;
+  const mk = (show, slug, more = {}) => ({
+    slug,
+    title: `${slug}標題`,
+    body: `${slug}內文`,
+    bucket: "passed",
+    alreadyInDoc: false,
+    matchStatus: "removed",
+    docInShow: false,
+    inews: { show, key: `${show}-${slug}`, hold: null },
+    ...more,
+  });
+  const own = mk("1700", "合成本台已寫1700", { docInShow: true });
+  const items = [
+    mk("1700", "合成暫停後領稿1600", { docInShow: true }),
+    mk("1700", "合成已記過領稿1700", { docInShow: true }),
+    own,
+    mk("1700", "合成不上網剔除1700", { docInShow: false }),
+    mk("1700", "合成舊節領稿1200", { docInShow: false }),
+    mk("1700", "合成跨日領稿1700", { docInShow: true, crossDay: true }),
+    mk("1700", "合成暫緩領稿1700", { docInShow: true, inews: { show: "1700", key: "h1", hold: "suspect" } }),
+  ];
+  // 模擬重開後只剩 writtenPrints，仍能認出本台已寫過不重記
+  const prints = new Set([L.contentPrint(own)]);
+  const logged = new Set(["1700|合成已記過領稿1700"]);
+  const entries = L.otherWrittenEntries(items, new Set(), logged, slugOf, prints);
+  assert.deepEqual(entries.map((e) => e.showKey), ["1700|合成暫停後領稿1600"]);
+  // 第二輪已進 logged，不再重複記
+  logged.add("1700|合成暫停後領稿1600");
+  assert.deepEqual(L.otherWrittenEntries(items, new Set(), logged, slugOf, prints), []);
+});
+
 test("協作房間工具函式：正規化、顯示標籤、建議房名、跟隨搬家同步判斷", () => {
   assert.equal(L.normalizeCollabRoom("  helper4 2026/12/17  "), "helper4-20261217");
   assert.equal(L.normalizeCollabRoom("中文房名 01"), "中文房名-01");
@@ -3220,4 +3253,56 @@ test("cutShouldStopAtOut／cutHitOutStop：ch04 從區間內播放到 OUT 自動
   assert.equal(L.cutHitOutStop(e, 2590, false), false, "未啟用 stopAtOut → 不停");
   assert.equal(L.cutHitOutStop(e, NaN, true), false);
 });
+
+test("cutEditForRecord：允許跨午夜負數 guess（>= -7200），拒絕過小負數、NaN／Infinity 與無效 written（P3-2）", () => {
+  // 跨午夜前一日片段：例如 00:05 播出的 24 節新聞，guess 在前一天 23:58（-120 秒）
+  const crossMid = L.cutEditForRecord({ status: "不出片", written: "00:05:00", guess: -120, tape_seconds: 60 });
+  assert.ok(crossMid);
+  assert.equal(crossMid.origin, -120);
+  assert.equal(crossMid.rough, true);
+  assert.equal(L.cutClockText(crossMid.origin), "前一天 23:58:00.000");
+
+  // 邊界 -7200 允許；低於 -7200、NaN、Infinity 一律回 null
+  assert.equal(L.cutEditForRecord({ status: "不出片", written: "00:05:00", guess: -7200 }).origin, -7200);
+  assert.equal(L.cutEditForRecord({ status: "不出片", written: "00:05:00", guess: -7201 }), null);
+  assert.equal(L.cutEditForRecord({ status: "不出片", written: "00:05:00", guess: NaN }), null);
+  assert.equal(L.cutEditForRecord({ status: "不出片", written: "00:05:00", guess: Infinity }), null);
+
+  // 缺少 guess（undefined / null）時退回 cutAiredAt；written 無效（cutAiredAt 回 -1）回 null
+  assert.equal(L.cutEditForRecord({ status: "不出片", guess: null, written: "00:05:00" }).origin, 300);
+  assert.equal(L.cutEditForRecord({ status: "不出片", guess: null, written: "" }), null);
+  assert.equal(L.cutEditForRecord({ status: "不出片" }), null);
+});
+
+test("cutView／cutCanWiden：801～900 秒長片段自動夾住單邊 pad，預覽總長不超過 1200 秒（P3-2）", () => {
+  for (const dur of [850, 900]) {
+    const edit = L.cutEditFor({ status: "已剪輯", start: 1000, end: 1000 + dur });
+    assert.ok(edit);
+    const totalSec = (edit.view.b - edit.view.a + 1) * L.CUT_FRAME;
+    assert.ok(totalSec <= L.CUT_PREVIEW_MAX_SECONDS, `${dur}s 預覽總長 ${totalSec}s 不可超過 ${L.CUT_PREVIEW_MAX_SECONDS}s`);
+    assert.ok(edit.view.a < edit.baseIn && edit.view.b > edit.baseOut, `${dur}s 仍有預留兩側 pad`);
+    assert.equal(L.cutCanWiden(edit), false, `${dur}s 已達 1200s 上限，不可再擴大`);
+    assert.deepEqual(L.cutWiden(edit).view, edit.view);
+  }
+
+  // 極端超長片段（> 1200s）：pad 夾成 0，不爆負 pad
+  const hugeView = L.cutView(0, Math.ceil(1300 / L.CUT_FRAME));
+  assert.equal(hugeView.a, 0);
+  assert.equal(L.cutCanWiden({ baseIn: 0, baseOut: Math.ceil(1300 / L.CUT_FRAME), extra: 0, view: hugeView }), false);
+  assert.equal(L.cutCanWiden(null), false);
+});
+
+test("cutShouldReattachPreview／cutShouldRetryPreview：DOM 重建自動重掛預覽與失敗重試判斷（P3-1）", () => {
+  assert.equal(L.cutShouldReattachPreview({ player: "preview", pv: { url: "cutmedia/p.mp4", token: 5 }, mediaSeq: 5 }), true);
+  assert.equal(L.cutShouldReattachPreview({ player: "product", pv: { url: "cutmedia/p.mp4", token: 5 }, mediaSeq: 5 }), false);
+  assert.equal(L.cutShouldReattachPreview({ player: "preview", pv: { loading: true, token: 5 }, mediaSeq: 5 }), false);
+  assert.equal(L.cutShouldReattachPreview({ player: "preview", pv: { url: "cutmedia/p.mp4", token: 4 }, mediaSeq: 5 }), false);
+  assert.equal(L.cutShouldReattachPreview({}), false);
+
+  assert.equal(L.cutShouldRetryPreview({ pv: { error: "讀不到錄影" }, edit: { origin: 100 } }), true);
+  assert.equal(L.cutShouldRetryPreview({ pv: { url: "cutmedia/p.mp4" }, edit: { origin: 100 } }), false);
+  assert.equal(L.cutShouldRetryPreview({ pv: { error: "讀不到錄影" }, edit: null }), false);
+  assert.equal(L.cutShouldRetryPreview({}), false);
+});
+
 

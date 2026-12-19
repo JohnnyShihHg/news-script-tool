@@ -194,3 +194,85 @@ fn cross_midnight_2400_and_untimed_lines_respect_show_boundaries() {
     let q_after_cur = EntryQuery { divider_position: DividerPosition::After, ..q_cur };
     assert!(match_in_days(q_after_cur, &days_after, doc_after, &kw(), None).same_show_in_doc);
 }
+
+#[test]
+fn same_show_claim_prefix_marks_removed_but_same_show_in_doc_for_other_pc_write() {
+    let doc = "\
+==========1216==========
+==== 17 ====
+UP 合成隔日重播1700 SOT 17:05:00
+合成隔日重播標題
+==========1217==========
+==== 12 ====
+AB 合成舊節領稿1200 SOT 12:10:00
+==== 17 ====
+U 合成單字領稿1600 短SOT 17:07:42 政
+UP 合成上傳領稿1700 SL 17:06:41
+AB 合成雙碼領稿1700 SOT 17:08:00
+00 合成數字領稿1700 SOT 17:09:00
+(TEL) UP 合成電連領稿1700 TEL 17:10:00
+(X) 合成叉叉不上1700 SOT 17:11:00
+(勿上網) 合成勿網不上1700 SOT 17:12:00
+(X/threads) 合成社群不上1700 SOT 17:13:00
+勿上網 合成無括勿網1700 SOT 17:14:00
+X 合成單叉不上1700 SOT 17:15:00
+src- 合成來源不上1700 SOT 17:16:00
+U (勿上網) 合成領稿加勿網1700 SOT 17:17:00
+";
+    let days = day_sections(doc, "1217", "1216");
+    let r1700 = show_range("1700", 17, hm(16, 55), hm(17, 45), vec![]);
+    let strip = vec!["最新》".to_string()];
+    let query = |slug: &'static str, time: &'static str, title: &'static str| EntryQuery {
+        slug,
+        time,
+        title,
+        show: "1700",
+        range: Some(&r1700),
+        divider_position: DividerPosition::Before,
+    };
+
+    // 本節次純領稿代號：維持 Removed（不重寫、不進關鍵字），但 same_show_in_doc = true 供補記 [別台寫入]
+    for (slug, time) in [
+        ("合成單字領稿1600", "17:07:42"),
+        ("合成上傳領稿1700", "17:06:41"),
+        ("合成雙碼領稿1700", "17:08:00"),
+        ("合成數字領稿1700", "17:09:00"),
+        ("合成電連領稿1700", "17:10:00"),
+    ] {
+        let r = match_in_days(query(slug, time, "標題"), &days, doc, &kw(), Some(&strip));
+        assert_eq!(r.status, MatchStatus::Removed, "{slug} 應維持 Removed");
+        assert!(r.same_show_in_doc, "{slug} 為本節次領稿，應標 same_show_in_doc = true");
+    }
+
+    // 不上網／剔除／非純代號前綴：same_show_in_doc 必須是 false，絕不誤送剪輯
+    for (slug, time) in [
+        ("合成叉叉不上1700", "17:11:00"),
+        ("合成勿網不上1700", "17:12:00"),
+        ("合成社群不上1700", "17:13:00"),
+        ("合成無括勿網1700", "17:14:00"),
+        ("合成單叉不上1700", "17:15:00"),
+        ("合成來源不上1700", "17:16:00"),
+        ("合成領稿加勿網1700", "17:17:00"),
+    ] {
+        let r = match_in_days(query(slug, time, "標題"), &days, doc, &kw(), Some(&strip));
+        assert_eq!(r.status, MatchStatus::Removed, "{slug} 應為 Removed");
+        assert!(!r.same_show_in_doc, "{slug} 屬不上網／非領稿前綴，不能標 same_show_in_doc");
+    }
+
+    // 較早節次（1200）領稿重播：不得在 1700 誤觸 same_show_in_doc
+    let r_old = match_in_days(query("合成舊節領稿1200", "17:20:00", "標題"), &days, doc, &kw(), Some(&strip));
+    assert_eq!(r_old.status, MatchStatus::Removed);
+    assert!(!r_old.same_show_in_doc);
+
+    // 前一天已領稿跨天重播：cross_day = true 且 same_show_in_doc = false
+    let r_prev = match_in_days(
+        query("合成隔日重播1700", "17:25:00", "合成隔日重播標題"),
+        &days,
+        doc,
+        &kw(),
+        Some(&strip),
+    );
+    assert_eq!(r_prev.status, MatchStatus::Removed);
+    assert!(r_prev.cross_day);
+    assert!(!r_prev.same_show_in_doc);
+}

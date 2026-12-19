@@ -111,6 +111,7 @@
     const video = el("cutVideo");
     S.cutPlayer = rec.output && !S.cutEdit?.rough ? "product" : "preview";
     if (rec.output) video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+    if (L.cutShouldReattachPreview({ player: S.cutPlayer, pv: S.cutPv, mediaSeq: S.cutMediaSeq })) cutUsePreview();
     video.addEventListener("timeupdate", () => {
       if (S.cutPlayer !== "product" || !S.cutEdit || S.cutDrag) return;
       S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.baseIn + Math.floor(video.currentTime / L.CUT_FRAME));
@@ -128,7 +129,15 @@
     video.addEventListener("click", toggle);
     el("cutPlayBtn").addEventListener("click", toggle);
     el("cutShowProductBtn").addEventListener("click", () => cutUseProduct(rec));
-    el("cutShowPreviewBtn").addEventListener("click", () => cutUsePreview());
+    el("cutShowPreviewBtn").addEventListener("click", () => {
+      if (L.cutShouldRetryPreview({ pv: S.cutPv, edit: S.cutEdit })) {
+        S.cutPlayer = "preview";
+        cutLoadMedia();
+        renderCutTimeline();
+        return;
+      }
+      cutUsePreview();
+    });
     el("cutRecutBtn").addEventListener("click", () => cutSubmitRecut());
     el("cutUndoBtn").addEventListener("click", () => {
       S.cutEdit = { ...S.cutEdit, inF: S.cutEdit.baseIn, outF: S.cutEdit.baseOut, sel: "" };
@@ -304,6 +313,8 @@
       return;
     }
     const pv = S.cutPv;
+    pv.ready = false;
+    S.cutShownFrame = null;
     video.pause();
     video.dataset.src = pv.url;
     video.src = pv.url;

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -21,8 +22,22 @@ from PIL import Image
 from .ocr import Ocr
 from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, covering, ffprobe_keyframes, read_json_dict, write_json
 
-INDEX_VERSION = 7
+INDEX_VERSION = 8
 KEYFRAME_SECONDS = 1.5015  # ch04 GOP: 45 frames at 29.97, but the encoder adds keyframes at some scene cuts
+_WEATHER_NOISE_RE = re.compile(
+    r"\d+\D{0,2}/\D{0,2}\d+"
+    r"|\d+\s*(?:%|％|°[CFcf]?|℃)"
+    r"|(?:%|％|°[CFcf]?|℃)"
+    r"|(?:台北|臺北|新北|桃園|台中|臺中|台南|臺南|高雄|基隆|新竹|嘉義)市"
+    r"|(?:新竹|苗栗|彰化|南投|雲林|嘉義|屏東|宜蘭|花蓮|台東|臺東|澎湖|金門|連江)縣"
+    r"|(?:降雨機率|晴時多雲|多雲時晴|陰時多雲|多雲時陰|短暫陣雨|短暫雨)"
+)
+
+
+def _effective_bar_len(text: str) -> int:
+    """Count meaningful headline characters after stripping weather/temperature noise and punctuation."""
+    cleaned = _WEATHER_NOISE_RE.sub("", text)
+    return len(re.sub(r"[^\w]|_", "", cleaned))
 # White credit line above the bar (記者 X/地點): keep bright pixels, black on white.
 CREDIT_CROP = "crop=1920:48:0:822,format=gray,lut=y='if(gt(val,200),0,255)',pad=iw+240:ih+160:120:80:white"
 SMALL = (480, 270)
@@ -56,6 +71,10 @@ class Row:
     @property
     def text(self) -> str:
         """The bar text, whichever reading applies."""
+        if self.bar and self.bar2:
+            if not self.has_bar:
+                return self.bar2
+            return self.bar2 if _effective_bar_len(self.bar2) > _effective_bar_len(self.bar) else self.bar
         return self.bar if self.has_bar or not self.bar2 else self.bar2
 
 
@@ -91,7 +110,9 @@ def features(path: Path) -> dict:
     tag = list(img.crop(TAG_BOX).getdata())
     left = list(img.crop(BAR_LEFT_BOX).getdata())
     wide = list(img.crop((120, 220, 470, 240)).getdata())
-    has_bar = _ratio(wide, _is_yellow) > 0.3
+    yellow = _ratio(wide, _is_yellow)
+    blue = _ratio(wide, _is_blue)
+    has_bar = yellow > 0.3 and blue < 0.35
     return {
         "blue_tag": _ratio(tag, _is_blue) > 0.5,
         "left_tag": has_bar and _ratio(left, _is_yellow) < 0.35,
@@ -133,6 +154,11 @@ def index_segment(seg: Segment, cache: Path, ocr, ffmpeg: str = DEFAULT_FFMPEG, 
         data = read_json_dict(target)
         if data.get("version") == INDEX_VERSION and data.get("size") == size:
             return [Row(**r) for r in data["rows"]]
+        if data.get("version") == 7 and data.get("size") == size:
+            rows = [Row(**r) for r in data["rows"]]
+            if not any(r.has_bar and _effective_bar_len(r.bar) < 8 and not r.bar2 for r in rows):
+                write_json(target, {"version": INDEX_VERSION, "size": size, "rows": [asdict(r) for r in rows]}, indent=None)
+                return rows
         if data.get("version") == 6 and data.get("size") == size:
             # Same frames/text; retimes fixed-GOP timestamps without re-OCRing.
             rows = [Row(**r) for r in data["rows"]]
@@ -171,9 +197,19 @@ def index_segment(seg: Segment, cache: Path, ocr, ffmpeg: str = DEFAULT_FFMPEG, 
                     keys[(n, prefix)] = k
                     todo.setdefault(k, path)
             texts = dict(zip(todo, ex.map(lambda path: "".join(reader(path).split()), todo.values())))
+            w_todo: dict[str, Path] = {}
+            for n, f, _ in frames:
+                if f["has_bar"] and _effective_bar_len(texts[keys[(n, "b")]]) < 8:
+                    path = work / f"w{n:05d}.jpg"
+                    k = "w" + _bar_key(path)
+                    keys[(n, "w")] = k
+                    if k not in texts:
+                        w_todo.setdefault(k, path)
+            if w_todo:
+                texts.update(dict(zip(w_todo, ex.map(lambda path: "".join(reader(path).split()), w_todo.values()))))
             rows = [Row(t=round(seg.start + (n - 1) * KEYFRAME_SECONDS, 3), bar=texts[keys[(n, "b")]],
                         credit=texts[keys[(n, "c")]],
-                        bar2="" if f["has_bar"] else texts[keys[(n, "w")]],
+                        bar2=texts[keys[(n, "w")]] if (n, "w") in keys else "",
                         top=texts[keys[(n, "t")]], thumb=thumb, **f)
                     for n, f, thumb in frames]
         finally:
