@@ -158,4 +158,57 @@ fn blank_parts_are_ignored() {
     let out = filter(&parts, DAY);
     assert_eq!(out.text, parts[1].text);
     assert!(out.dropped.is_empty());
+    assert!(out.dropped_slugs.is_empty());
+    assert!(out.dropped_indices.is_empty());
+}
+
+#[test]
+fn dropped_slugs_and_indices_exclude_dividers_and_blank_parts() {
+    let parts = [
+        divider("==== 18 ===="),
+        WritePart { text: " \n".into(), slug: Some("空白稿件".into()) },
+        entry("合成甲1800", "標題甲", "內文甲。", "#甲"),
+        entry("合成乙1800", "標題乙", "內文乙。", "#乙"),
+        divider("==== 19 ===="),
+    ];
+    let doc = format!("{DAY}==== 18 ====\n合成甲1800 SOT 18:01:00 生活\n");
+    let out = filter(&parts, &doc);
+    assert_eq!(out.dropped, vec!["==== 18 ====".to_string(), "合成甲1800".to_string()]);
+    assert_eq!(out.dropped_slugs, vec!["合成甲1800".to_string()]);
+    assert_eq!(out.dropped_indices, vec![2]);
+    assert!(!out.text.contains("==== 18 ===="));
+    assert!(out.text.contains("合成乙1800"));
+    assert!(out.text.contains("==== 19 ===="));
+}
+
+#[test]
+fn whole_batch_dropped_preserves_dropped_slugs_and_indices() {
+    let parts = [
+        divider("==== 18 ===="),
+        entry("合成甲1800", "標題甲", "內文甲。", "#甲"),
+        entry("合成乙1800", "標題乙", "內文乙。", "#乙"),
+    ];
+    let doc = format!("{DAY}==== 18 ====\n合成甲1800 SOT 18:01:00\n合成乙1800 SOT 18:02:00\n");
+    let out = filter(&parts, &doc);
+    assert_eq!(out.text, "");
+    assert_eq!(
+        out.dropped,
+        vec!["==== 18 ====".to_string(), "合成甲1800".to_string(), "合成乙1800".to_string()]
+    );
+    assert_eq!(out.dropped_slugs, vec!["合成甲1800".to_string(), "合成乙1800".to_string()]);
+    assert_eq!(out.dropped_indices, vec![1, 2]);
+}
+
+#[test]
+fn all_stories_dropped_with_kept_divider_tracks_story_indices_only() {
+    let parts = [
+        entry("合成甲1800", "標題甲", "內文甲。", "#甲"),
+        divider("==== 19 ===="),
+    ];
+    let doc = format!("{DAY}合成甲1800 SOT 18:01:00\n");
+    let out = filter(&parts, &doc);
+    assert_eq!(out.text, "==== 19 ====");
+    assert_eq!(out.dropped, vec!["合成甲1800".to_string()]);
+    assert_eq!(out.dropped_slugs, vec!["合成甲1800".to_string()]);
+    assert_eq!(out.dropped_indices, vec![0]);
 }

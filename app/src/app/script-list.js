@@ -565,27 +565,88 @@
     try {
       const prelist = await prelistForWrite(outgoing);
       const writeAt = Date.now();
+      const { parts, eventMetas, items: sentItems } = L.writePartsWithMeta(
+        [{ items: outgoing }],
+        slugOf,
+        (list) => L.buildOutputText(list.map(outputFieldsOf), S.entryBlankLines),
+        (i) => ({
+          show: i.inews?.show ?? "",
+          aired: L.normalizeAiredTime(outputFieldsOf(i).time),
+          refresh: i.matchStatus === "keep_refresh",
+        }),
+      );
       const res = await invoke("append_to_collab_doc_checked", {
-        parts: outgoing
-          .map((i) => ({ slug: slugOf(i), text: L.buildOutputText([outputFieldsOf(i)], S.entryBlankLines) }))
-          .filter((p) => p.text.trim() !== ""),
+        parts,
         header: S.dateHeaderOwed || null,
         prelist,
         logNote: `手動寫入 ${App.writeLogNote(outgoing, [])}`,
+        eventMetas,
+        manual: true,
       });
+      const droppedSlugs = res.dropped_slugs ?? [];
+      if (res.timed_out) {
+        const droppedSet = new Set(droppedSlugs);
+        for (const i of sentItems) {
+          if (!i) continue;
+          if (droppedSet.has(slugOf(i))) {
+            i.included = false;
+            i.defaultIncluded = false;
+            delete i.userIncluded;
+            i.alreadyInDoc = true;
+          } else {
+            S.unconfirmedWrites.push({
+              slug: slugOf(i),
+              show: i.inews?.show ?? "",
+              aired: L.normalizeAiredTime(outputFieldsOf(i).time),
+              manual: true,
+              refresh: i.matchStatus === "keep_refresh",
+              key: L.writtenKey(i),
+              hasMarker: Boolean(outputFieldsOf(i).slug_marker || i.prelisted),
+              pendingLastShow: null,
+              writeAt,
+            });
+          }
+        }
+        if (droppedSlugs.length) {
+          App.inewsStatus(`寫入前重新比對，已略過文件裡已有的 ${droppedSlugs.length} 則：${droppedSlugs.join("、")}`, "warn");
+        }
+        setBanner(
+          "compareStatus",
+          "⏳ 寫入腳本已送出，但 10 秒內沒收到協作視窗的回覆，稿子可能已經寫進文件。下一輪會重新讀文件確認，不會重複寫。",
+          "warn",
+        );
+        renderFunnel();
+        render();
+        return;
+      }
+      const wrote = Boolean(res.message);
       const msg = res.message ?? "整批都已經在文件裡了，這次沒有寫入。";
-      dateHeaderWritten();
-      S.prelistDoneFor = L.prelistDoneAfterWrite(S.prelistDoneFor, S.prelistAttemptFor, true);
+      if (droppedSlugs.length) {
+        App.inewsStatus(`寫入前重新比對，已略過文件裡已有的 ${droppedSlugs.length} 則：${droppedSlugs.join("、")}`, "warn");
+      }
+      if (wrote) dateHeaderWritten();
+      S.prelistDoneFor = L.prelistDoneAfterWrite(S.prelistDoneFor, S.prelistAttemptFor, wrote);
       const actualOutgoing = L.recordAutoWrite(outgoing, {
         writtenKeys: S.writtenKeys,
         writtenSlugs: S.writtenSlugs,
         writtenStories: S.writtenStories,
         writtenPrints: S.writtenPrints,
-      }, slugOf, res.dropped);
+      }, slugOf, droppedSlugs);
+      for (const i of actualOutgoing) {
+        const s = slugOf(i);
+        S.refreshArmed.delete(i.inews?.show ? `${i.inews.show}|${s}` : s);
+      }
       L.noteWriteTimes(actualOutgoing, writeAt, S.writeSync, slugOf);
       App.saveWriteSession();
-      if (res.message) App.noteWriteForStatusBar(actualOutgoing.length);
-      setBanner("compareStatus", `✅ ${msg}`);
+      if (wrote) App.noteWriteForStatusBar(actualOutgoing.length);
+      setBanner(
+        "compareStatus",
+        !wrote
+          ? `⏭ 文件裡已有這 ${outgoing.length} 則，未重複寫入：${msg}`
+          : actualOutgoing.length > 0
+            ? `✅ 已手動寫入 ${actualOutgoing.length} 則：${msg}`
+            : `✅ ${msg}`,
+      );
       renderFunnel();
       render();
     } catch (err) {

@@ -58,6 +58,8 @@
     vanishStreaks: new Map(),
     writeSync: { writtenAt: new Map(), synced: new Set(), deleted: new Set(), deletedSlugs: new Set() },
     guardSync: { syncedAt: 0, pushedAt: 0 },
+    unconfirmedWrites: [],
+    refreshArmed: new Set(),
     prelistDoneFor: "",
     prelistAttemptFor: "",
     collabRoomSaving: false,

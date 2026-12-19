@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod aired_events;
 mod collab_bridge;
 mod collab_doc;
 mod collab_scripts;
@@ -140,7 +141,8 @@ fn main() {
             cutter::cut_runtime_status,
             cutter::cut_runtime_install,
             cutter::cut_runtime_install_from_file,
-            cut::watch_video::cut_notify
+            cut::watch_video::cut_notify,
+            aired_events::record_aired_events
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

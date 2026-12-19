@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -534,6 +535,242 @@ class PostSwitchBackfillShowTests(unittest.TestCase):
             self.assertTrue(evs[0].other)
             self.assertEqual(evs[0].show, "1800")
             self.assertEqual(evs[0].aired, datetime(2026, 12, 19, 18, 31, 44))
+
+
+class DualTrackJsonlTests(unittest.TestCase):
+    def test_jsonl_sources_manual_refresh_and_sibling_events_dir(self) -> None:
+        day = date(2026, 12, 19)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            log_dir = base / "logs"
+            ev_dir = base / "aired-events"
+            log_dir.mkdir()
+            ev_dir.mkdir()
+            # 缺 show 時可利用 log 的節次範圍反推，且可透過 log_dir.parent / "aired-events" 自動找到 JSONL
+            (log_dir / "inews-20261219.log").write_text(
+                "\n".join([
+                    "2026-12-19 17:55:00 [自動] 節次 1800｜範圍 17:43:30（硬時間）～ 19:55:00（2000 硬時間）",
+                    "2026-12-19 18:10:00 [自動] 節次 1800",
+                ]),
+                encoding="utf-8",
+            )
+            rows = [
+                # local + manual=False + refresh=False
+                {"v": 1, "ts": "2026-12-19 18:12:00", "slug": "合成自寫甲1800", "show": "1800", "aired": "18:11:30", "source": "local", "manual": False, "refresh": False},
+                # dropped_in_doc -> other=True
+                {"v": 1, "ts": "2026-12-19 18:15:00", "slug": "合成搶寫乙1800", "show": "1800", "aired": "18:14:20", "source": "dropped_in_doc", "manual": False, "refresh": False},
+                # 2 分鐘後同一節次 other（非抓新）應與 dropped_in_doc 去重
+                {"v": 1, "ts": "2026-12-19 18:17:00", "slug": "合成搶寫乙1800", "show": "1800", "aired": "18:14:20", "source": "other", "manual": False, "refresh": False},
+                # 同節次抓新 other（refresh=True）不可去重，且要納入 refresh_signals
+                {"v": 1, "ts": "2026-12-19 18:20:00", "slug": "合成搶寫乙1800", "show": "1800", "aired": "18:19:10", "source": "other", "manual": False, "refresh": True},
+                # manual=True + ISO UTC 時間（10:30:00Z -> 18:30:00 UTC+8）+ 缺 show 時退回 section_for_aired
+                {"v": 1, "ts": "2026-12-19T10:30:00Z", "slug": "合成手動丙1800", "show": "", "aired": "18:28:00", "source": "local", "manual": True, "refresh": False},
+            ]
+            (ev_dir / "20261219.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            evs = sources.write_events(day, log_dir, start="02:00")
+            self.assertEqual(
+                [(e.slug, e.other, e.manual, e.refresh, e.show, e.when, e.aired) for e in evs],
+                [
+                    ("合成自寫甲1800", False, False, False, "1800", datetime(2026, 12, 19, 18, 12, 0), datetime(2026, 12, 19, 18, 11, 30)),
+                    ("合成搶寫乙1800", True, False, False, "1800", datetime(2026, 12, 19, 18, 15, 0), datetime(2026, 12, 19, 18, 14, 20)),
+                    ("合成搶寫乙1800", True, False, True, "1800", datetime(2026, 12, 19, 18, 20, 0), datetime(2026, 12, 19, 18, 19, 10)),
+                    ("合成手動丙1800", False, True, False, "1800", datetime(2026, 12, 19, 18, 30, 0), datetime(2026, 12, 19, 18, 28, 0)),
+                ],
+            )
+            sigs = sources.refresh_signals(day, log_dir, start="02:00")
+            self.assertTrue(sources.has_refresh_near(sigs, "合成搶寫乙1800", datetime(2026, 12, 19, 18, 20, 0)))
+            self.assertFalse(sources.has_refresh_near(sigs, "合成自寫甲1800", datetime(2026, 12, 19, 18, 12, 0)))
+
+    def test_jsonl_midnight_2400_show(self) -> None:
+        day = date(2026, 12, 19)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            log_dir = base / "logs"
+            ev_dir = base / "custom-events"
+            log_dir.mkdir()
+            ev_dir.mkdir()
+            rows = [
+                {"v": 1, "ts": "2026-12-19 23:59:10", "slug": "合成跨夜甲2400", "show": "2400", "aired": "23:58:00", "source": "local", "manual": False, "refresh": False},
+                {"v": 1, "ts": "2026-12-20 00:06:00", "slug": "合成跨夜乙2400", "show": "2400", "aired": "00:05:00", "source": "other", "manual": False, "refresh": False},
+                {"v": 1, "ts": "2026-12-20 00:10:00", "slug": "合成跨夜丙2400", "show": "2400", "aired": "24:09:00", "source": "local", "manual": False, "refresh": True},
+            ]
+            (ev_dir / "20261219.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            evs = sources.write_events(day, log_dir, start="02:00", events_dir=ev_dir)
+            self.assertEqual([e.slug for e in evs], ["合成跨夜甲2400", "合成跨夜乙2400", "合成跨夜丙2400"])
+            self.assertEqual([e.show for e in evs], ["2400", "2400", "2400"])
+            self.assertEqual([e.aired for e in evs], [
+                datetime(2026, 12, 19, 23, 58, 0),
+                datetime(2026, 12, 20, 0, 5, 0),
+                datetime(2026, 12, 20, 0, 9, 0),
+            ])
+            sigs = sources.refresh_signals(day, log_dir, start="02:00", events_dir=ev_dir)
+            self.assertTrue(sources.has_refresh_near(sigs, "合成跨夜丙2400", datetime(2026, 12, 20, 0, 10, 0)))
+
+    def test_jsonl_corrupt_and_empty_tolerance_with_warning_logs(self) -> None:
+        day = date(2026, 12, 19)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            log_dir = base / "logs"
+            ev_dir = base / "aired-events"
+            log_dir.mkdir()
+            ev_dir.mkdir()
+            (log_dir / "inews-20261219.log").write_text(
+                "\n".join([
+                    "2026-12-19 12:00:00 [自動] 節次 1200｜範圍 11:55:00（硬時間）～ 12:55:00（1300 硬時間）",
+                    "2026-12-19 12:10:00 [寫入] 成功：1 則（合成舊日誌備援1200）｜播出 12:09:00",
+                ]),
+                encoding="utf-8",
+            )
+            jsonl_path = ev_dir / "20261219.jsonl"
+            # 1) 混合空行、多種壞行與 1 筆合法事件
+            jsonl_path.write_text(
+                "\n".join([
+                    "",
+                    "   ",
+                    "{broken json",
+                    "[1, 2, 3]",
+                    json.dumps({"v": 2, "ts": "2026-12-19 12:20:00", "slug": "錯版", "source": "local"}),
+                    json.dumps({"v": True, "ts": "2026-12-19 12:20:00", "slug": "布林版", "source": "local"}),
+                    json.dumps({"v": 1, "ts": "2026-12-19 12:20:00", "slug": "  ", "source": "local"}),
+                    json.dumps({"v": 1, "ts": "not-a-ts", "slug": "壞時間", "source": "local"}),
+                    json.dumps({"v": 1, "ts": "2026-12-19 12:20:00", "slug": "壞來源", "source": "unknown"}),
+                    json.dumps({"v": 1, "ts": "2026-12-19 12:20:00", "slug": "合成有效事件1200", "show": "1200", "aired": "12:19:30", "source": "local", "manual": False, "refresh": False}, ensure_ascii=False),
+                ]),
+                encoding="utf-8",
+            )
+            with self.assertLogs("news_cut.sources", level="WARNING") as cm:
+                evs = sources.write_events(day, log_dir, start="02:00", events_dir=ev_dir)
+            self.assertEqual(len(cm.output), 7)
+            self.assertEqual([e.slug for e in evs], ["合成舊日誌備援1200", "合成有效事件1200"])
+
+            # 2) 全空檔應退回讀取完整 old log
+            jsonl_path.write_text("\n\n", encoding="utf-8")
+            evs_empty = sources.write_events(day, log_dir, start="02:00", events_dir=ev_dir)
+            self.assertEqual([e.slug for e in evs_empty], ["合成舊日誌備援1200"])
+
+            # 3) 全為壞行（0 筆有效）亦應記警告並退回 old log
+            jsonl_path.write_text("{corrupt\n", encoding="utf-8")
+            with self.assertLogs("news_cut.sources", level="WARNING") as cm2:
+                evs_all_bad = sources.write_events(day, log_dir, start="02:00", events_dir=ev_dir)
+            self.assertEqual(len(cm2.output), 1)
+            self.assertEqual([e.slug for e in evs_all_bad], ["合成舊日誌備援1200"])
+
+    def test_midday_upgrade_backfills_without_boundary_duplicates_and_falls_back_when_absent(self) -> None:
+        day = date(2026, 12, 19)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            log_dir = base / "logs"
+            ev_dir = base / "aired-events"
+            log_dir.mkdir()
+            ev_dir.mkdir()
+            log_text = "\n".join([
+                "2026-12-19 11:55:00 [自動] 節次 1200｜範圍 11:55:00（硬時間）～ 12:55:00（1300 硬時間）",
+                "2026-12-19 12:10:00 [寫入] 成功：1 則（合成上午甲1200）｜播出 12:09:00",
+                "2026-12-19 14:55:00 [自動] 節次 1500｜範圍 14:55:00（硬時間）～ 15:55:00（1600 硬時間）",
+                # 14:59:59 與 JSONL 第一筆 15:00:02 屬同一筆交界寫入（相差 3 秒 <= 5 秒），應只保留 JSONL 那筆
+                "2026-12-19 14:59:59 [寫入] 成功：1 則（合成交界乙1500）｜播出 14:59:30",
+                # 15:00:00 不同 slug 在 jsonl_first_ts 之前，應保留補齊
+                "2026-12-19 15:00:00 [寫入] 成功：1 則（合成交界不同丙1500）｜播出 14:59:45",
+                # >= jsonl_first_ts 的 log 寫入（含同 slug 不同 show 交界測試不適用此處，應全由 JSONL 主導）
+                "2026-12-19 15:05:00 [別台寫入] 已在文件、不是這台寫的：1 則（合成僅舊日誌不重複1500）｜播出 15:04:00",
+            ])
+            (log_dir / "inews-20261219.log").write_text(log_text, encoding="utf-8")
+
+            # 先測無 JSONL 時完整退回舊 log
+            evs_no_jsonl = sources.write_events(day, log_dir, start="02:00", events_dir=ev_dir)
+            self.assertEqual(
+                [e.slug for e in evs_no_jsonl],
+                ["合成上午甲1200", "合成交界乙1500", "合成交界不同丙1500", "合成僅舊日誌不重複1500"],
+            )
+
+            # 盤中升級建立 JSONL（15:00:02 起）
+            jsonl_rows = [
+                {"v": 1, "ts": "2026-12-19 15:00:02", "slug": "合成交界乙1500", "show": "1500", "aired": "14:59:30", "source": "local", "manual": False, "refresh": False},
+                # 12:18:00 若有同節 other 重複於補齊後 15 分鐘內會去重；此處在 15:10:00 為新事件
+                {"v": 1, "ts": "2026-12-19 15:10:00", "slug": "合成下午丁1500", "show": "1500", "aired": "15:09:30", "source": "other", "manual": False, "refresh": False},
+            ]
+            (ev_dir / "20261219.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in jsonl_rows) + "\n",
+                encoding="utf-8",
+            )
+            evs_mixed = sources.write_events(day, log_dir, start="02:00", events_dir=ev_dir)
+            self.assertEqual(
+                [(e.slug, e.when, e.show, e.other) for e in evs_mixed],
+                [
+                    ("合成上午甲1200", datetime(2026, 12, 19, 12, 10, 0), "1200", False),
+                    ("合成交界不同丙1500", datetime(2026, 12, 19, 15, 0, 0), "1500", False),
+                    ("合成交界乙1500", datetime(2026, 12, 19, 15, 0, 2), "1500", False),
+                    ("合成下午丁1500", datetime(2026, 12, 19, 15, 10, 0), "1500", True),
+                ],
+            )
+
+    def test_jsonl_boundary_cross_show_unified_dedup_and_quiet_since(self) -> None:
+        day = date(2026, 12, 19)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            log_dir = base / "logs"
+            ev_dir = base / "aired-events"
+            log_dir.mkdir()
+            ev_dir.mkdir()
+            log_text = "\n".join([
+                "2026-12-19 14:50:00 [自動] 節次 1400｜範圍 13:55:00（硬時間）～ 14:55:00（1500 硬時間）",
+                "2026-12-19 14:54:00 [寫入] 成功：1 則（合成舊日誌同節1400）｜播出 14:53:30",
+                "2026-12-19 14:57:00 [自動] 節次 1400",
+                "2026-12-19 14:59:59 [寫入] 成功：1 則（合成跨節交界）｜播出 14:54:50",
+                # 6 分鐘靜默停擺（15:00:00 -> 15:06:00）
+                "2026-12-19 15:00:00 [自動] 節次 1500｜範圍 14:55:00（硬時間）～ 15:55:00（1600 硬時間）",
+                "2026-12-19 15:06:00 [自動] 節次 1500",
+            ])
+            (log_dir / "inews-20261219.log").write_text(log_text, encoding="utf-8")
+            jsonl_rows = [
+                # 同 slug 但節次不同（1500 != 1400），即使在 5 秒內仍保留
+                {"v": 1, "ts": "2026-12-19 15:00:02", "slug": "合成跨節交界", "show": "1500", "aired": "14:59:30", "source": "local", "manual": False, "refresh": False},
+                # 與 backfill 14:54:00 同節(1400)且 15 分鐘內的 other（無 refresh）應由統一 last_seen 去重
+                {"v": 1, "ts": "2026-12-19 15:02:00", "slug": "合成舊日誌同節1400", "show": "1400", "aired": "14:53:30", "source": "other", "manual": False, "refresh": False},
+                # 無 aired 時對照 log quiet_gaps 取得 quiet_since
+                {"v": 1, "ts": "2026-12-19 15:07:00", "slug": "合成停擺補寫1500", "show": "1500", "aired": "", "source": "local", "manual": False, "refresh": False},
+            ]
+            (ev_dir / "20261219.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in jsonl_rows) + "\n",
+                encoding="utf-8",
+            )
+            evs = sources.write_events(day, log_dir, start="02:00", events_dir=ev_dir)
+            self.assertEqual(
+                [(e.slug, e.show, e.when, e.quiet_since) for e in evs],
+                [
+                    ("合成舊日誌同節1400", "1400", datetime(2026, 12, 19, 14, 54, 0), None),
+                    ("合成跨節交界", "1400", datetime(2026, 12, 19, 14, 59, 59), None),
+                    ("合成跨節交界", "1500", datetime(2026, 12, 19, 15, 0, 2), None),
+                    ("合成停擺補寫1500", "1500", datetime(2026, 12, 19, 15, 7, 0), datetime(2026, 12, 19, 15, 0, 0)),
+                ],
+            )
+
+    def test_jsonl_utf8_bom_on_line_1_parsed_without_warning(self) -> None:
+        day = date(2026, 12, 19)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            log_dir = base / "logs"
+            ev_dir = base / "aired-events"
+            log_dir.mkdir()
+            ev_dir.mkdir()
+            rows = [
+                {"v": 1, "ts": "2026-12-19 18:05:00", "slug": "合成BOM首行1800", "show": "1800", "aired": "18:04:30", "source": "local", "manual": False, "refresh": True},
+                {"v": 1, "ts": "2026-12-19 18:06:00", "slug": "合成BOM次行1800", "show": "1800", "aired": "18:05:30", "source": "other", "manual": False, "refresh": False},
+            ]
+            payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n").encode("utf-8")
+            (ev_dir / "20261219.jsonl").write_bytes(b"\xef\xbb\xbf" + payload)
+            with self.assertNoLogs("news_cut.sources", level="WARNING"):
+                evs = sources.write_events(day, log_dir, start="02:00", events_dir=ev_dir)
+                sigs = sources.refresh_signals(day, log_dir, start="02:00", events_dir=ev_dir)
+            self.assertEqual([e.slug for e in evs], ["合成BOM首行1800", "合成BOM次行1800"])
+            self.assertTrue(evs[0].refresh)
+            self.assertTrue(sources.has_refresh_near(sigs, "合成BOM首行1800", datetime(2026, 12, 19, 18, 5, 0)))
 
 
 if __name__ == "__main__":

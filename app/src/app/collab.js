@@ -162,6 +162,55 @@
     otherWrittenLogged.slugs.clear();
   }
 
+  function reconcileConfirmedWrites(targets) {
+    if (!S.unconfirmedWrites.length) return;
+    const { confirmed } = L.reconcileUnconfirmedWrites(S.unconfirmedWrites, targets, slugOf);
+    S.unconfirmedWrites = [];
+    if (!confirmed.length) return;
+
+    const confirmedItems = confirmed.map((c) => c.item);
+    L.recordAutoWrite(
+      confirmedItems,
+      {
+        writtenKeys: S.writtenKeys,
+        writtenSlugs: S.writtenSlugs,
+        writtenStories: S.writtenStories,
+        writtenPrints: S.writtenPrints,
+      },
+      slugOf,
+    );
+    for (const c of confirmed) {
+      const s = slugOf(c.item);
+      S.refreshArmed.delete(c.item.inews?.show ? `${c.item.inews.show}|${s}` : s);
+      L.noteWriteTimes([c.item], c.entry.writeAt ?? Date.now(), S.writeSync, slugOf);
+      if (typeof c.entry.pendingLastShow === "string" && !c.entry.manual) {
+        S.lastWrittenShow = c.entry.pendingLastShow;
+      }
+    }
+    App.saveWriteSession();
+    App.noteWriteForStatusBar(confirmedItems.length);
+    for (const isManual of [false, true]) {
+      const group = confirmed.filter((c) => Boolean(c.entry.manual) === isManual);
+      if (!group.length) continue;
+      const baseNote = L.writeLogNote(group.map((c) => c.item), [], "", slugOf, (i) => outputFieldsOf(i).time);
+      const refreshed = group.filter((c) => c.entry.refresh).map((c) => c.entry.slug).filter(Boolean);
+      const suffix = refreshed.length && !baseNote.includes("｜抓新 ") ? `｜抓新 ${refreshed.join("、")}` : "";
+      if (baseNote) logDecision(`[寫入] 補認：${isManual ? "手動寫入 " : ""}${baseNote}${suffix}`);
+    }
+    const events = confirmed.map((c) => ({
+      slug: c.entry.slug,
+      show: c.entry.show ?? "",
+      aired: L.normalizeAiredTime(c.entry.aired || outputFieldsOf(c.item).time),
+      source: "local",
+      manual: Boolean(c.entry.manual),
+      refresh: Boolean(c.entry.refresh),
+    }));
+    invoke("record_aired_events", { events }).catch((err) => {
+      console.warn("補認事件寫入 aired-events 失敗", err);
+      App.noteOnce("aired-events", `[事件檔] 警告：補認事件寫入 aired-events 失敗：${err}`);
+    });
+  }
+
   function noteOtherWritten(targets) {
     if (otherWrittenLogged.day !== S.compareDay) {
       otherWrittenLogged.day = S.compareDay;
@@ -172,10 +221,25 @@
       writtenSlugs: S.writtenSlugs,
       writtenPrints: S.writtenPrints,
       loggedSlugs: otherWrittenLogged.slugs,
+      refreshArmed: S.refreshArmed,
       slugOf,
       timeOf: (i) => outputFieldsOf(i).time,
     });
     if (entries.length && logLine) logDecision(logLine);
+    if (entries.length) {
+      const events = entries.map((e) => ({
+        slug: e.slug,
+        show: e.item.inews?.show ?? "",
+        aired: L.normalizeAiredTime(outputFieldsOf(e.item).time),
+        source: "other",
+        manual: false,
+        refresh: Boolean(e.refresh),
+      }));
+      invoke("record_aired_events", { events }).catch((err) => {
+        console.warn("別台寫入事件記進 aired-events 失敗", err);
+        App.noteOnce("aired-events", `[事件檔] 警告：別台寫入事件記進 aired-events 失敗：${err}`);
+      });
+    }
   }
 
   async function compareWithCollabDoc({ silent = false, skipUnknownReview = false } = {}) {
@@ -219,6 +283,7 @@
         item.included = L.decideInclusion(r, item.defaultIncluded, item.userIncluded);
         if (L.isOutputBucket(item.bucket) || item.included) matched.push(r);
       }
+      reconcileConfirmedWrites(targets);
       L.holdDeleted(targets, S.writeSync.deletedSlugs, slugOf);
       noteOtherWritten(targets);
       const { toCut, keepRefresh, removed, alreadyIn } = L.summarizeMatches(matched);

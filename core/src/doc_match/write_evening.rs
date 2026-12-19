@@ -80,6 +80,10 @@ pub struct WritePart {
 pub struct WriteFilter {
     pub text: String,
     pub dropped: Vec<String>,
+    /// 僅含被濾掉的「稿件」slug（不含分隔線），供前端顯示略過提示與事件追蹤。
+    pub dropped_slugs: Vec<String>,
+    /// 被濾掉的「稿件」在傳入 `parts` 中的索引（不含分隔線），供後端對齊 `event_metas`。
+    pub dropped_indices: Vec<usize>,
 }
 
 /// 只比對今天段落，濾除已存在於文件（`InDoc`）的稿件與重複分隔線；`header` 僅在今天段落尚缺且仍有內容時補上。
@@ -110,7 +114,9 @@ pub fn filter_write_parts_with_prelist(
 
     let mut kept: Vec<String> = Vec::new();
     let mut dropped = Vec::new();
-    for part in parts {
+    let mut dropped_slugs = Vec::new();
+    let mut dropped_indices = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
         if part.text.trim().is_empty() {
             continue;
         }
@@ -118,6 +124,8 @@ pub fn filter_write_parts_with_prelist(
             Some(slug) => {
                 if match_entry(slug, "", scope, refresh_keywords).status == MatchStatus::InDoc {
                     dropped.push(slug.clone());
+                    dropped_slugs.push(slug.clone());
+                    dropped_indices.push(idx);
                 } else {
                     kept.push(part.text.clone());
                 }
@@ -151,7 +159,7 @@ pub fn filter_write_parts_with_prelist(
     }
 
     if kept.is_empty() {
-        return WriteFilter { text: String::new(), dropped };
+        return WriteFilter { text: String::new(), dropped, dropped_slugs, dropped_indices };
     }
     let prelist: Vec<&str> = prelist.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
     let body = if !prelist.is_empty() && prelist_wanted(doc_text, today, previous) {
@@ -165,5 +173,5 @@ pub fn filter_write_parts_with_prelist(
         Some(h) if header_needed => format!("{h}\n{body}"),
         _ => body,
     };
-    WriteFilter { text, dropped }
+    WriteFilter { text, dropped, dropped_slugs, dropped_indices }
 }

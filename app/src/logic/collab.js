@@ -71,27 +71,49 @@
     const list = entries.map((e) => (e && "item" in e && "slug" in e ? e : { item: e, slug: slugOf(e) }));
     const slugs = list.map((e) => e.slug);
     const aired = formatAiredPart(list.map((e) => e.item), timeOf);
-    return `[別台寫入] 已在文件、不是這台寫的：${slugs.length} 則（${slugs.join("、")}）${aired}`;
+    const refreshed = list.filter((e) => e.refresh).map((e) => e.slug).filter(Boolean);
+    return (
+      `[別台寫入] 已在文件、不是這台寫的：${slugs.length} 則（${slugs.join("、")}）` +
+      aired +
+      (refreshed.length ? `｜抓新 ${refreshed.join("、")}` : "")
+    );
   }
 
-  /** 整理本輪應記進 `[別台寫入]` 的項目與紀錄行（含清除 `keep_refresh` 的舊紀錄）。 */
-  function collectOtherWritten(targets, { writtenStories, writtenSlugs, writtenPrints, loggedSlugs, slugOf, timeOf } = {}) {
+  /** 整理本輪應記進 `[別台寫入]` 的項目與紀錄行（含清除 `keep_refresh` 的舊紀錄，及 `refreshArmed` 解鎖二次寫入）。 */
+  function collectOtherWritten(
+    targets,
+    { writtenStories, writtenSlugs, writtenPrints, loggedSlugs, refreshArmed, slugOf, timeOf } = {},
+  ) {
     const ownWritten = new Set();
     for (const s of writtenStories?.values?.() ?? []) {
       if (s?.slug) ownWritten.add(s.show ? `${s.show}|${s.slug}` : s.slug);
     }
+    const effectivePrints = refreshArmed?.size ? new Set(writtenPrints ?? []) : writtenPrints;
     const clearedSlugs = [];
     for (const t of targets ?? []) {
       const s = slugOf(t);
       if (!t?.inews && s && writtenSlugs?.has(s)) ownWritten.add(s);
-      if (t?.matchStatus === "keep_refresh" && s) {
-        const showKey = t.inews?.show ? `${t.inews.show}|${s}` : s;
+      if (!s) continue;
+      const showKey = t.inews?.show ? `${t.inews.show}|${s}` : s;
+      if (t?.matchStatus === "keep_refresh") {
         loggedSlugs?.delete(showKey);
         clearedSlugs.push(showKey);
+        if (!t.alreadyInDoc) refreshArmed?.add(showKey);
+      }
+      if (refreshArmed?.has(showKey) && !(t?.matchStatus === "keep_refresh" && !t.alreadyInDoc)) {
+        ownWritten.delete(showKey);
+        if (!t?.inews) ownWritten.delete(s);
+        loggedSlugs?.delete(showKey);
+        const print = contentPrint(t);
+        if (print) effectivePrints?.delete(print);
       }
     }
-    const entries = otherWrittenEntries(targets, ownWritten, loggedSlugs ?? new Set(), slugOf, writtenPrints);
-    for (const e of entries) loggedSlugs?.add(e.showKey);
+    const entries = otherWrittenEntries(targets, ownWritten, loggedSlugs ?? new Set(), slugOf, effectivePrints);
+    for (const e of entries) {
+      loggedSlugs?.add(e.showKey);
+      e.refresh = Boolean(refreshArmed?.has(e.showKey));
+      refreshArmed?.delete(e.showKey);
+    }
     return {
       entries,
       clearedSlugs,

@@ -72,6 +72,7 @@
     "allow-cut-runtime-status",
     "allow-cut-runtime-install",
     "allow-cut-runtime-install-from-file",
-    "allow-cut-notify"
+    "allow-cut-notify",
+    "allow-record-aired-events"
   ]
 }

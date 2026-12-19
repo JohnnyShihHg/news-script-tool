@@ -11,7 +11,7 @@ mod types;
 pub use ftp::test_connection;
 pub use store::{
     append_log, broadcast_date, broadcast_days, read_search_story, show_day_order, taipei_now,
-    write_rundown, write_search,
+    write_rundown, write_search, LOG_KEEP_DAYS,
 };
 pub(crate) use store::day_offset;
 pub use sync::{taipei_seconds_of_day, InewsState};

@@ -5,11 +5,17 @@
 """
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+
+_LOGGER = logging.getLogger("news_cut.sources")
+_TAIPEI_TZ = timezone(timedelta(hours=8))
+_VALID_EVENT_SOURCES = {"local", "other", "dropped_in_doc"}
 
 LOG_DIR = Path(os.environ.get("APPDATA", "")) / "ebc" / "news-script-tool" / "logs"
 # 2B 帶長掃描的每日 txt 資料夾。位址不寫在程式裡（程式碼公開）：文稿工具設定用環境變數帶進來，
@@ -149,12 +155,95 @@ def section_for_aired(ranges: dict[str, tuple[datetime, datetime]], aired: datet
     return max(matches, key=lambda x: x[0])[1] if matches else ""
 
 
-def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> list[WriteEvent]:
+def _parse_jsonl_ts(value: object) -> datetime | None:
+    """Parse JSONL `ts` ('YYYY-MM-DD HH:MM:SS' or ISO-8601); offset-aware values convert to UTC+8 naive."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(_TAIPEI_TZ).replace(tzinfo=None)
+    return dt
+
+
+def _iter_jsonl_events(jsonl_path: Path) -> list[tuple[datetime, str, str, str, str, bool, bool]]:
+    """Read and validate `aired-events/YYYYMMDD.jsonl` lines; warn and skip corrupt/invalid rows."""
+    try:
+        text = jsonl_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        _LOGGER.warning("讀取 aired-events 失敗（%s）：%s", jsonl_path, exc)
+        return []
+    rows: list[tuple[datetime, str, str, str, str, bool, bool]] = []
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        try:
+            obj = json.loads(raw_line)
+        except ValueError as exc:
+            _LOGGER.warning("略過損毀的 aired-events 第 %d 行：JSON 解析失敗 (%s)", lineno, exc)
+            continue
+        if not isinstance(obj, dict):
+            _LOGGER.warning("略過損毀的 aired-events 第 %d 行：非 JSON 物件", lineno)
+            continue
+        ver = obj.get("v")
+        if isinstance(ver, bool) or ver != 1:
+            _LOGGER.warning("略過損毀的 aired-events 第 %d 行：不支援的版本 v=%r", lineno, ver)
+            continue
+        slug_raw = obj.get("slug")
+        if not isinstance(slug_raw, str) or not slug_raw.strip():
+            _LOGGER.warning("略過損毀的 aired-events 第 %d 行：缺少有效 slug", lineno)
+            continue
+        when = _parse_jsonl_ts(obj.get("ts"))
+        if when is None:
+            _LOGGER.warning("略過損毀的 aired-events 第 %d 行：ts 無法解析 (%r)", lineno, obj.get("ts"))
+            continue
+        source = obj.get("source")
+        if not isinstance(source, str) or source not in _VALID_EVENT_SOURCES:
+            _LOGGER.warning("略過損毀的 aired-events 第 %d 行：無效 source=%r", lineno, source)
+            continue
+        show_raw = obj.get("show")
+        show = show_raw.strip() if isinstance(show_raw, str) else ""
+        aired_raw = obj.get("aired")
+        aired_str = aired_raw.strip() if isinstance(aired_raw, str) else ""
+        rows.append((
+            when,
+            slug_raw.strip(),
+            show,
+            aired_str,
+            source,
+            bool(obj.get("manual", False)),
+            bool(obj.get("refresh", False)),
+        ))
+    return rows
+
+
+def _quiet_for(when: datetime, quiet_gaps: list[tuple[datetime, datetime]]) -> datetime | None:
+    for gap_start, gap_end in reversed(quiet_gaps):
+        if 0 <= (when - gap_end).total_seconds() <= QUIET_AFTER_SECONDS:
+            return gap_start
+    return None
+
+
+def write_events(
+    day: date,
+    log_dir: Path = LOG_DIR,
+    start: str | None = None,
+    events_dir: Path | None = None,
+) -> list[WriteEvent]:
     """Every slug written on broadcast day `day`, in log order (one entry per write, repeats kept)."""
     boundary = start or day_start()
-    out = []
-    last_seen: dict[str, tuple[datetime, str]] = {}
     show_ranges: dict[str, tuple[datetime, datetime]] = {}
+    quiet_gaps: list[tuple[datetime, datetime]] = []
+    raw_log_events: list[tuple[WriteEvent, str]] = []
     cur_show = ""
     last = gap_start = gap_end = None
     for line in log_lines(day, log_dir, boundary):
@@ -164,6 +253,7 @@ def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -
             if last is not None and (t - last).total_seconds() >= QUIET_GAP_SECONDS:
                 # Tool pause >= QUIET_GAP_SECONDS: back-filled writes after resume search from gap_start.
                 gap_start, gap_end = last, t
+                quiet_gaps.append((gap_start, gap_end))
             last = t
         sm = SECTION_RE.match(line)
         if sm:
@@ -186,23 +276,72 @@ def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -
                 continue
             aired = _aired_at(times[n] if n < len(times) else "", when)
             ev_show = section_for_aired(show_ranges, aired) if aired is not None else ""
-            effective_show = ev_show or cur_show
             quiet = gap_start if gap_end is not None and (when - gap_end).total_seconds() <= QUIET_AFTER_SECONDS else None
             is_ref = slug in refreshed
-            if other and slug in last_seen:
-                prev_when, prev_show = last_seen[slug]
-                # 12/09 21:51 重裝重開後同節短時間內重複記成 [別台寫入] 的仍擋掉；
-                # 跨節次（例 1200→1800）或間隔較久的別台抓新保留給 auto.py 判斷（0.4.27）。
-                same_show = (not effective_show) or (not prev_show) or (effective_show == prev_show)
-                if not is_ref and same_show and (when - prev_when) < timedelta(minutes=OTHER_REPEAT_WINDOW_MINUTES):
-                    continue
-            out.append(WriteEvent(when, slug, bool(m[2]), aired, quiet, refresh=is_ref, other=other, show=ev_show))
-            last_seen[slug] = (when, effective_show)
+            ev = WriteEvent(when, slug, bool(m[2]), aired, quiet, refresh=is_ref, other=other, show=ev_show)
+            raw_log_events.append((ev, cur_show))
+
+    ev_dir = Path(events_dir) if events_dir is not None else (Path(log_dir).parent / "aired-events")
+    jsonl_path = ev_dir / f"{day:%Y%m%d}.jsonl"
+    if not jsonl_path.is_file():
+        merged = raw_log_events
+    else:
+        jsonl_items: list[tuple[WriteEvent, str]] = []
+        for when, slug, show_from_json, aired_str, source, manual, refresh in _iter_jsonl_events(jsonl_path):
+            aired = _aired_at(aired_str, when) if aired_str else None
+            ev_show = show_from_json or (section_for_aired(show_ranges, aired) if aired is not None else "")
+            quiet = _quiet_for(when, quiet_gaps) if aired is None else None
+            ev = WriteEvent(
+                when,
+                slug,
+                manual,
+                aired,
+                quiet,
+                refresh=refresh,
+                other=(source != "local"),
+                show=ev_show,
+            )
+            jsonl_items.append((ev, ""))
+        jsonl_first_ts = min((ev.when for ev, _ in jsonl_items), default=None)
+        if jsonl_first_ts is None:
+            merged = raw_log_events
+        else:
+            backfill = [
+                (ev, fb)
+                for ev, fb in raw_log_events
+                if ev.when < jsonl_first_ts
+                and not any(
+                    abs((j_ev.when - ev.when).total_seconds()) <= 5
+                    and j_ev.slug == ev.slug
+                    and (not ev.show or not j_ev.show or ev.show == j_ev.show)
+                    for j_ev, _ in jsonl_items
+                )
+            ]
+            merged = sorted(backfill + jsonl_items, key=lambda pair: pair[0].when)
+
+    out: list[WriteEvent] = []
+    last_seen: dict[str, tuple[datetime, str]] = {}
+    for ev, fallback_show in merged:
+        effective_show = ev.show or fallback_show
+        if ev.other and ev.slug in last_seen:
+            prev_when, prev_show = last_seen[ev.slug]
+            # 12/09 21:51 重裝重開後同節短時間內重複記成 [別台寫入] 的仍擋掉；
+            # 跨節次（例 1200→1800）或間隔較久的別台抓新保留給 auto.py 判斷（0.4.27）。
+            same_show = (not effective_show) or (not prev_show) or (effective_show == prev_show)
+            if not ev.refresh and same_show and (ev.when - prev_when) < timedelta(minutes=OTHER_REPEAT_WINDOW_MINUTES):
+                continue
+        out.append(ev)
+        last_seen[ev.slug] = (ev.when, effective_show)
     return out
 
 
-def refresh_signals(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> dict[str, list[datetime]]:
-    """slug -> timestamps where the script tool logged a 抓新 signal ([重播抓新]、[校正略過]…抓新、｜抓新)."""
+def refresh_signals(
+    day: date,
+    log_dir: Path = LOG_DIR,
+    start: str | None = None,
+    events_dir: Path | None = None,
+) -> dict[str, list[datetime]]:
+    """slug -> timestamps where the script tool logged a 抓新 signal ([重播抓新]、[校正略過]…抓新、｜抓新, or JSONL refresh=True)."""
     out: dict[str, list[datetime]] = {}
     for line in log_lines(day, log_dir, start):
         m = REFRESH_LOG_RE.match(line)
@@ -217,6 +356,14 @@ def refresh_signals(day: date, log_dir: Path = LOG_DIR, start: str | None = None
             when = datetime.strptime(wm[1], "%Y-%m-%d %H:%M:%S")
             for slug in (s.strip() for s in wm[5].split("、") if s.strip()):
                 out.setdefault(slug, []).append(when)
+    ev_dir = Path(events_dir) if events_dir is not None else (Path(log_dir).parent / "aired-events")
+    jsonl_path = ev_dir / f"{day:%Y%m%d}.jsonl"
+    if jsonl_path.is_file():
+        for when, slug, _, _, _, _, refresh in _iter_jsonl_events(jsonl_path):
+            if refresh:
+                times = out.setdefault(slug, [])
+                if when not in times:
+                    times.append(when)
     return out
 
 

@@ -346,3 +346,201 @@ mod window_size_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+mod collab_write_events_tests {
+    use crate::aired_events::{append_aired_events_at, AiredEventSource};
+    use crate::collab_doc::{
+        build_aired_events_from_parts, reconstruct_actual_log_note, CheckedAppendDto,
+        WriteEventMeta,
+    };
+    use chrono::NaiveDate;
+    use news_script_core::doc_match::{filter_write_parts_with_prelist, WritePart};
+
+    fn story(slug: &str) -> WritePart {
+        WritePart {
+            slug: Some(slug.to_string()),
+            text: format!("{slug} SOT 18:00:00\n合成標題\n\n合成內文\n#合成"),
+        }
+    }
+
+    fn divider(text: &str) -> WritePart {
+        WritePart { slug: None, text: text.to_string() }
+    }
+
+    fn meta(show: &str, aired: &str, refresh: bool) -> WriteEventMeta {
+        WriteEventMeta {
+            show: show.to_string(),
+            aired: aired.to_string(),
+            refresh,
+        }
+    }
+
+    #[test]
+    fn partial_drop_separates_dropped_in_doc_from_local_and_ignores_dividers() {
+        let parts = vec![
+            divider("==== 18 ===="),
+            story("合成甲1800"),
+            story("合成乙1800"),
+            divider("==== 19 ===="),
+        ];
+        let metas = vec![
+            meta("", "", false),
+            meta("1800", "18:05:10", false),
+            meta("1800", "9:08:00", true),
+            meta("", "", false),
+        ];
+        let doc = "==========1219==========\n==== 18 ====\n合成甲1800 SOT 18:05:10\n";
+        let filtered = filter_write_parts_with_prelist(
+            &parts,
+            Some("==========1219=========="),
+            &[],
+            doc,
+            "1219",
+            "1218",
+            &["抓新".to_string()],
+        );
+        assert_eq!(filtered.dropped, vec!["==== 18 ====", "合成甲1800"]);
+        assert_eq!(filtered.dropped_slugs, vec!["合成甲1800"]);
+        assert_eq!(filtered.dropped_indices, vec![1]);
+
+        let dropped_events = build_aired_events_from_parts(
+            &parts,
+            Some(&metas),
+            &filtered.dropped_indices,
+            false,
+            true,
+        );
+        assert_eq!(dropped_events.len(), 1);
+        assert_eq!(dropped_events[0].slug, "合成甲1800");
+        assert_eq!(dropped_events[0].show, "1800");
+        assert_eq!(dropped_events[0].source, AiredEventSource::DroppedInDoc);
+        assert!(!dropped_events[0].refresh);
+
+        let local_events = build_aired_events_from_parts(
+            &parts,
+            Some(&metas),
+            &filtered.dropped_indices,
+            false,
+            false,
+        );
+        assert_eq!(local_events.len(), 1);
+        assert_eq!(local_events[0].slug, "合成乙1800");
+        assert_eq!(local_events[0].show, "1800");
+        assert_eq!(local_events[0].aired, "9:08:00");
+        assert_eq!(local_events[0].source, AiredEventSource::Local);
+        assert!(local_events[0].refresh);
+
+        let note = reconstruct_actual_log_note(
+            &parts,
+            Some(&metas),
+            &filtered.dropped_indices,
+            Some("==========1219=========="),
+            doc,
+            ("1219", "1218"),
+            false,
+        );
+        assert_eq!(
+            note,
+            "1 則（合成乙1800）｜分隔線 ==== 19 ====｜播出 9:08:00｜抓新 合成乙1800"
+        );
+    }
+
+    #[test]
+    fn reconstruct_log_note_rejects_out_of_bounds_aired_time() {
+        let parts = vec![story("合成甲1800"), story("合成乙1800"), story("合成丙1800")];
+        let metas = vec![
+            meta("1800", "18:00:00", false),
+            meta("1800", "12:60:00", false),
+            meta("1800", "9:05:00", false),
+        ];
+        let doc = "==========1219==========\n合成甲1800 SOT 18:00:00\n";
+        let note = reconstruct_actual_log_note(
+            &parts,
+            Some(&metas),
+            &[0],
+            None,
+            doc,
+            ("1219", "1218"),
+            false,
+        );
+        assert_eq!(note, "2 則（合成乙1800、合成丙1800）｜播出 -、9:05:00");
+
+        let only_invalid = reconstruct_actual_log_note(
+            &parts[..2],
+            Some(&metas[..2]),
+            &[0],
+            None,
+            doc,
+            ("1219", "1218"),
+            false,
+        );
+        assert_eq!(only_invalid, "1 則（合成乙1800）");
+    }
+
+    #[test]
+    fn reconstruct_log_note_handles_only_divider_kept_manual_header_and_missing_metas() {
+        let parts = vec![story("合成甲1800"), divider("==== 19 ====")];
+        let doc = "==========1218==========\n合成甲1800 SOT 18:05:10\n";
+        let note = reconstruct_actual_log_note(
+            &parts,
+            None,
+            &[0],
+            Some("==========1219=========="),
+            doc,
+            ("1219", "1218"),
+            true,
+        );
+        assert_eq!(
+            note,
+            "手動寫入 0 則｜分隔線 ==== 19 ====｜日期分隔線 ==========1219=========="
+        );
+    }
+
+    #[test]
+    fn checked_append_dto_serializes_timed_out_and_dropped_slugs() {
+        let dto = CheckedAppendDto {
+            message: None,
+            timed_out: true,
+            dropped: vec!["==== 18 ====".to_string(), "合成甲1800".to_string()],
+            dropped_slugs: vec!["合成甲1800".to_string()],
+        };
+        let v = serde_json::to_value(&dto).unwrap();
+        assert_eq!(v["message"], serde_json::Value::Null);
+        assert_eq!(v["timed_out"], true);
+        assert_eq!(v["dropped"], serde_json::json!(["==== 18 ====", "合成甲1800"]));
+        assert_eq!(v["dropped_slugs"], serde_json::json!(["合成甲1800"]));
+    }
+
+    #[test]
+    fn midnight_2400_write_and_bad_dir_do_not_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "nst-main-aired-events-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parts = vec![story("合成跨夜2400"), story("合成已寫2400")];
+        let metas = vec![meta("2400", "24:05:00", false), meta("2400", "24:02:00", false)];
+        let dropped_events = build_aired_events_from_parts(&parts, Some(&metas), &[1], false, true);
+        let local_events = build_aired_events_from_parts(&parts, Some(&metas), &[1], false, false);
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 20)
+            .unwrap()
+            .and_hms_opt(0, 10, 0)
+            .unwrap();
+        assert_eq!(append_aired_events_at(&dir, now, "02:00", &dropped_events).unwrap(), 1);
+        assert_eq!(append_aired_events_at(&dir, now, "02:00", &local_events).unwrap(), 1);
+
+        let raw = std::fs::read_to_string(dir.join("20261219.jsonl")).unwrap();
+        let lines: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["source"], "dropped_in_doc");
+        assert_eq!(lines[0]["aired"], "24:02:00");
+        assert_eq!(lines[1]["source"], "local");
+        assert_eq!(lines[1]["aired"], "24:05:00");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

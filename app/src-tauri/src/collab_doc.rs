@@ -1,5 +1,8 @@
 //! 協作文件比對、大量變動防呆、安全寫入與時間校正。
 
+use crate::aired_events::{
+    normalize_aired, record_aired_events_now, AiredEventInput, AiredEventSource,
+};
 use crate::collab_bridge::{
     append_error_for_frontend, collab_turn, eval_in_collab_and_wait, eval_in_collab_locked,
     scrape_collab_text, COLLAB_EVAL_TIMEOUT,
@@ -7,7 +10,11 @@ use crate::collab_bridge::{
 use crate::collab_scripts::{build_append_script, build_correct_script, SCRAPE_SCRIPT};
 use crate::storage::{app_subdir, atomic_write, log_decision};
 use crate::{inews, lock_or_recover, require_main_window, AppState};
+use news_script_core::doc_match::{
+    day_sections, filter_write_parts_with_prelist, show_divider_key, WritePart,
+};
 use serde::{Deserialize, Serialize};
+use tauri::Manager;
 
 /// 協作文件大量變動偵測：扣掉工具自身寫入後若單輪增減超過門檻，暫停寫入與時間校正。
 #[derive(Default)]
@@ -126,27 +133,171 @@ pub async fn export_collab_text(
     scrape_collab_text(&app, &state).await
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct WriteEventMeta {
+    #[serde(default)]
+    pub show: String,
+    #[serde(default)]
+    pub aired: String,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckedAppendDto {
-    message: Option<String>,
-    dropped: Vec<String>,
+    pub message: Option<String>,
+    pub timed_out: bool,
+    pub dropped: Vec<String>,
+    pub dropped_slugs: Vec<String>,
+}
+
+fn is_valid_log_aired(raw: &str) -> bool {
+    !normalize_aired(raw).is_empty()
+}
+
+pub(crate) fn build_aired_events_from_parts(
+    parts: &[WritePart],
+    event_metas: Option<&[WriteEventMeta]>,
+    dropped_indices: &[usize],
+    manual: bool,
+    select_dropped: bool,
+) -> Vec<AiredEventInput> {
+    let mut out = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if part.text.trim().is_empty() {
+            continue;
+        }
+        let Some(slug) = &part.slug else {
+            continue;
+        };
+        let is_dropped = dropped_indices.contains(&idx);
+        if is_dropped != select_dropped {
+            continue;
+        }
+        let meta = event_metas.and_then(|ms| ms.get(idx));
+        out.push(AiredEventInput {
+            slug: slug.trim().to_string(),
+            show: meta.map_or_else(String::new, |m| m.show.trim().to_string()),
+            aired: meta.map_or_else(String::new, |m| m.aired.trim().to_string()),
+            source: if select_dropped {
+                AiredEventSource::DroppedInDoc
+            } else {
+                AiredEventSource::Local
+            },
+            manual,
+            refresh: meta.is_some_and(|m| m.refresh),
+        });
+    }
+    out
+}
+
+pub(crate) fn reconstruct_actual_log_note(
+    parts: &[WritePart],
+    event_metas: Option<&[WriteEventMeta]>,
+    dropped_indices: &[usize],
+    header: Option<&str>,
+    doc_text: &str,
+    days_mmdd: (&str, &str),
+    manual: bool,
+) -> String {
+    let (today, previous) = days_mmdd;
+    let days = day_sections(doc_text, today, previous);
+    let scope: &str = if days.has_dividers {
+        days.today.as_deref().unwrap_or("")
+    } else {
+        doc_text
+    };
+    let scope_lines: Vec<&str> = scope.lines().map(str::trim).collect();
+
+    let mut slugs = Vec::new();
+    let mut aireds = Vec::new();
+    let mut refreshed = Vec::new();
+    let mut kept_dividers = Vec::new();
+
+    for (idx, part) in parts.iter().enumerate() {
+        if part.text.trim().is_empty() {
+            continue;
+        }
+        match &part.slug {
+            Some(slug) => {
+                if dropped_indices.contains(&idx) {
+                    continue;
+                }
+                let s = slug.trim();
+                slugs.push(s.to_string());
+                if let Some(metas) = event_metas {
+                    let meta = metas.get(idx);
+                    let a = meta.map_or("", |m| m.aired.trim());
+                    aireds.push(if is_valid_log_aired(a) {
+                        a.to_string()
+                    } else {
+                        "-".to_string()
+                    });
+                    if meta.is_some_and(|m| m.refresh) && !s.is_empty() {
+                        refreshed.push(s.to_string());
+                    }
+                }
+            }
+            None => {
+                for b in part.text.split("\n\n").filter(|b| !b.trim().is_empty()) {
+                    let line = b.trim();
+                    let single = b.lines().filter(|l| !l.trim().is_empty()).count() == 1;
+                    let key = show_divider_key(line);
+                    let present = scope_lines
+                        .iter()
+                        .any(|l| *l == line || (key.is_some() && show_divider_key(l) == key));
+                    if !(single && present) {
+                        kept_dividers.push(line.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let header = header.map(str::trim).filter(|h| !h.is_empty());
+    let header_needed = header.is_some() && !(days.has_dividers && days.today.is_some());
+
+    let mut out = String::new();
+    if manual {
+        out.push_str("手動寫入 ");
+    }
+    out.push_str(&format!("{} 則", slugs.len()));
+    if !slugs.is_empty() {
+        out.push_str(&format!("（{}）", slugs.join("、")));
+    }
+    if !kept_dividers.is_empty() {
+        out.push_str(&format!("｜分隔線 {}", kept_dividers.join("、")));
+    }
+    if let Some(h) = header.filter(|_| header_needed) {
+        out.push_str(&format!("｜日期分隔線 {h}"));
+    }
+    if event_metas.is_some() && aireds.iter().any(|a| a != "-") {
+        out.push_str(&format!("｜播出 {}", aireds.join("、")));
+    }
+    if event_metas.is_some() && !refreshed.is_empty() {
+        out.push_str(&format!("｜抓新 {}", refreshed.join("、")));
+    }
+    out
 }
 
 /// 持 `collab_turn` 鎖執行「重讀文件 → 濾除已存在項目 → 寫入」，縮小雙機並發重寫視窗。
 #[tauri::command]
 pub async fn append_to_collab_doc_checked(
     window: tauri::Window,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    parts: Vec<news_script_core::doc_match::WritePart>,
+    parts: Vec<WritePart>,
     header: Option<String>,
     log_note: Option<String>,
     prelist: Option<Vec<String>>,
+    event_metas: Option<Vec<WriteEventMeta>>,
+    manual: Option<bool>,
 ) -> Result<CheckedAppendDto, String> {
     require_main_window(&window)?;
     if parts.iter().all(|p| p.text.trim().is_empty()) {
         return Err("沒有可寫入的內容。".to_string());
     }
+    let app = window.app_handle().clone();
+    let state = window.state::<AppState>();
+    let is_manual = manual.unwrap_or(false);
     let cfg = lock_or_recover(&state.config).clone();
     let (today, previous) =
         inews::broadcast_days(inews::taipei_now(), &cfg.inews.broadcast_day_start);
@@ -159,7 +310,7 @@ pub async fn append_to_collab_doc_checked(
         ));
     }
     let prelist = prelist.unwrap_or_default();
-    let filtered = news_script_core::doc_match::filter_write_parts_with_prelist(
+    let filtered = filter_write_parts_with_prelist(
         &parts,
         header.as_deref(),
         &prelist,
@@ -175,15 +326,44 @@ pub async fn append_to_collab_doc_checked(
             filtered.dropped.join("、")
         ));
     }
+    let dropped_events = build_aired_events_from_parts(
+        &parts,
+        event_metas.as_deref(),
+        &filtered.dropped_indices,
+        is_manual,
+        true,
+    );
+    if !dropped_events.is_empty() {
+        let _ = record_aired_events_now(&cfg, &dropped_events);
+    }
+
     if filtered.text.trim().is_empty() {
         if let Some(note) = &log_note {
             log_decision(&format!("[寫入] 整批都已經在文件裡，沒有寫入：{note}"));
         }
         return Ok(CheckedAppendDto {
             message: None,
+            timed_out: false,
             dropped: filtered.dropped,
+            dropped_slugs: filtered.dropped_slugs,
         });
     }
+
+    let actual_log_note = log_note.as_deref().map(|note| {
+        if filtered.dropped_indices.is_empty() {
+            note.to_string()
+        } else {
+            reconstruct_actual_log_note(
+                &parts,
+                event_metas.as_deref(),
+                &filtered.dropped_indices,
+                header.as_deref(),
+                &doc_text,
+                (&today, &previous),
+                is_manual,
+            )
+        }
+    });
 
     let r = eval_in_collab_locked(&app, &state, &build_append_script(&filtered.text)).await;
     let timed_out = matches!(&r, Err(e) if e == COLLAB_EVAL_TIMEOUT);
@@ -191,7 +371,7 @@ pub async fn append_to_collab_doc_checked(
         // 含逾時情況皆計入自身寫入行數，避免下一輪被誤判為大量變動。
         lock_or_recover(&state.bulk).own += filtered.text.lines().count() + 1;
     }
-    if let Some(note) = &log_note {
+    if let Some(note) = &actual_log_note {
         match &r {
             Ok(_) => log_decision(&format!("[寫入] 成功：{note}")),
             Err(_) if timed_out => log_decision(&format!(
@@ -200,11 +380,33 @@ pub async fn append_to_collab_doc_checked(
             Err(e) => log_decision(&format!("[寫入] 失敗：{note}｜{e}")),
         }
     }
-    let message = r.map_err(|e| append_error_for_frontend(&e))?;
-    Ok(CheckedAppendDto {
-        message: Some(message),
-        dropped: filtered.dropped,
-    })
+    match r {
+        Ok(message) => {
+            let local_events = build_aired_events_from_parts(
+                &parts,
+                event_metas.as_deref(),
+                &filtered.dropped_indices,
+                is_manual,
+                false,
+            );
+            if !local_events.is_empty() {
+                let _ = record_aired_events_now(&cfg, &local_events);
+            }
+            Ok(CheckedAppendDto {
+                message: Some(message),
+                timed_out: false,
+                dropped: filtered.dropped,
+                dropped_slugs: filtered.dropped_slugs,
+            })
+        }
+        Err(_) if timed_out => Ok(CheckedAppendDto {
+            message: None,
+            timed_out: true,
+            dropped: filtered.dropped,
+            dropped_slugs: filtered.dropped_slugs,
+        }),
+        Err(e) => Err(append_error_for_frontend(&e)),
+    }
 }
 
 #[derive(Deserialize)]

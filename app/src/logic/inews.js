@@ -54,6 +54,49 @@
     return item.inews ? `${item.inews.key}|${item.inews.version}` : null;
   }
 
+  /** 正規化播出時間為 "HH:MM:SS"（1 位數小時補零；允許 24:MM:SS；無效格式一律回 ""）。 */
+  function normalizeAiredTime(raw) {
+    const t = String(raw ?? "").trim();
+    const m = /^(\d{1,2}):([0-5]\d):([0-5]\d)$/.exec(t);
+    if (!m) return "";
+    const hh = Number(m[1]);
+    if (hh > 25) return "";
+    return `${String(hh).padStart(2, "0")}:${m[2]}:${m[3]}`;
+  }
+
+  /**
+   * 寫入腳本 10 秒逾時未確認後，下一輪重讀協作文件時核對：
+   * 依 `writtenKey` 或 `(show, slug)`（含資料夾無 `inews` 的 `show === ""`）匹配卡片；
+   * 確認已進文件者（`alreadyInDoc`、`removed && docInShow === true`、或帶標記/`prelisted` 且非 `crossDay` 之 `removed`）回傳於 `confirmed`；
+   * 仍為 `to_cut`（無 `matchedLine`）或 `keep_refresh` 等未進文件者回傳於 `cleared` 讓本輪重寫。
+   */
+  function reconcileUnconfirmedWrites(unconfirmed, items, slugOf) {
+    const confirmed = [];
+    const cleared = [];
+    const list = items ?? [];
+    for (const u of unconfirmed ?? []) {
+      if (!u) continue;
+      const item =
+        (u.key ? list.find((i) => writtenKey(i) === u.key) : null) ??
+        list.find((i) => (i.inews?.show ?? "") === (u.show ?? "") && slugOf(i) === u.slug);
+      if (!item) {
+        cleared.push({ entry: u, item: null });
+        continue;
+      }
+      const hasMarker = Boolean(u.hasMarker || item.prelisted);
+      const inDoc =
+        Boolean(item.alreadyInDoc) ||
+        (item.matchStatus === "removed" && item.docInShow === true) ||
+        (hasMarker && item.matchStatus === "removed" && !item.crossDay);
+      if (inDoc) {
+        confirmed.push({ entry: u, item });
+      } else {
+        cleared.push({ entry: u, item });
+      }
+    }
+    return { confirmed, cleared };
+  }
+
   /**
    * 工具寫過但文件找不到的稿：連續 `rounds` 輪對不到才處理。
    * 尚未確認推上伺服器者放行重寫（sync 遺失）；已確認同步後才消失者視為人工刪除，放入 `deleted` 不重寫。
@@ -648,18 +691,32 @@
   }
 
   function writeParts(pieces, slugOf, toText) {
+    return writePartsWithMeta(pieces, slugOf, toText, () => ({ show: "", aired: "", refresh: false })).parts;
+  }
+
+  function writePartsWithMeta(pieces, slugOf, toText, metaOf) {
     const parts = [];
+    const eventMetas = [];
+    const items = [];
     for (const p of pieces ?? []) {
       if (!p.items) {
-        if ((p.text ?? "").trim() !== "") parts.push({ text: p.text });
+        if ((p.text ?? "").trim() !== "") {
+          parts.push({ text: p.text });
+          eventMetas.push({ show: "", aired: "", refresh: false });
+          items.push(null);
+        }
         continue;
       }
       for (const item of p.items) {
         const text = toText([item]);
-        if ((text ?? "").trim() !== "") parts.push({ slug: slugOf(item), text });
+        if ((text ?? "").trim() !== "") {
+          parts.push({ slug: slugOf(item), text });
+          eventMetas.push(metaOf(item));
+          items.push(item);
+        }
       }
     }
-    return parts;
+    return { parts, eventMetas, items };
   }
 
   const RERUN_STYLES = ["重播"];
@@ -749,11 +806,12 @@
     dividerOwed,
     collabDocReady,
     vanishCount,
+    unconfirmedCount,
     hasComparableItems,
   } = {}) {
     if (mode === "observe") return Boolean(hasComparableItems || !collabDocReady);
     if (mode === "full") {
-      return Boolean(addedCount || changedCount || pending || closedShow || dividerOwed || !collabDocReady || vanishCount);
+      return Boolean(addedCount || changedCount || pending || closedShow || dividerOwed || !collabDocReady || vanishCount || unconfirmedCount);
     }
     return false;
   }
@@ -794,6 +852,8 @@
     inewsItemsFromSummary,
     diffInewsVersions,
     writtenKey,
+    normalizeAiredTime,
+    reconcileUnconfirmedWrites,
     vanishedWrites,
     SYNC_CONFIRM_MARGIN_MS,
     noteWriteTimes,
@@ -846,6 +906,7 @@
     pendingShows,
     composeInewsWrite,
     writeParts,
+    writePartsWithMeta,
     RERUN_STYLES,
     isRerunStyle,
     unknownReviewTargets,

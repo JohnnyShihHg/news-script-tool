@@ -3433,4 +3433,233 @@ test("cutShouldReattachPreview／cutShouldRetryPreview：DOM 重建自動重掛�
   assert.equal(L.cutShouldRetryPreview({}), false);
 });
 
+test("recordAutoWrite 整批被 dropped_slugs 濾掉時不記本台自寫，且保留 refreshArmed 讓下輪 [別台寫入] 補認", () => {
+  const rec = { writtenKeys: new Set(), writtenSlugs: new Set(), writtenStories: new Map(), writtenPrints: new Set() };
+  const [a, b] = L.inewsItemsFromSummary(
+    inewsSummary("1800", [
+      { slug: "合成整批濾甲1800", key: "A:1", version: "v1" },
+      { slug: "合成整批濾乙1800", key: "A:2", version: "v1" },
+    ])
+  );
+  a.time = "18:10:00";
+  b.time = "18:11:00";
+  a.matchStatus = "to_cut";
+  b.matchStatus = "keep_refresh";
+
+  // 整批都被寫前重比對濾掉
+  const actual = L.recordAutoWrite([a, b], rec, appSlugOf, ["合成整批濾甲1800", "合成整批濾乙1800"]);
+  assert.deepEqual(actual, []);
+  assert.equal(rec.writtenKeys.size, 0);
+  assert.equal(rec.writtenSlugs.size, 0);
+  assert.equal(rec.writtenStories.size, 0);
+  assert.equal(rec.writtenPrints.size, 0);
+  assert.equal(a.alreadyInDoc, true);
+  assert.equal(a.included, false);
+  assert.equal(b.alreadyInDoc, true);
+  assert.equal(b.included, false);
+
+  // prelistDoneAfterWrite 在 wrote=false（res.message === null 或逾時）不推進
+  assert.equal(L.prelistDoneAfterWrite("1218", "1219", false), "1218");
+  assert.equal(L.prelistDoneAfterWrite("1218", "1219", true), "1219");
+
+  // 下一輪比對看到兩則皆已在文件，正確進 [別台寫入]
+  a.matchStatus = "in_doc";
+  a.docInShow = true;
+  b.matchStatus = "in_doc";
+  b.docInShow = true;
+  const res = L.collectOtherWritten([a, b], {
+    writtenStories: rec.writtenStories,
+    writtenSlugs: rec.writtenSlugs,
+    writtenPrints: rec.writtenPrints,
+    loggedSlugs: new Set(),
+    slugOf: appSlugOf,
+    timeOf: (i) => i.time,
+  });
+  assert.deepEqual(res.entries.map((e) => e.slug), ["合成整批濾甲1800", "合成整批濾乙1800"]);
+});
+
+test("normalizeAiredTime 與 writePartsWithMeta：1-to-1 meta 與時間正規化", () => {
+  assert.equal(L.normalizeAiredTime("9:05:00"), "09:05:00");
+  assert.equal(L.normalizeAiredTime("18:31:44"), "18:31:44");
+  assert.equal(L.normalizeAiredTime("24:05:00"), "24:05:00");
+  assert.equal(L.normalizeAiredTime("-"), "");
+  assert.equal(L.normalizeAiredTime(""), "");
+  assert.equal(L.normalizeAiredTime("18:31"), "");
+  assert.equal(L.normalizeAiredTime("26:00:00"), "");
+  assert.equal(L.normalizeAiredTime("12:60:00"), "");
+  assert.equal(L.normalizeAiredTime(null), "");
+
+  const [s1, s2] = L.inewsItemsFromSummary(
+    inewsSummary("1800", [
+      { slug: "合成甲1800", key: "K:1", version: "v1" },
+      { slug: "合成乙1800", key: "K:2", version: "v1" },
+    ])
+  );
+  s1.time = "9:05:00";
+  s1.matchStatus = "to_cut";
+  s2.time = "-";
+  s2.matchStatus = "keep_refresh";
+
+  const pieces = [{ text: "==== 18 ====" }, { items: [s1, s2] }];
+  const { parts, eventMetas, items } = L.writePartsWithMeta(
+    pieces,
+    appSlugOf,
+    (list) => list.map((x) => `${appSlugOf(x)} body`).join("\n"),
+    (x) => ({
+      show: x.inews?.show ?? "",
+      aired: L.normalizeAiredTime(x.time),
+      refresh: x.matchStatus === "keep_refresh",
+    }),
+  );
+  assert.equal(parts.length, 3);
+  assert.equal(eventMetas.length, 3);
+  assert.equal(items.length, 3);
+  assert.deepEqual(parts[0], { text: "==== 18 ====" });
+  assert.deepEqual(eventMetas[0], { show: "", aired: "", refresh: false });
+  assert.equal(items[0], null);
+  assert.equal(parts[1].slug, "合成甲1800");
+  assert.deepEqual(eventMetas[1], { show: "1800", aired: "09:05:00", refresh: false });
+  assert.equal(items[1], s1);
+  assert.equal(parts[2].slug, "合成乙1800");
+  assert.deepEqual(eventMetas[2], { show: "1800", aired: "", refresh: true });
+  assert.equal(items[2], s2);
+});
+
+test("reconcileUnconfirmedWrites：覆蓋 key／(show,slug)／資料夾無 inews／領稿／(勿上網)／prelisted／crossDay／未進文件重寫", () => {
+  const mk = (slug, show, key, extra = {}) => ({
+    kind: "Passed",
+    bucket: "passed",
+    alreadyInDoc: false,
+    docInShow: false,
+    crossDay: false,
+    prelisted: false,
+    matchStatus: "to_cut",
+    dto: { Passed: { slug, time: "18:05:00" } },
+    inews: show !== null ? { show, key, version: "v1" } : null,
+    ...extra,
+  });
+
+  const cByKey = mk("合成Key甲1800", "1800", "A:1", { alreadyInDoc: true, docInShow: true, matchStatus: "in_doc" });
+  const cByShowSlug = mk("合成換Key乙1800", "1800", "A:9", { alreadyInDoc: true, docInShow: true, matchStatus: "in_doc" });
+  const cFolder = mk("合成資料夾丙", null, null, { alreadyInDoc: true, docInShow: true, matchStatus: "in_doc" });
+  const cClaimed = mk("合成領稿丁1800", "1800", "A:4", { alreadyInDoc: false, docInShow: true, matchStatus: "removed" });
+  const cNoUpload = mk("合成勿上網戊1800", "1800", "A:5", { alreadyInDoc: false, docInShow: false, matchStatus: "removed" });
+  const cPrelisted = mk("合成預列己1800", "1800", "A:6", { alreadyInDoc: false, docInShow: false, matchStatus: "removed", prelisted: true });
+  const cCrossDay = mk("合成跨天庚1800", "1800", "A:7", { alreadyInDoc: false, docInShow: false, matchStatus: "removed", crossDay: true, prelisted: true });
+  const cStillToCut = mk("合成未進辛1800", "1800", "A:8", { alreadyInDoc: false, docInShow: false, matchStatus: "to_cut" });
+  const cStillRefresh = mk("合成仍抓新壬1800", "1800", "A:10", { alreadyInDoc: false, docInShow: false, matchStatus: "keep_refresh" });
+  const cOtherShowSameSlug = mk("合成同題1700", "1700", "B:1", { alreadyInDoc: true, docInShow: true, matchStatus: "in_doc" });
+  const cUnmarkedRemoved = mk("合成人工X癸1800", "1800", "A:11", { alreadyInDoc: false, docInShow: false, matchStatus: "removed" });
+
+  const unconfirmed = [
+    { slug: "合成Key甲1800", show: "1800", key: "A:1|v1", hasMarker: false, manual: false, refresh: false },
+    { slug: "合成換Key乙1800", show: "1800", key: "A:2|v1", hasMarker: false, manual: false, refresh: true },
+    { slug: "合成資料夾丙", show: "", key: null, hasMarker: false, manual: true, refresh: false },
+    { slug: "合成領稿丁1800", show: "1800", key: "A:4|v1", hasMarker: false, manual: false, refresh: false },
+    { slug: "合成勿上網戊1800", show: "1800", key: "A:5|v1", hasMarker: true, manual: false, refresh: false },
+    { slug: "合成預列己1800", show: "1800", key: "A:6|v1", hasMarker: false, manual: false, refresh: false },
+    { slug: "合成跨天庚1800", show: "1800", key: "A:7|v1", hasMarker: true, manual: false, refresh: false },
+    { slug: "合成未進辛1800", show: "1800", key: "A:8|v1", hasMarker: false, manual: false, refresh: false },
+    { slug: "合成仍抓新壬1800", show: "1800", key: "A:10|v1", hasMarker: false, manual: false, refresh: true },
+    { slug: "合成同題1700", show: "1800", key: "C:1|v1", hasMarker: false, manual: false, refresh: false },
+    { slug: "合成人工X癸1800", show: "1800", key: "A:11|v1", hasMarker: false, manual: false, refresh: false },
+    { slug: "合成已消失1800", show: "1800", key: "Z:1|v1", hasMarker: false, manual: false, refresh: false },
+  ];
+
+  const items = [
+    cByKey, cByShowSlug, cFolder, cClaimed, cNoUpload, cPrelisted,
+    cCrossDay, cStillToCut, cStillRefresh, cOtherShowSameSlug, cUnmarkedRemoved,
+  ];
+  const { confirmed, cleared } = L.reconcileUnconfirmedWrites(unconfirmed, items, appSlugOf);
+  assert.deepEqual(
+    confirmed.map((c) => c.entry.slug),
+    ["合成Key甲1800", "合成換Key乙1800", "合成資料夾丙", "合成領稿丁1800", "合成勿上網戊1800", "合成預列己1800"],
+  );
+  assert.deepEqual(
+    cleared.map((c) => c.entry.slug),
+    ["合成跨天庚1800", "合成未進辛1800", "合成仍抓新壬1800", "合成同題1700", "合成人工X癸1800", "合成已消失1800"],
+  );
+
+  // shouldCompareInRound 在 full 模式只要有 unconfirmedCount > 0 即觸發下一輪比對確認
+  assert.equal(L.shouldCompareInRound({ mode: "full", collabDocReady: true, unconfirmedCount: 1 }), true);
+  assert.equal(L.shouldCompareInRound({ mode: "full", collabDocReady: true, unconfirmedCount: 0 }), false);
+});
+
+test("collectOtherWritten + refreshArmed：本台寫過之同節 keep_refresh 被別台搶寫或領稿時解鎖並輸出｜抓新", () => {
+  const rec = { writtenKeys: new Set(), writtenSlugs: new Set(), writtenStories: new Map(), writtenPrints: new Set() };
+  const [card, claimedCard] = L.inewsItemsFromSummary(
+    inewsSummary("1800", [
+      { slug: "合成同節抓新甲1800", key: "K:1", version: "v1" },
+      { slug: "合成同節抓新領稿乙1800", key: "K:2", version: "v1" },
+    ])
+  );
+  card.time = "18:20:00";
+  claimedCard.time = "18:21:00";
+  L.recordAutoWrite([card, claimedCard], rec, appSlugOf);
+
+  const loggedSlugs = new Set();
+  const refreshArmed = new Set();
+
+  // 第 2 輪：兩則在文件都被標記 (抓新) → keep_refresh 且 !alreadyInDoc
+  card.matchStatus = "keep_refresh";
+  card.alreadyInDoc = false;
+  card.docInShow = false;
+  claimedCard.matchStatus = "keep_refresh";
+  claimedCard.alreadyInDoc = false;
+  claimedCard.docInShow = false;
+
+  const r2 = L.collectOtherWritten([card, claimedCard], {
+    writtenStories: rec.writtenStories,
+    writtenSlugs: rec.writtenSlugs,
+    writtenPrints: rec.writtenPrints,
+    loggedSlugs,
+    refreshArmed,
+    slugOf: appSlugOf,
+    timeOf: (i) => i.time,
+  });
+  assert.deepEqual(r2.entries, []);
+  assert.equal(refreshArmed.has("1800|合成同節抓新甲1800"), true);
+  assert.equal(refreshArmed.has("1800|合成同節抓新領稿乙1800"), true);
+
+  // 第 3 輪：別台搶寫完成（一則為 in_doc，一則別台寫完立刻領稿 removed + docInShow=true）
+  card.matchStatus = "in_doc";
+  card.alreadyInDoc = true;
+  card.docInShow = true;
+  claimedCard.matchStatus = "removed";
+  claimedCard.alreadyInDoc = false;
+  claimedCard.docInShow = true;
+
+  const r3 = L.collectOtherWritten([card, claimedCard], {
+    writtenStories: rec.writtenStories,
+    writtenSlugs: rec.writtenSlugs,
+    writtenPrints: rec.writtenPrints,
+    loggedSlugs,
+    refreshArmed,
+    slugOf: appSlugOf,
+    timeOf: (i) => i.time,
+  });
+  assert.deepEqual(r3.entries.map((e) => ({ slug: e.slug, refresh: e.refresh })), [
+    { slug: "合成同節抓新甲1800", refresh: true },
+    { slug: "合成同節抓新領稿乙1800", refresh: true },
+  ]);
+  assert.equal(
+    r3.logLine,
+    "[別台寫入] 已在文件、不是這台寫的：2 則（合成同節抓新甲1800、合成同節抓新領稿乙1800）｜播出 18:20:00、18:21:00｜抓新 合成同節抓新甲1800、合成同節抓新領稿乙1800",
+  );
+  assert.equal(refreshArmed.size, 0, "補認後清除 refreshArmed");
+
+  // 第 4 輪：不重複記
+  const r4 = L.collectOtherWritten([card, claimedCard], {
+    writtenStories: rec.writtenStories,
+    writtenSlugs: rec.writtenSlugs,
+    writtenPrints: rec.writtenPrints,
+    loggedSlugs,
+    refreshArmed,
+    slugOf: appSlugOf,
+    timeOf: (i) => i.time,
+  });
+  assert.deepEqual(r4.entries, []);
+});
+
+
 

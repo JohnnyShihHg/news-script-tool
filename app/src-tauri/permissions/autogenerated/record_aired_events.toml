@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-record-aired-events"
+description = "Enables the record_aired_events command without any pre-configured scope."
+commands.allow = ["record_aired_events"]
+
+[[permission]]
+identifier = "deny-record-aired-events"
+description = "Denies the record_aired_events command without any pre-configured scope."
+commands.deny = ["record_aired_events"]

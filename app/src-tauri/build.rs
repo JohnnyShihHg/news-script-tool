@@ -70,6 +70,7 @@ fn main() {
             "cut_runtime_install",
             "cut_runtime_install_from_file",
             "cut_notify",
+            "record_aired_events",
         ])),
     )
     .expect("failed to run tauri-build");
