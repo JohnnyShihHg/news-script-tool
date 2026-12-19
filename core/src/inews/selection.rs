@@ -290,7 +290,8 @@ fn recount(rows: &[RundownRow], sel: &mut Selection) {
     sel.excluded = sel.fates.iter().filter(|f| matches!(f, Some(f) if *f != RowFate::Aired)).count();
 }
 
-/// 預告區 0:00 露臉稿暫緩為 `PreviewTeaser`（「不預告」除外），避免在真正播出前被提前寫入；到廣告、下一預告、有長度樣式稿或有硬時間片頭即止。
+/// 預告區 0:00 露臉稿暫緩為 `PreviewTeaser`（「不預告」除外），避免在真正播出前被提前寫入；到廣告、下一預告、有長度新聞稿或有硬時間片頭即止。
+/// 含空白樣式但 slug 以時間標結尾（`blank_style_timecode_pass` 會放行）的 0:00 露臉稿。
 pub fn hold_preview_teasers(rows: &[RundownRow], sel: &mut Selection, keyword: &str, page_prefix: &str) -> Vec<usize> {
     let keyword = keyword.trim();
     let prefix = page_prefix.trim();
@@ -299,6 +300,7 @@ pub fn hold_preview_teasers(rows: &[RundownRow], sel: &mut Selection, keyword: &
     }
     let negated = format!("不{keyword}");
     let is_preview = |r: &RundownRow| r.title.contains(keyword) && !r.title.contains(&negated);
+    let is_story = |r: &RundownRow| r.styled || crate::clean::slug_timecode(&r.title).is_some();
     let mut held = Vec::new();
     let mut i = 0;
     while i < rows.len() {
@@ -309,12 +311,12 @@ pub fn hold_preview_teasers(rows: &[RundownRow], sel: &mut Selection, keyword: &
         let ends = |r: &RundownRow| {
             r.page.trim_start().starts_with(prefix)
                 || is_preview(r)
-                || (r.styled && r.total > 0)
-                || (!r.styled && r.hard.is_some())
+                || (is_story(r) && r.total > 0)
+                || (!is_story(r) && r.hard.is_some())
         };
         let mut j = i + 1;
         while j < rows.len() && !ends(&rows[j]) {
-            if rows[j].styled && rows[j].total == 0 && matches!(sel.fates[j], Some(RowFate::Aired | RowFate::Pending)) {
+            if is_story(&rows[j]) && rows[j].total == 0 && matches!(sel.fates[j], Some(RowFate::Aired | RowFate::Pending)) {
                 sel.fates[j] = Some(RowFate::PreviewTeaser);
                 held.push(j);
             }

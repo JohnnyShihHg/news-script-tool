@@ -428,8 +428,10 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                     rec.notes.append(f"寫入時間附近沒找到（{first_try}），往前放寬到{where}才找到")
                 if where.endswith("節開頭"):
                     back_a = lo
+        blind_credit_tail_checked = False
         if rec.start is None and cfg["draft"] and not rec.reason.startswith("程式錯誤"):
             span = None
+            spans: list[tuple[float, float]] = []
             if cfg["draft_credit"] and tp is not None and rec.tape_seconds > 0:
                 lo, hi = back_a, max(b, wide_b)
                 taken = [(v.start, v.end) for v in recs.values() if v is not rec and v.start is not None
@@ -447,18 +449,65 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 if rec.guess is not None:
                     spans = [sp for sp in spans if sp[0] - cfg["draft_lead_max"] <= rec.guess <= sp[1]]
                 if spans:
-                    span = min(spans, key=lambda sp: abs(sp[1] - hint))
-                    if len(spans) > 1:
-                        rec.notes.append(f"片尾字卡有 {len(spans)} 處都可能，取最接近寫入時間的")
-            if span is None and rec.guess is None:
-                rec.reason = f"{NOT_SEEN}：{rec.reason}" if rec.reason else NOT_SEEN
-            else:
-                draft_points(rec, hint, cfg, span)
+                    ordered = sorted(spans, key=lambda sp: abs(sp[1] - hint))
+                    # 無標題條、無首幀且有 2B 片尾幀時，先以片尾幀驗證候選，避免誤抓別則「…報導」字卡當草稿。
+                    if (rec.guess is None and rec.tape_file and tp.tail is not None
+                            and tp.tail_offset is not None and cfg["tail_check"]):
+                        blind_credit_why = rec.reason
+                        matched_span = None
+                        tail_verified = False
+                        saw_mismatch = False
+                        last_notes: list[str] = []
+                        for cand in ordered:
+                            probe = Record(rec.slug, rec.written, start=cand[0], end=cand[1],
+                                           tape_file=rec.tape_file, tape_seconds=rec.tape_seconds)
+                            check_tail(probe, segs, tp, cfg)
+                            if probe.check == "對上":
+                                matched_span = cand
+                                tail_verified = True
+                                last_notes = probe.notes
+                                break
+                            if probe.check == "對不上":
+                                saw_mismatch = True
+                                last_notes = probe.notes
+                            elif probe.check == "":
+                                # 解碼失敗無法驗證時保留最接近候選，交由人工確認
+                                matched_span = ordered[0]
+                                last_notes = probe.notes
+                                break
+                        if matched_span is not None:
+                            span = matched_span
+                            blind_credit_tail_checked = True
+                            if len(ordered) > 1:
+                                rec.notes.append(
+                                    f"片尾字卡有 {len(ordered)} 處候選，採片尾幀驗證通過者"
+                                    if tail_verified else
+                                    f"片尾字卡有 {len(ordered)} 處都可能，取最接近寫入時間的"
+                                )
+                            draft_points(rec, hint, cfg, span)
+                            rec.notes.extend(last_notes)
+                            rec.check = "對上" if tail_verified else DRAFT
+                        elif saw_mismatch:
+                            rec.notes.extend(last_notes)
+                            rec.notes.append("片尾記者字卡候選皆與 2B 片尾幀對不上且無本則標題條，判定未播出或非本則，不出草稿")
+                            rec.reason = f"{NOT_SEEN}：{blind_credit_why}" if blind_credit_why else NOT_SEEN
+                        else:
+                            span = ordered[0]
+                    else:
+                        span = ordered[0]
+                        if len(ordered) > 1:
+                            rec.notes.append(f"片尾字卡有 {len(ordered)} 處都可能，取最接近寫入時間的")
+            if rec.start is None:
+                if span is None and rec.guess is None:
+                    if not rec.reason.startswith(NOT_SEEN):
+                        rec.reason = f"{NOT_SEEN}：{rec.reason}" if rec.reason else NOT_SEEN
+                else:
+                    draft_points(rec, hint, cfg, span)
         if rec.start is None:
             rec.status = NOCLIP
             log(f"不出片 {rec.slug}：{rec.reason}")
             continue
-        drafted = rec.check == DRAFT
+        drafted = rec.check == DRAFT or blind_credit_tail_checked
         rec.status, rec.reason = CUTTABLE, ""
         if not drafted and tp is not None:
             try:
@@ -468,7 +517,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         if not drafted and cfg["start_trim_frames"] > 0:
             rec.start = round(rec.start + cfg["start_trim_frames"] * 1001 / 30000, 3)
             rec.start_clock = format_clock(rec.start)
-        if tp is not None and rec.tape_file:
+        if tp is not None and rec.tape_file and not blind_credit_tail_checked:
             check_tail(rec, segs, tp, cfg)
         if drafted and rec.check != "對上":
             rec.check = DRAFT

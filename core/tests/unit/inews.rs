@@ -654,6 +654,45 @@ fn stories_under_a_preview_wait_until_they_really_air() {
 }
 
 #[test]
+fn blank_style_timecode_teaser_under_preview_is_held_until_real_story_airs() {
+    // 重現 12/19 1400：預告底下放了空白樣式、長度 0:00、slug 帶時間標的露臉稿，真正 SOT 排在後面。
+    let mut d = HashMap::new();
+    d.insert("1400".to_string(), vec![
+        row("", "片頭", 60, Some(clock(13, 55, 0)), false),
+        styled("A1", "合成前稿1400", 60, None),
+        styled("*CP1", "預告(慎選有吸引力的)", 15, None),
+        row("", "合成空白樣式露臉1200", 0, None, false),
+        row("0910", "話題人物", 0, None, false),
+        styled("*17", "合成後稿1100", 120, None),
+        styled("*15", "合成空白樣式露臉1200", 113, None),
+        // 預告底下若緊接「空白樣式但有長度」的真稿，不應被暫緩且要結束預告區。
+        styled("*CP2", "預告(第二段)", 15, None),
+        row("", "合成空白有長真稿1400", 60, None, false),
+        styled("A2", "合成真稿後零秒稿1400", 0, None),
+    ]);
+    d.insert("1300".to_string(), vec![styled("", "片頭", 60, Some(clock(12, 55, 0)))]);
+    d.insert("1500".to_string(), vec![styled("", "片頭", 60, Some(clock(14, 55, 0)))]);
+
+    let now = clock(14, 30, 0);
+    let p = plan_at(&d, now, &Default::default());
+    let rows = &d["1400"];
+    let mut sel = select_rows(rows, Some(now), &p.current, false, None);
+    let held = hold_preview_teasers(rows, &mut sel, "預告", "=");
+    assert_eq!(held, [3], "只暫緩預告底下 0:00 的空白樣式時間標露臉稿，不誤攔結構列或有長度稿");
+    assert_eq!(sel.fates[3], Some(RowFate::PreviewTeaser));
+    assert_eq!(sel.fates[4], Some(RowFate::Aired));
+    assert_eq!(sel.fates[6], Some(RowFate::Aired));
+    assert_eq!(sel.fates[8], Some(RowFate::Aired));
+    assert_eq!(sel.fates[9], Some(RowFate::Aired));
+
+    // 補掃／時間校正（now = None）同樣只留真正播出的那一列，不會出現 rundown 2 列無法配對。
+    let mut sweep = select_rows(rows, None, &p.current, false, None);
+    assert_eq!(hold_preview_teasers(rows, &mut sweep, "預告", "="), [3]);
+    let same_slug_count = sweep.rows.iter().filter(|&&i| rows[i].title == "合成空白樣式露臉1200").count();
+    assert_eq!(same_slug_count, 1);
+}
+
+#[test]
 fn rows_after_an_open_live_wait_for_a_new_hard_time() {
     let d = live_show(None);
     let (sel, holds) = held_selection(&d, clock(16, 5, 0));

@@ -1,14 +1,36 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>fake room</title>
-<!-- 守門員 2.0.0 房間抽屜、兩步驟搬家（含 Quill Delta 與便條紙）、視覺化留房測試頁：
-     ?mode=drawer    #toolbar 出現「☰ 房間」按鈕，點擊可開關原本隱藏的 .sidebar 抽屜
+<!-- 守門員 2.0.0／2.1.1 房間抽屜、工具列縮放防跑版、兩步驟搬家（含 Quill Delta 與便條紙）、視覺化留房測試頁：
+     ?mode=drawer    #toolbar 出現「☰ 房間」按鈕，點擊可開關原本隱藏的 .sidebar 抽屜；並驗證 Chrome 80% 最小字級（15 CSS px）與窄視窗下「一般 (F1)」不折行溢出、「儲存」與「房間」不重疊
      ?mode=migrate   新空房（updates:[], nextCursor:0）自動帶入暫存的 Quill Delta 與便條紙、清除草稿、顯示步驟 2 橫幅
      ?mode=stay      偵測到 [MOVED:helper4-20261217] 出現視覺化倒數橫幅，按「先留在舊房查看」不跳轉，按「解除搬家通知」清掉標記
      ?mode=nonempty  目標房已有內容時拒絕覆蓋並顯示警告 -->
 <style>
+  body { margin: 0; font-family: "Microsoft JhengHei", system-ui, sans-serif; }
   .topbar { display: none; }
   .sidebar { display: none; }
+  /* 模擬 Quill Snow 與小幫手原本固定寬高工具列（含 Chrome 80% 縮放觸發 12px 最小字級 → 15 CSS px） */
+  #toolbar.ql-toolbar.ql-snow {
+    display: flex; flex-wrap: wrap; align-items: center;
+    height: 42px; padding: 6px 10px; box-sizing: border-box;
+    border-bottom: 1px solid #d7dbe3; background: #fff; font-size: 15px;
+  }
+  .ql-snow .ql-formats { display: inline-block; vertical-align: middle; margin-right: 8px; }
+  .ql-snow .ql-formats::after { clear: both; content: ""; display: table; }
+  .ql-snow.ql-toolbar button {
+    background: none; border: none; cursor: pointer; display: inline-block;
+    float: left; height: 24px; padding: 3px 5px; width: 28px; font-size: 15px; font-weight: 800;
+  }
+  .ql-snow.ql-toolbar button svg { float: left; height: 100%; }
+  .ql-snow .ql-picker { display: inline-block; float: left; font-size: 15px; font-weight: 700; height: 24px; position: relative; vertical-align: middle; }
+  .ql-snow .ql-picker.ql-header { width: 82px; }
+  .ql-snow .ql-picker.ql-color-picker { width: 28px; }
+  .ql-snow .ql-picker-label { cursor: pointer; display: inline-block; height: 100%; padding-left: 8px; padding-right: 2px; position: relative; width: 100%; box-sizing: border-box; }
+  .ql-snow .ql-picker.ql-header .ql-picker-label::before { content: "一般 (F1)"; display: inline-block; line-height: 22px; }
+  .ql-snow .ql-picker svg { position: absolute; margin-top: -9px; right: 0; top: 50%; width: 18px; }
+  .ql-snow .ql-picker-options { display: none; position: absolute; top: 100%; left: 0; }
+  .toolbar-search-slot { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; }
 </style>
 <header class="topbar">
   <input id="documentTitle" value="小幫手4號" />
@@ -18,8 +40,31 @@
 <aside class="sidebar">
   <div class="group"><input id="roomInput" /><button id="joinBtn">進入</button></div>
 </aside>
-<div id="toolbar">
-  <button id="saveBtn">儲存</button>
+<div id="toolbar" class="ql-toolbar ql-snow">
+  <span class="ql-formats">
+    <span class="ql-header ql-picker">
+      <span class="ql-picker-label"><svg viewBox="0 0 18 18"><polygon points="7 11 9 13 11 11 7 11"></polygon></svg></span>
+      <span class="ql-picker-options"><span class="ql-picker-item">一般 (F1)</span></span>
+    </span>
+  </span>
+  <span class="ql-formats">
+    <button class="ql-minus" type="button">-</button>
+    <button class="ql-plus" type="button">+</button>
+    <input id="fontSizeInput" value="17" style="width:36px;height:24px" />
+  </span>
+  <span class="ql-formats">
+    <button class="ql-bold" type="button"><svg viewBox="0 0 18 18"><path d="M5,4H9.5A2.5,2.5,0,0,1,12,6.5v0A2.5,2.5,0,0,1,9.5,9H5A0,0,0,0,1,5,9V4A0,0,0,0,1,5,4Z"></path></svg></button>
+    <span class="ql-color ql-picker ql-color-picker"><span class="ql-picker-label"><svg viewBox="0 0 18 18"><line x1="3" x2="15" y1="15" y2="15"></line></svg></span></span>
+  </span>
+  <span class="ql-formats">
+    <button id="autoHeadingBtn" type="button">自動標題</button>
+    <button id="freezeBtn" type="button"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"></circle></svg>凍結</button>
+    <button id="saveBtn" type="button"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16"></rect></svg><span>儲存</span></button>
+  </span>
+  <span class="toolbar-search-slot">
+    <input id="toolbarSearchInput" placeholder="搜尋" style="width:90px" />
+    <button id="toolbarSearchNext" type="button">▼</button>
+  </span>
 </div>
 <div id="editor"><div class="ql-editor"></div></div>
 <textarea id="sideNoteInput"></textarea>
@@ -107,6 +152,7 @@
       await wait(1600);
       const checks = [];
       if (mode === "drawer") {
+        const toolbar = document.getElementById("toolbar");
         const btn = document.getElementById("collabGuardDrawerBtn");
         const sb = document.querySelector(".sidebar");
         checks.push([!!btn && !!btn.closest("#toolbar"), "上方工具列出現「房間」漢堡按鈕"]);
@@ -116,6 +162,62 @@
         checks.push([/^helper4-\d{8}/.test(document.getElementById("collabGuardNewRoomInput")?.value || ""), "自動帶入今天建議房名"]);
         btn.click();
         checks.push([!sb.classList.contains("cg-drawer-open"), "再點一次收合側欄"]);
+
+        // 2.1.1：驗證 Chrome 80% 縮放（15 CSS px）下工具列不折行、不溢出、不重疊
+        const tbRect = toolbar.getBoundingClientRect();
+        const headerPicker = toolbar.querySelector(".ql-picker.ql-header");
+        const headerLabel = headerPicker.querySelector(".ql-picker-label");
+        const hdrRect = headerPicker.getBoundingClientRect();
+        const lblRect = headerLabel.getBoundingClientRect();
+        checks.push([lblRect.height <= 32 && lblRect.bottom <= tbRect.bottom + 1, `「一般 (F1)」維持單行不溢出工具列（高 ${Math.round(lblRect.height)}、底 ${Math.round(lblRect.bottom)}/${Math.round(tbRect.bottom)}）`]);
+        checks.push([hdrRect.width > 82 && headerLabel.scrollWidth <= hdrRect.width + 2, `「一般 (F1)」寬度自動撐開（寬 ${Math.round(hdrRect.width)}、內容 ${headerLabel.scrollWidth}）`]);
+
+        const colorPickerRect = toolbar.querySelector(".ql-color-picker").getBoundingClientRect();
+        checks.push([colorPickerRect.width <= 36, `色彩下拉維持緊湊寬度不被拉寬（實際 ${Math.round(colorPickerRect.width)}）`]);
+
+        const saveBtn = document.getElementById("saveBtn");
+        const freezeBtn = document.getElementById("freezeBtn");
+        const autoHeadingBtn = document.getElementById("autoHeadingBtn");
+        checks.push([
+          saveBtn.classList.contains("cg-toolbar-text-btn") &&
+          freezeBtn.classList.contains("cg-toolbar-text-btn") &&
+          autoHeadingBtn.classList.contains("cg-toolbar-text-btn"),
+          "文字按鈕（自動標題／凍結／儲存）皆掛上 cg-toolbar-text-btn",
+        ]);
+        checks.push([
+          !toolbar.querySelector(".ql-bold").classList.contains("cg-toolbar-text-btn") &&
+          !toolbar.querySelector(".ql-minus").classList.contains("cg-toolbar-text-btn") &&
+          !toolbar.querySelector(".ql-plus").classList.contains("cg-toolbar-text-btn") &&
+          !document.getElementById("toolbarSearchNext").classList.contains("cg-toolbar-text-btn"),
+          "純圖示鈕、-/+ 與搜尋欄按鈕不受影響",
+        ]);
+
+        const saveRect = saveBtn.getBoundingClientRect();
+        const saveSvgRect = saveBtn.querySelector("svg").getBoundingClientRect();
+        const saveTextRect = saveBtn.querySelector("span").getBoundingClientRect();
+        const roomRect = btn.getBoundingClientRect();
+        const searchRect = toolbar.querySelector(".toolbar-search-slot").getBoundingClientRect();
+        const svgMidY = (saveSvgRect.top + saveSvgRect.bottom) / 2;
+        const textMidY = (saveTextRect.top + saveTextRect.bottom) / 2;
+        checks.push([Math.abs(svgMidY - textMidY) <= 4, `「儲存」圖示與文字垂直置中對齊（差 ${Math.abs(svgMidY - textMidY).toFixed(1)}px）`]);
+        checks.push([saveTextRect.right <= saveRect.right + 1, `「儲存」文字不溢出按鈕右緣（字右 ${Math.round(saveTextRect.right)}、鈕右 ${Math.round(saveRect.right)}）`]);
+        checks.push([saveRect.right <= roomRect.left + 0.5, `「儲存」與「房間」不重疊（儲存右 ${Math.round(saveRect.right)}、房間左 ${Math.round(roomRect.left)}）`]);
+        checks.push([roomRect.right <= searchRect.left + 0.5, `「房間」在搜尋欄左側且不重疊（房間右 ${Math.round(roomRect.right)}、搜尋左 ${Math.round(searchRect.left)}）`]);
+
+        // 100% 縮放（12 CSS px）下維持 min-width 與不重疊
+        toolbar.style.fontSize = "12px";
+        const hdr100 = headerPicker.getBoundingClientRect();
+        const save100 = saveBtn.getBoundingClientRect();
+        const room100 = btn.getBoundingClientRect();
+        checks.push([hdr100.width >= 96 && save100.right <= room100.left + 0.5, `100% 字級下樣式下拉與按鈕間距正常（下拉寬 ${Math.round(hdr100.width)}、儲存右 ${Math.round(save100.right)}、房間左 ${Math.round(room100.left)}）`]);
+        toolbar.style.fontSize = "";
+
+        // 窄視窗（模擬 App 協作視窗或半螢幕）工具列換行時高度自動撐開，最後一項不溢出工具列底緣
+        toolbar.style.width = "360px";
+        const narrowTbRect = toolbar.getBoundingClientRect();
+        const narrowSearchRect = toolbar.querySelector(".toolbar-search-slot").getBoundingClientRect();
+        checks.push([narrowTbRect.height > 44 && narrowSearchRect.bottom <= narrowTbRect.bottom + 2, `窄視窗換行時工具列高度自動撐開（高 ${Math.round(narrowTbRect.height)}、底 ${Math.round(narrowSearchRect.bottom)}/${Math.round(narrowTbRect.bottom)}）`]);
+        toolbar.style.width = "";
       } else if (mode === "migrate") {
         await wait(2000);
         const banner = document.getElementById("collabGuardRoomBanner");

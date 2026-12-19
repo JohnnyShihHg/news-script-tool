@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.1.0
+// @version      2.1.1
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -116,6 +116,7 @@
     compactLineButtons: true,  // 行動作按鈕縮小，比較容易塞進左邊空白不蓋到文字
     keepLineButtonsOffText: true, // 行動作列蓋到文字時往左挪開
     fixOutlineCollapse: true,  // 修他「文件分頁」漢堡收合後寬度沒縮的 bug
+    fixToolbarLayout: true,    // 修工具列在 Chrome 80% 縮放等情境下「一般 (F1)」折行溢出、「儲存」與「房間」重疊（2.1.1）
     enableRoomTools: true,     // 上方工具列放「☰ 房間」按鈕打開隱藏側欄，並提供兩步驟搬家與跟隨跳轉（2.0.0）
     roomMoveCountdownSeconds: 5, // 偵測到房間搬家通知時，Chrome 端倒數幾秒後自動跳轉（期間可按「先留在舊房查看」）
     autoFollowRoomMove: false, // App 協作視窗設 true：無人看守時偵測到搬家通知直接跟隨跳轉（沒在寫入、沒待同步才跳）
@@ -180,7 +181,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.1.0", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "2.1.1", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -1563,19 +1564,108 @@
     if (CONFIG.compactLineButtons) {
       // 行動作按鈕變窄，左邊空白才塞得下整排 —— 塞得下，他自己的程式就會把它放在
       // 文字左邊，不會退而求其次壓在文字上。治本的一半。
+      // 2.1.1：補上 white-space:nowrap，避免 Chrome 80% 縮放觸發最小字級時「複製」兩字折行。
       rules.push(
-        ".line-copy-btn{min-width:34px !important;padding:0 6px !important;font-size:12px !important}",
-        ".line-duplicate-nav-btn{min-width:28px !important;padding:0 4px !important}",
-        ".line-search-btn,.line-heading-btn{min-width:28px !important;padding:0 4px !important}",
+        ".line-copy-btn{min-width:34px !important;padding:0 6px !important;font-size:12px !important;white-space:nowrap !important}",
+        ".line-duplicate-nav-btn{min-width:28px !important;padding:0 4px !important;white-space:nowrap !important}",
+        ".line-search-btn,.line-heading-btn{min-width:28px !important;padding:0 4px !important;white-space:nowrap !important}",
+      );
+    }
+
+    if (CONFIG.fixToolbarLayout) {
+      // 2.1.1：Chrome 80% 等縮小倍率下（繁中 Chrome 預設最小字級 12px → 換算為 15 CSS px），
+      // 固定像素寬的 Quill 工具列項目會塞不下相對放大的中文標籤，導致：
+      //  1. 段落樣式下拉（.ql-picker.ql-header，「一般 (F1)」）折成兩行並向下溢出工具列底線；
+      //  2. 「儲存」等含文字按鈕吃回 Quill Snow 的固定寬（28px）或 float:left SVG，文字下沉並向右溢出壓到「☰ 房間」；
+      //  3. 窄視窗工具列換行時若高度寫死，第二排會壓到下方文件區。
+      // 只修工具列容器高度、.ql-formats 群組對齊、文字型下拉（排除色彩／圖示下拉）與有文字標籤的按鈕（不動純圖示鈕）。
+      rules.push(
+        "#toolbar{height:auto !important;max-height:none !important;min-height:42px !important}",
+        "#toolbar .ql-formats{display:inline-flex !important;align-items:center !important;vertical-align:middle !important;flex-wrap:nowrap !important;flex-shrink:0 !important;width:auto !important}",
+        "#toolbar .ql-formats::after{display:none !important;content:none !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker){width:auto !important;min-width:98px !important;max-width:none !important;height:28px !important;float:none !important;vertical-align:middle !important;flex-shrink:0 !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-label{position:relative !important;display:inline-flex !important;align-items:center !important;width:auto !important;min-width:100% !important;height:100% !important;padding:0 24px 0 8px !important;white-space:nowrap !important;line-height:1.2 !important;box-sizing:border-box !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-label::before{white-space:nowrap !important;line-height:1.2 !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-label svg{position:absolute !important;right:4px !important;top:50% !important;margin-top:0 !important;transform:translateY(-50%) !important;width:16px !important;height:16px !important;pointer-events:none !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-options{min-width:100% !important;white-space:nowrap !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-item{white-space:nowrap !important}",
+        "#toolbar button.cg-toolbar-text-btn,#toolbar #saveBtn{display:inline-flex !important;align-items:center !important;justify-content:center !important;gap:4px !important;width:auto !important;min-width:max-content !important;max-width:none !important;height:28px !important;padding:0 9px !important;float:none !important;vertical-align:middle !important;white-space:nowrap !important;line-height:1.2 !important;box-sizing:border-box !important;flex-shrink:0 !important}",
+        "#toolbar button.cg-toolbar-text-btn svg,#toolbar #saveBtn svg{width:14px !important;height:14px !important;flex:none !important;display:block !important;float:none !important}",
+        "#toolbar button.cg-toolbar-text-btn span,#toolbar #saveBtn span{white-space:nowrap !important;line-height:1.2 !important}",
       );
     }
 
     if (!rules.length) return;
-    const style = document.createElement("style");
-    style.textContent = rules.join("\n");
-    document.head.appendChild(style);
+    if (!document.getElementById("collabGuardLayoutStyles")) {
+      const style = document.createElement("style");
+      style.id = "collabGuardLayoutStyles";
+      style.textContent = rules.join("\n");
+      document.head.appendChild(style);
+    }
 
+    if (CONFIG.fixToolbarLayout) fixToolbarButtons();
     if (CONFIG.keepLineButtonsOffText) keepLineButtonsOffText();
+  }
+
+  // 2.1.1：辨識工具列裡有文字標籤的按鈕（如「自動標題」「凍結」「儲存」），掛上 .cg-toolbar-text-btn
+  // 改為 inline-flex 自適應寬度，避開純圖示鈕（B/I/U/S、清單、對齊）與單符號鈕（-/+）及搜尋欄按鈕。
+  function hasToolbarButtonLabelText(btn) {
+    if (!btn || btn.id === "collabGuardDrawerBtn") return false;
+    if (btn.closest && btn.closest(".toolbar-search-slot")) return false;
+    if (btn.id === "saveBtn") return true;
+    let text = "";
+    const collect = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 3) {
+          text += child.nodeValue || "";
+        } else if (child.nodeType === 1 && child.tagName.toLowerCase() !== "svg") {
+          collect(child);
+        }
+      }
+    };
+    collect(btn);
+    text = text.trim();
+    if (!text) {
+      for (const pseudo of ["::before", "::after"]) {
+        try {
+          const raw = getComputedStyle(btn, pseudo).content || "";
+          const cleaned = raw.replace(/^["']|["']$/g, "").trim();
+          if (cleaned && cleaned !== "none" && cleaned !== "normal") {
+            text = cleaned;
+            break;
+          }
+        } catch (e) {
+          /* 部分環境無法讀取偽元素樣式時略過 */
+        }
+      }
+    }
+    if (!text) return false;
+    if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(text)) return true;
+    if (/[A-Za-z0-9]{2,}/.test(text)) return true;
+    return text.length >= 2 && !/^[\s+\-−×✕▲▼◀▶↑↓←→•·]+$/.test(text);
+  }
+
+  function fixToolbarButtons() {
+    const toolbar = document.getElementById("toolbar");
+    if (!toolbar) return;
+    const tagIn = (root) => {
+      if (!root || root.nodeType !== 1) return;
+      if (root.tagName === "BUTTON") {
+        if (hasToolbarButtonLabelText(root)) root.classList.add("cg-toolbar-text-btn");
+        return;
+      }
+      for (const btn of root.querySelectorAll("button")) {
+        if (hasToolbarButtonLabelText(btn)) btn.classList.add("cg-toolbar-text-btn");
+      }
+    };
+    tagIn(toolbar);
+    new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const node of m.addedNodes) {
+          if (node.nodeType === 1) tagIn(node);
+        }
+      }
+    }).observe(toolbar, { childList: true, subtree: true });
   }
 
   // 治本的另一半：縮小之後還是塞不下時（放大檢視時左邊空白很窄），他的程式會把動作列
@@ -2245,8 +2335,8 @@
     const style = document.createElement("style");
     style.id = "collabGuardRoomStyles";
     style.textContent =
-      "#toolbar .cg-toolbar-group{margin-right:8px !important}" +
-      "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn{display:inline-flex !important;align-items:center !important;justify-content:center !important;gap:4px !important;width:auto !important;height:28px !important;padding:0 9px !important;margin:0 !important;float:none !important;border:1px solid transparent !important;border-radius:6px !important;background:transparent !important;color:#303540 !important;font-family:inherit !important;font-size:12px !important;font-weight:800 !important;line-height:normal !important;white-space:nowrap !important;cursor:pointer !important;box-sizing:border-box !important}" +
+      "#toolbar .cg-toolbar-group{display:inline-flex !important;align-items:center !important;vertical-align:middle !important;flex-shrink:0 !important;margin-right:8px !important}" +
+      "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn{display:inline-flex !important;align-items:center !important;justify-content:center !important;gap:4px !important;width:auto !important;min-width:max-content !important;height:28px !important;padding:0 9px !important;margin:0 !important;float:none !important;vertical-align:middle !important;flex-shrink:0 !important;border:1px solid transparent !important;border-radius:6px !important;background:transparent !important;color:#303540 !important;font-family:inherit !important;font-size:12px !important;font-weight:800 !important;line-height:1.2 !important;white-space:nowrap !important;cursor:pointer !important;box-sizing:border-box !important}" +
       "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn svg{width:14px !important;height:14px !important;flex:none !important;display:block !important;float:none !important}" +
       "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn:hover{background:#f1f4f8 !important;border-color:#d7dbe3 !important;color:#111827 !important}" +
       "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn.is-open{background:#e8f2ff !important;border-color:#8eb8ee !important;color:#1769aa !important}" +
