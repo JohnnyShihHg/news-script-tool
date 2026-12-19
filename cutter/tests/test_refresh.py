@@ -327,5 +327,196 @@ class OtherWriteSinceAndHintTests(unittest.TestCase):
                 self.assertGreater(seen_hints[0][1], 15 * 3600 + 2 * 60 + 8)
 
 
+class PostSwitchBackfillShowTests(unittest.TestCase):
+    def test_write_events_resolves_show_from_logged_ranges_and_midnight_crossing(self) -> None:
+        day = date(2026, 12, 19)
+        log_text = "\n".join([
+            "2026-12-19 16:56:39 [自動] 節次 1700（提前換節）｜範圍 16:55:00（硬時間）～ 17:43:30（1800 硬時間）｜補掃 1600：範圍 15:55:00（硬時間）～ 16:55:00（1700 硬時間），納入 1 則，最後一則 16:52:00 合成舊節1600",
+            "2026-12-19 17:26:42 [別台寫入] 已在文件、不是這台寫的：1 則（合成跨節稿1200）｜播出 17:25:31",
+            # 17:45:01 提前換節 1700→1800 後，同輪補寫 1700 節的稿，並同時寫 1800 首則與 1600 補掃
+            "2026-12-19 17:45:01 [自動] 節次 1800（提前換節）｜範圍 17:43:30（硬時間）～ 19:55:00（2000 硬時間）｜換節 1700 → 1800",
+            "2026-12-19 17:45:09 [寫入] 成功：1 則（合成跨節稿1200）｜分隔線 ==== 17 ====｜播出 17:25:31｜抓新 合成跨節稿1200",
+            "2026-12-19 17:45:09 [寫入] 成功：2 則（合成17尾稿1700、合成18首稿1800）｜播出 17:43:20、17:43:30",
+            "2026-12-19 17:45:12 [別台寫入] 已在文件、不是這台寫的：1 則（合成補掃稿1600）｜播出 16:50:00",
+            # 跨節點重開 App 造成的 15 分鐘內重複 [別台寫入]（同一 1700 節播出時間）：仍應去重
+            "2026-12-19 17:46:00 [別台寫入] 已在文件、不是這台寫的：1 則（合成17尾稿1700）｜播出 17:43:20",
+            "2026-12-19 23:56:00 [自動] 節次 2400（提前換節）｜範圍 23:55:00（硬時間）～ 01:00:00（沒有下一節）",
+            "2026-12-19 23:59:00 [寫入] 成功：1 則（合成跨夜甲2400）｜播出 23:58:00",
+        ])
+        next_day_log = "\n".join([
+            "2026-12-20 00:06:00 [寫入] 成功：1 則（合成跨夜乙2400）｜播出 00:05:00",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "inews-20261219.log").write_text(log_text, encoding="utf-8")
+            (Path(td) / "inews-20261220.log").write_text(next_day_log, encoding="utf-8")
+            evs = sources.write_events(day, Path(td), start="02:00")
+            self.assertEqual(
+                [(e.slug, e.show) for e in evs],
+                [
+                    ("合成跨節稿1200", "1700"),
+                    ("合成跨節稿1200", "1700"),
+                    ("合成17尾稿1700", "1700"),
+                    ("合成18首稿1800", "1800"),
+                    ("合成補掃稿1600", "1600"),
+                    ("合成跨夜甲2400", "2400"),
+                    ("合成跨夜乙2400", "2400"),
+                ],
+            )
+
+    def test_same_show_refresh_skips_repaste_of_same_airing_but_allows_later_airing_or_newer_tape(self) -> None:
+        day = date(2026, 12, 19)
+        prev = auto.Record(
+            slug="合成跨節稿1200",
+            written="17:26:42",
+            status=auto.DONE,
+            show="1700",
+            tape_file="t1.mxf",
+            tape_seconds=113.58,
+            tape_modified="2026-12-19 11:23:04",
+            start=62783.294,
+            end=62891.441,
+            start_clock="17:26:23.294",
+            end_clock="17:28:11.441",
+        )
+        same_tp = sources.Tape("t1.mxf", 113.58, datetime(2026, 12, 19, 11, 23, 4))
+        newer_tp = sources.Tape("t1.mxf", 118.0, datetime(2026, 12, 19, 17, 40, 0))
+        # 同一次播出（17:25:31）於 20 分鐘後被重貼且帶 抓新、但 2B 帶子相同 → 應略過
+        ev_same_airing = sources.WriteEvent(
+            datetime(2026, 12, 19, 17, 45, 9),
+            "合成跨節稿1200",
+            False,
+            aired=datetime(2026, 12, 19, 17, 25, 31),
+            refresh=True,
+            show="1700",
+        )
+        self.assertEqual(auto._same_show_refresh_reason(ev_same_airing, prev, same_tp, {}, day), "")
+        # 同一次播出但 2B 換了新帶 → 仍應重剪
+        self.assertIn("2B 新帶", auto._same_show_refresh_reason(ev_same_airing, prev, newer_tp, {}, day))
+        # 同節次較晚再次播出（17:40:00 > prev.end 17:28:11）且帶 抓新 → 仍應重剪
+        ev_later_airing = sources.WriteEvent(
+            datetime(2026, 12, 19, 17, 41, 0),
+            "合成跨節稿1200",
+            False,
+            aired=datetime(2026, 12, 19, 17, 40, 0),
+            refresh=True,
+            show="1700",
+        )
+        self.assertIn("文稿標記抓新", auto._same_show_refresh_reason(ev_later_airing, prev, same_tp, {}, day))
+
+    def test_post_switch_local_backfill_does_not_create_next_show_key_or_overwrite_prev_cut(self) -> None:
+        """重現 12/19：17:45:01 提前換節 1700→1800 後，17:45:09 本台補寫 1700 節（播出 17:25:31、帶抓新）。
+        不可開出 `slug｜1800`，也不可重剪覆蓋已經剪好的 `slug｜1700`（全天與重開 since 模式皆同）。"""
+        day = date(2026, 12, 19)
+        slug = "合成跨節稿1200"
+        title = "合成跨節標題"
+        secs = [
+            (datetime(2026, 12, 19, 11, 40, 0), "1200"),
+            (datetime(2026, 12, 19, 16, 56, 39), "1700"),
+            (datetime(2026, 12, 19, 17, 45, 1), "1800"),
+        ]
+        tp = sources.Tape("v1.mxf", 113.58, datetime(2026, 12, 19, 11, 23, 4))
+        story_1200 = RundownStory(slug=slug, style="SOT", tape_seconds=108, bars=[title], show="1200")
+        story_1700 = RundownStory(slug=slug, style="SOT", tape_seconds=108, bars=[title], show="1700")
+
+        for ev_show_from_log in ("1700", ""):
+            for since_mode in ("", "17:30"):
+                with self.subTest(ev_show_from_log=ev_show_from_log, since=since_mode):
+                    with tempfile.TemporaryDirectory() as td:
+                        root = Path(td)
+                        cfg = dict(auto.DEFAULTS)
+                        cfg.update({"output_root": str(root), "render": True, "bar_png": "bar.png", "ffmpeg": "ffmpeg", "start_trim_frames": 0})
+                        mp4_1200 = root / "1219" / "1200" / f"{title}.mp4"
+                        mp4_1700 = root / "1219" / "1700" / f"{title}.mp4"
+                        for p, payload in ((mp4_1200, b"MP4_1200"), (mp4_1700, b"MP4_1700")):
+                            p.parent.mkdir(parents=True, exist_ok=True)
+                            p.write_bytes(payload)
+
+                        rec_1200 = auto.Record(
+                            slug=slug, written="12:19:15", status=auto.DONE, show="1200", style="SOT", title=title,
+                            tape_file="v1.mxf", tape_seconds=113.58, tape_modified="2026-12-19 11:23:04",
+                            start=44398.475, end=44506.522, start_clock="12:19:58.475", end_clock="12:21:46.522",
+                            output=str(mp4_1200), check="對上",
+                        )
+                        rec_1700 = auto.Record(
+                            slug=slug, written="17:26:42", status=auto.DONE, show="1700", style="SOT", title=title,
+                            tape_file="v1.mxf", tape_seconds=113.58, tape_modified="2026-12-19 11:23:04",
+                            start=62783.294, end=62891.441, start_clock="17:26:23.294", end_clock="17:28:11.441",
+                            output=str(mp4_1700), check="對上",
+                        )
+                        auto.save_state(root, day, {slug: rec_1200, f"{slug}｜1700": rec_1700})
+
+                        ev_1200 = sources.WriteEvent(
+                            datetime(2026, 12, 19, 12, 19, 15), slug, False,
+                            aired=datetime(2026, 12, 19, 12, 19, 8), other=True, show="1200" if ev_show_from_log else "",
+                        )
+                        ev_1700 = sources.WriteEvent(
+                            datetime(2026, 12, 19, 17, 26, 42), slug, False,
+                            aired=datetime(2026, 12, 19, 17, 25, 31), other=True, show=ev_show_from_log,
+                        )
+                        ev_1700_backfill = sources.WriteEvent(
+                            datetime(2026, 12, 19, 17, 45, 9), slug, False,
+                            aired=datetime(2026, 12, 19, 17, 25, 31), refresh=True, other=False, show=ev_show_from_log,
+                        )
+                        # 另加一則 17:43:20 播、17:45:09 寫（晚不到 3 分鐘、used_air=False）的 1700 尾稿（有 log range 時仍歸 1700）
+                        tail_slug = "合成17尾稿1700"
+                        story_tail = RundownStory(slug=tail_slug, style="SOT", tape_seconds=60, bars=["合成17尾標"], show="1700")
+                        ev_tail = sources.WriteEvent(
+                            datetime(2026, 12, 19, 17, 45, 9), tail_slug, False,
+                            aired=datetime(2026, 12, 19, 17, 43, 20), other=False, show=ev_show_from_log,
+                        )
+
+                        render_calls: list[Path] = []
+                        def fake_render(_segs, _s, _e, _bar, out_path, _ff):
+                            out_path.parent.mkdir(parents=True, exist_ok=True)
+                            out_path.write_bytes(b"RENDERED")
+                            render_calls.append(out_path)
+                            return out_path
+
+                        def fake_cut_points(rec, *_a, **_kw):
+                            rec.start, rec.end = 63800.0, 63860.0
+                            rec.start_clock, rec.end_clock = "17:43:20.000", "17:44:20.000"
+                            rec.check = "對上"
+
+                        dummy_index = mock.MagicMock()
+                        dummy_index.rows_between.return_value = []
+                        import contextlib
+                        patches = [
+                            mock.patch.object(sources, "write_events", side_effect=lambda d: [ev_1200, ev_1700, ev_1700_backfill, ev_tail] if d == day else []),
+                            mock.patch.object(sources, "extra_writes", return_value=[]),
+                            mock.patch.object(sources, "renewed", return_value=set()),
+                            mock.patch.object(sources, "prelisted", return_value=set()),
+                            mock.patch.object(sources, "stories", return_value={slug: ("", title), tail_slug: ("", "合成17尾標")}),
+                            mock.patch.object(sources, "blocked_by_note", return_value={}),
+                            mock.patch.object(sources, "sections", return_value=secs),
+                            mock.patch.object(sources, "aired", return_value={}),
+                            mock.patch.object(sources, "refresh_signals", return_value={slug: [datetime(2026, 12, 19, 17, 45, 9)]}),
+                            mock.patch.object(sources, "load_tapes", return_value={slug: [tp], tail_slug: [tp]}),
+                            mock.patch.object(auto, "load_rundowns", return_value={day: {"1200": [story_1200], "1700": [story_1700, story_tail]}}),
+                            mock.patch.object(auto, "load_tops", return_value={}),
+                            mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 62400.0)]),
+                            mock.patch.object(auto, "recording_ready", return_value=True),
+                            mock.patch.object(auto, "cut_points", side_effect=fake_cut_points),
+                            mock.patch.object(auto, "skip_dissolve_head"),
+                            mock.patch.object(auto, "check_tail"),
+                            mock.patch.object(auto, "render", side_effect=fake_render),
+                        ]
+                        with contextlib.ExitStack() as stack:
+                            for p in patches:
+                                stack.enter_context(p)
+                            recs = auto.process_day(
+                                day, cfg, dummy_index, lambda _m: None,
+                                datetime(2026, 12, 19, 17, 46, 0),
+                                since=since_mode,
+                            )
+                        self.assertNotIn(f"{slug}｜1800", recs)
+                        self.assertIn(f"{slug}｜1700", recs)
+                        self.assertEqual(recs[f"{slug}｜1700"].show, "1700")
+                        self.assertEqual(recs[f"{slug}｜1700"].written, "17:26:42")
+                        self.assertEqual(mp4_1700.read_bytes(), b"MP4_1700")
+                        self.assertFalse((root / "1219" / "舊版").exists())
+                        if ev_show_from_log:
+                            self.assertEqual(recs[tail_slug].show, "1700")
+
+
 if __name__ == "__main__":
     unittest.main()

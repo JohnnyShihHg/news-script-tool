@@ -57,6 +57,17 @@ def _has_newer_tape(tp: sources.Tape | None, prev_rec: Record, day: date) -> boo
     return prev_dt is not None and tp.modified > prev_dt + timedelta(seconds=30)
 
 
+def _same_airing_already_cut(ev: sources.WriteEvent, prev_rec: Record, day: date) -> bool:
+    """True when `ev.aired` points to an airing already covered by `prev_rec` (re-paste of the same broadcast)."""
+    if prev_rec.status != DONE or ev.aired is None:
+        return False
+    if prev_rec.start is not None:
+        aired_sec = (ev.aired - datetime.combine(day, datetime.min.time())).total_seconds()
+        cut_end = prev_rec.end if prev_rec.end is not None else prev_rec.start + 60.0
+        return aired_sec <= cut_end
+    return day_clock(ev.aired, day) <= prev_rec.written
+
+
 def _same_show_refresh_reason(
     ev: sources.WriteEvent,
     prev_rec: Record,
@@ -68,10 +79,13 @@ def _same_show_refresh_reason(
     if prev_rec.status == SKIP or day_clock(ev.when, day) <= prev_rec.written:
         return ""
     prev_dt = _clock_to_dt(day, prev_rec.written)
+    newer_tape = _has_newer_tape(tp, prev_rec, day)
+    if not newer_tape and _same_airing_already_cut(ev, prev_rec, day):
+        return ""
     reasons: list[str] = []
     if ev.refresh or sources.has_refresh_near(refreshes, ev.slug, ev.when, after=prev_dt):
         reasons.append("文稿標記抓新")
-    if _has_newer_tape(tp, prev_rec, day):
+    if newer_tape:
         reasons.append(f"2B 新帶 {tp.seconds:.1f} 秒")
     return "同節次抓新（" + "、".join(reasons) + "）" if reasons else ""
 
@@ -189,9 +203,11 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     tops = load_tops(day, root, cfg["xml_refresh_minutes"], log, cfg["rundown_url"])
     airs = sources.aired(day)
     written_bars: list[tuple[float, str, Texts]] = []
+    ev_hints: list[tuple[float, datetime | None, bool, RundownStory | None, list[str]]] = []
     for ev in events:
-        h, _, _ = _resolve_search_hint(ev, airs, midnight, cfg)
-        r, _ = find_story(rundowns, ev.slug, day, h)
+        h, air, used_air = _resolve_search_hint(ev, airs, midnight, cfg)
+        r, r_notes = find_story(rundowns, ev.slug, day, h)
+        ev_hints.append((h, air, used_air, r, r_notes))
         if r is not None:
             written_bars.append((h, ev.slug, Texts(story_bars(r), tops.get(ev.slug, []))))
     xlist = sources.prelisted(day)
@@ -205,14 +221,15 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     ev_of_rec: dict[int, sources.WriteEvent] = {}
     replace_old: dict[str, str] = {}
     prev_done: dict[str, dict] = {}
-    for ev in events:
+    for ev, (hint, air, used_air, r, r_notes) in zip(events, ev_hints):
         retry = False
         refresh_note = ""
         ev_clock = day_clock(ev.when, day)
+        ev_show = _event_show(ev, secs, r, air, used_air)
         key = ev.slug
         if ev.slug in last_key:
             p = recs[last_key[ev.slug]]
-            sec = sources.section_at(secs, ev.when)
+            sec = ev_show
             if p.status == NOCLIP and p.reason.startswith(NOT_SEEN) and ev_clock > p.written:
                 # Earlier write was an unaired backup; later write means it actually aired.
                 key = last_key[ev.slug]
@@ -238,7 +255,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 del recs[key]
                 retry = True
         elif cfg["cut_reairs"]:
-            q, sec = old.get(ev.slug), sources.section_at(secs, ev.when)
+            q, sec = old.get(ev.slug), ev_show
             if q and q.get("show") and sec and q["show"] != sec and q.get("status") != SKIP \
                     and str(q.get("written", "")) < ev_clock \
                     and not (q.get("status") == NOCLIP and str(q.get("reason", "")).startswith(NOT_SEEN)):
@@ -278,17 +295,14 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         if ev.slug in noted:
             rec.status, rec.reason = SKIP, "不上網：" + noted[ev.slug]
             continue
-        hint, air, used_air = _resolve_search_hint(ev, airs, midnight, cfg)
-        r, notes = find_story(rundowns, ev.slug, day, hint)
-        rec.notes += notes
+        rec.notes += r_notes
         if used_air and air is not None:
             rec.notes.append(f"整理工具晚 {(ev.when - air).total_seconds() / 60:.0f} 分鐘才寫入，"
                              f"改從 {air:%H:%M:%S}（工具納入時間）找")
         if r is None:
             rec.status, rec.reason = SKIP, "rundown 找不到這個 slug"
             continue
-        # Delayed [別台寫入] keeps rundown show so it is not misassigned to a newer show.
-        rec.show = (r.show or sources.section_at(secs, ev.when)) if (used_air and ev.other) else (sources.section_at(secs, ev.when) or r.show)
+        rec.show = ev_show
         rec.style = r.style
         bars = story_bars(r)
         rec.title = rec.title or (bars[0] if bars else "")
@@ -798,6 +812,34 @@ def _event_in_since(ev: sources.WriteEvent, day: date, since: str) -> bool:
     if ev.other and ev.aired is not None and day_clock(ev.aired, day)[:5] < since:
         return False
     return True
+
+
+def _event_show(
+    ev: sources.WriteEvent,
+    secs: list[tuple[datetime, str]],
+    r: RundownStory | None,
+    air: datetime | None,
+    used_air: bool,
+) -> str:
+    """Resolve the broadcast show of a write event.
+
+    Priority:
+    1. `ev.show` matched from the log's exact show ranges (`｜範圍 ...`) against `ev.aired`
+       (handles both early show switches and post-switch back-fills of the previous show).
+    2. Delayed writes (`used_air`, both local `[寫入] 成功` and `[別台寫入]`) prefer the rundown's
+       show (`r.show`) or `section_at(secs, air)` so they are not misassigned to a newer show.
+    3. Otherwise fall back to `section_at(secs, ev.when) or r.show`.
+    """
+    if ev.show and not ev.manual:
+        return ev.show
+    if used_air:
+        if r is not None and r.show:
+            return r.show
+        if air is not None:
+            by_air = sources.section_at(secs, air)
+            if by_air:
+                return by_air
+    return sources.section_at(secs, ev.when) or (r.show if r is not None else "")
 
 
 def _resolve_search_hint(ev: sources.WriteEvent, airs: dict[str, list[tuple[datetime, datetime]]],

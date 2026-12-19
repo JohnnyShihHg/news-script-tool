@@ -36,6 +36,7 @@ class WriteEvent:
     quiet_since: datetime | None = None   # 寫入前 3 分鐘內剛結束一段 5 分鐘以上沒紀錄的空白：空白從這時開始
     refresh: bool = False                 # 文稿工具寫入紀錄標明「｜抓新 …」（0.4.27 起）
     other: bool = False                   # 來自 [別台寫入]
+    show: str = ""                        # 依 log 內「｜範圍 …」對照播出時間判定的實際所屬節次（無範圍或無播出時間時為 ""）
 
 
 @dataclass
@@ -112,13 +113,48 @@ def _aired_at(text: str, when: datetime) -> datetime | None:
     return t if t <= when + timedelta(minutes=10) else None
 
 
+def _broadcast_clock_dt(day: date, hhmmss: str, start: str) -> datetime | None:
+    """Broadcast-day clock string ('HH:MM:SS') -> datetime (times < `start` belong to `day + 1`, e.g. 24 節)."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2}):(\d{2})", hhmmss)
+    if not m:
+        return None
+    h, mi, se = int(m[1]), int(m[2]), int(m[3])
+    d = day + timedelta(days=1) if f"{h:02d}:{mi:02d}" < start else day
+    return datetime.combine(d, datetime.min.time()) + timedelta(hours=h, minutes=mi, seconds=se)
+
+
+def _record_show_range(
+    ranges: dict[str, tuple[datetime, datetime]],
+    day: date,
+    boundary: str,
+    show: str,
+    lo_text: str,
+    hi_text: str,
+) -> None:
+    lo = _broadcast_clock_dt(day, lo_text, boundary)
+    hi = _broadcast_clock_dt(day, hi_text, boundary)
+    if lo is None or hi is None:
+        return
+    if hi <= lo:
+        hi += timedelta(days=1)
+    ranges[show] = (lo, hi)
+
+
+def section_for_aired(ranges: dict[str, tuple[datetime, datetime]], aired: datetime) -> str:
+    """Return the show whose logged broadcast range `[lo, hi)` contains `aired` (latest-starting show wins on overlap)."""
+    matches = [(lo, show) for show, (lo, hi) in ranges.items() if lo <= aired < hi]
+    return max(matches, key=lambda x: x[0])[1] if matches else ""
+
+
 def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> list[WriteEvent]:
     """Every slug written on broadcast day `day`, in log order (one entry per write, repeats kept)."""
+    boundary = start or day_start()
     out = []
     last_seen: dict[str, tuple[datetime, str]] = {}
+    show_ranges: dict[str, tuple[datetime, datetime]] = {}
     cur_show = ""
     last = gap_start = gap_end = None
-    for line in log_lines(day, log_dir, start):
+    for line in log_lines(day, log_dir, boundary):
         st = FULL_STAMP_RE.match(line)
         if st:
             t = datetime.strptime(st[1], "%Y-%m-%d %H:%M:%S")
@@ -129,6 +165,11 @@ def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -
         sm = SECTION_RE.match(line)
         if sm:
             cur_show = sm[2]
+            rm = SECTION_RANGE_RE.match(line)
+            if rm:
+                _record_show_range(show_ranges, day, boundary, rm[2], rm[3], rm[4])
+            for sw in SWEEP_RANGE_RE.finditer(line):
+                _record_show_range(show_ranges, day, boundary, sw[1], sw[2], sw[3])
         m = WRITE_RE.match(line)
         if not m:
             continue
@@ -141,17 +182,19 @@ def write_events(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -
             if not slug:
                 continue
             aired = _aired_at(times[n] if n < len(times) else "", when)
+            ev_show = section_for_aired(show_ranges, aired) if aired is not None else ""
+            effective_show = ev_show or cur_show
             quiet = gap_start if gap_end is not None and (when - gap_end).total_seconds() <= QUIET_AFTER_SECONDS else None
             is_ref = slug in refreshed
             if other and slug in last_seen:
                 prev_when, prev_show = last_seen[slug]
                 # 12/09 21:51 重裝重開後同節短時間內重複記成 [別台寫入] 的仍擋掉；
                 # 跨節次（例 1200→1800）或間隔較久的別台抓新保留給 auto.py 判斷（0.4.27）。
-                same_show = (not cur_show) or (not prev_show) or (cur_show == prev_show)
+                same_show = (not effective_show) or (not prev_show) or (effective_show == prev_show)
                 if not is_ref and same_show and (when - prev_when) < timedelta(minutes=OTHER_REPEAT_WINDOW_MINUTES):
                     continue
-            out.append(WriteEvent(when, slug, bool(m[2]), aired, quiet, refresh=is_ref, other=other))
-            last_seen[slug] = (when, cur_show)
+            out.append(WriteEvent(when, slug, bool(m[2]), aired, quiet, refresh=is_ref, other=other, show=ev_show))
+            last_seen[slug] = (when, effective_show)
     return out
 
 
@@ -342,6 +385,13 @@ def blocked_by_note(day: date, found: dict[str, tuple[str, str]] | None = None) 
 
 
 SECTION_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[自動\] 節次 (\d{4})")
+SECTION_RANGE_RE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[自動\] 節次 (\d{4})(?:（[^）]*）)?｜範圍 "
+    r"(\d{2}:\d{2}:\d{2})（[^）]*）～ (\d{2}:\d{2}:\d{2})（"
+)
+SWEEP_RANGE_RE = re.compile(
+    r"補掃 (\d{4})：範圍 (\d{2}:\d{2}:\d{2})（[^）]*）～ (\d{2}:\d{2}:\d{2})（"
+)
 
 
 def sections(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> list[tuple[datetime, str]]:
