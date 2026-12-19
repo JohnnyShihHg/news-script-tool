@@ -18,8 +18,8 @@ from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .recording import (FRAME, HALF_FRAME, NO_WINDOW, archive_old_clip, concat_list, ffprobe_keyframes, format_clock,
-                        frame_time, open_range_args, read_json_dict, segments_between, write_json)
+from .recording import (FRAME, HALF_FRAME, NO_WINDOW, archive_old_clip, concat_list, covering, ffprobe_keyframes,
+                        format_clock, frame_time, open_range_args, read_json_dict, segments_between, write_json)
 from .render import has_nvenc, render, safe_name
 
 HUMAN = "人工"                 # Record.check of a clip cut by hand: never recomputed
@@ -257,6 +257,32 @@ def cleanup(root: Path, keep_days: int = 7, clip_keep_days: int = 0, log=None) -
 
 # ---------------------------------------------------------------- for the page's timeline
 
+
+def preview_not_ready_reason(segs, a: float, b: float, day: date, now: datetime, settle: float = 30.0) -> str:
+    """Human-readable message when ch04 has no finished segment covering `[a, b]` yet (empty = ready)."""
+    midnight = datetime.combine(day, datetime.min.time())
+    chosen = covering(segs, a, b)
+    if not chosen or chosen[0].start > a or chosen[-1].start + 600 < b:
+        if now < midnight + timedelta(seconds=b + 600 + settle):
+            return "ch04 錄影檔還沒有資料（該時段尚未錄完封檔，請稍後重試）"
+        return f"ch04 找不到涵蓋 {format_clock(a)[:8]}～{format_clock(b)[:8]} 的錄影檔"
+    ready_at = midnight + timedelta(seconds=chosen[-1].start + 600 + settle)
+    if now < ready_at:
+        return f"ch04 錄影檔還沒有資料（該段錄影中，預計 {ready_at:%H:%M} 封檔後可預覽，請稍後重試）"
+    return ""
+
+
+def _ffmpeg_error_message(exc: subprocess.CalledProcessError) -> str:
+    stderr = (exc.stderr or "").strip() if isinstance(exc.stderr, str) else ""
+    low = stderr.lower()
+    if "moov atom not found" in low or "invalid data found" in low:
+        return "ch04 錄影檔還沒有完整資料（檔案可能尚未封檔，請稍後重試）"
+    if "no such file or directory" in low:
+        return "ch04 錄影檔還沒有資料或路徑無法讀取，請稍後重試"
+    last = next((ln.strip() for ln in reversed(stderr.splitlines()) if ln.strip()), "")
+    return f"ch04 影片讀取失敗（{last}）" if last else f"ch04 影片讀取失敗（exit {exc.returncode}）"
+
+
 def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
     """960x540 deinterlaced all-keyframe (`-g 1`) preview clip of [a, b] with audio for exact frame stepping.
 
@@ -274,7 +300,10 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
                         "-vf", "setpts=PTS-STARTPTS,bwdif=mode=send_frame:parity=tff,scale=960:540", *video, "-g", "1",
                         "-fps_mode", "passthrough", "-af", "asetpts=PTS-STARTPTS",
                         "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(out)],
-                       check=True, creationflags=NO_WINDOW)
+                       check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=NO_WINDOW)
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(_ffmpeg_error_message(e)) from None
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return out
@@ -406,7 +435,10 @@ def thumbs(segs, a: float, b: float, count: int, out_dir: Path, ffmpeg: str) -> 
                         "-map", "0:v:0", "-vf", f"select='not(mod(n\\,{k}))',scale=192:108",
                         "-fps_mode", "passthrough", "-frames:v", str(count), "-q:v", "5",
                         str(out_dir / "%04d.jpg")],
-                       check=True, creationflags=NO_WINDOW)
+                       check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=NO_WINDOW)
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(_ffmpeg_error_message(e)) from None
     finally:
         shutil.rmtree(work, ignore_errors=True)
     files = sorted(out_dir.glob("*.jpg"))

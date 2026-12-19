@@ -90,6 +90,49 @@ class ThumbsFfprobeTests(unittest.TestCase):
         self.assertEqual(m_run.call_args.args[0][0], expected_probe)
         self.assertEqual(args[:4], ["-f", "concat", "-safe", "0"])
 
+    def test_preview_not_ready_reason_reports_unsettled_and_missing_segments(self) -> None:
+        from datetime import date, datetime
+        day = date(2026, 12, 19)
+        seg = Segment(Path("split836.mp4"), 21 * 3600 + 21 * 60)  # 21:21:00 ～ 21:31:00
+        lo, hi = 21 * 3600 + 22 * 60 + 37, 21 * 3600 + 23 * 60 + 23
+        # 21:28:45 還在錄影中（要到 21:31:30 才封檔穩定）
+        msg = review.preview_not_ready_reason([seg], lo, hi, day, datetime(2026, 12, 19, 21, 28, 45), settle=30)
+        self.assertIn("還沒有資料", msg)
+        self.assertIn("21:31", msg)
+        # 21:31:35 已封檔穩定 → 準備好（回空字串）
+        self.assertEqual(review.preview_not_ready_reason([seg], lo, hi, day, datetime(2026, 12, 19, 21, 31, 35), settle=30), "")
+        # 跨午夜 24 節（00:01:00 ～ 00:11:00）於 00:05 尚未封檔 → 顯示 00:11
+        seg_24 = Segment(Path("split_24.mp4"), 24 * 3600 + 60)
+        msg_24 = review.preview_not_ready_reason(
+            [seg_24], 24 * 3600 + 120, 24 * 3600 + 180, day, datetime(2026, 12, 20, 0, 5, 0), settle=30
+        )
+        self.assertIn("還沒有資料", msg_24)
+        self.assertIn("00:11", msg_24)
+        # 尚無涵蓋檔案但屬即時時段 → 提示尚未錄完封檔
+        self.assertIn("尚未錄完封檔", review.preview_not_ready_reason([], lo, hi, day, datetime(2026, 12, 19, 21, 28, 45), settle=30))
+        # 較早時段缺檔 → 提示找不到涵蓋錄影檔
+        self.assertIn("找不到涵蓋", review.preview_not_ready_reason([], lo, hi, day, datetime(2026, 12, 19, 23, 0, 0), settle=30))
+
+    def test_preview_and_thumbs_translate_ffmpeg_moov_error_to_friendly_message(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            segs = [Segment(work / "seg1.mp4", 68400.0)]
+            err = subprocess.CalledProcessError(
+                1, ["ffmpeg.exe", "-i", "seg1.mp4"], stderr="[mov,mp4,m4a] moov atom not found\nseg1.mp4: Invalid data found when processing input\n"
+            )
+            with mock.patch.object(review, "has_nvenc", return_value=False), \
+                 mock.patch.object(review, "open_range_args", return_value=["-i", "in.mp4"]), \
+                 mock.patch.object(review.subprocess, "run", side_effect=err):
+                with self.assertRaises(RuntimeError) as cm1:
+                    review.preview(segs, 68500.0, 68530.0, work / "pv.mp4", ffmpeg="ffmpeg")
+                self.assertIn("還沒有完整資料", str(cm1.exception))
+                self.assertNotIn("Command '[", str(cm1.exception))
+                with self.assertRaises(RuntimeError) as cm2:
+                    review.thumbs(segs, 68500.0, 68530.0, 12, work / "th", ffmpeg="ffmpeg")
+                self.assertIn("還沒有完整資料", str(cm2.exception))
+                self.assertNotIn("Command '[", str(cm2.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

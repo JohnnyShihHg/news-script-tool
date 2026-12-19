@@ -159,18 +159,26 @@ def main() -> int:
             emit({"ok": False, "error": f"鏡頭切點／波形沒做出來：{e}"})
             return 1
     if a.cmd in ("preview", "thumbs"):
-        from datetime import date
+        from datetime import date, datetime
         from .auto import day_segments
         from . import review
         root, cfg = _load_root_cfg()
         def sec(x: str) -> float:
             return parse_clock(x) if ":" in x else float(x)
         try:
-            segs = day_segments(date.fromisoformat(a.day), cfg["recording_root"])
+            day = date.fromisoformat(a.day)
+            segs = day_segments(day, cfg["recording_root"])
             # 監看已經轉好的預覽檔（proxy.py）涵蓋這段就從那裡做：解 540p 比解 1080i 原檔快很多
             from .proxy import swap
             lo, hi = sec(a.a), sec(a.b)
             fast = swap(segs, root, lo, hi)
+            if not fast:
+                not_ready = review.preview_not_ready_reason(
+                    segs, lo, hi, day, datetime.now(), cfg.get("recording_settle_seconds", 30)
+                )
+                if not_ready:
+                    emit({"ok": False, "error": not_ready})
+                    return 1
             src = fast or segs
             if a.cmd == "preview":
                 from .recording import FRAME, frame_time

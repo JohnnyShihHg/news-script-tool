@@ -17,7 +17,7 @@ use rules::default_title_tag_fallback_pattern;
 use serde::{Deserialize, Serialize};
 
 /// Bump whenever new entries are added to a list field that users already have on disk. See `migrate`.
-pub const CURRENT_CONFIG_VERSION: u32 = 18;
+pub const CURRENT_CONFIG_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {

@@ -102,7 +102,7 @@ impl Default for FilterConfig {
             .iter()
             .map(|s| s.to_string())
             .collect(),
-            excluded_slug_suffixes: vec!["SOU".into()],
+            excluded_slug_suffixes: vec!["SOU".into(), "點頭".into()],
             flag_styles: vec!["TEL".into(), "電連".into(), "電聯".into()],
             title_tag_pattern: r"^\[BAR_.*大\]$".into(),
             title_tag_fallback_pattern: default_title_tag_fallback_pattern(),

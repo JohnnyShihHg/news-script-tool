@@ -788,17 +788,19 @@ fn sim_a_mass_move_is_held_until_the_rundown_settles_then_written_normally() {
     assert_eq!(hold_of(&r, "M3"), None, "M3 (12:10) has not aired yet");
     assert!(!r.meta.warnings.iter().any(|w| w.contains("可疑稿")), "{:?}", r.meta.warnings);
 
-    for m in [9, 10] {
-        assert!(st.fetch(&c, &pw, hm(12, m), auto(false)).unwrap().meta.cooling, "12:{m}");
-    }
-    // 12:11 連續 3 輪穩定：恢復，M1～M3 可以寫（M3 12:10 播出，已經確認過一輪）。
-    let r = st.fetch(&c, &pw, hm(12, 11), auto(false)).unwrap();
+    // 12:09 第 1 輪穩定：仍在冷卻中。
+    assert!(st.fetch(&c, &pw, hm(12, 9), auto(false)).unwrap().meta.cooling, "12:09");
+    // 12:10 連續 2 輪穩定（v19 預設）：恢復，M1、M2 可以寫；M3 剛在 12:10 播出，等 12:11 確認。
+    let r = st.fetch(&c, &pw, hm(12, 10), auto(false)).unwrap();
     assert!(!r.meta.cooling);
-    assert!(r.extra_logs.iter().any(|l| l.contains("[異常解除] 1200 連續 3 輪穩定")), "{:?}", r.extra_logs);
-    for k in ["A", "E", "M1", "M2", "M3"] {
+    assert!(r.extra_logs.iter().any(|l| l.contains("[異常解除] 1200 連續 2 輪穩定")), "{:?}", r.extra_logs);
+    for k in ["A", "E", "M1", "M2"] {
         assert_eq!(hold_of(&r, k), Some(None), "{k}");
     }
+    assert_eq!(hold_of(&r, "M3"), Some(Some(Hold::Confirm)), "M3");
     assert!(r.meta.time_rows.iter().any(|t| t.show == "1200"), "time correction is back");
+    let r = st.fetch(&c, &pw, hm(12, 11), auto(false)).unwrap();
+    assert_eq!(hold_of(&r, "M3"), Some(None), "M3 confirmed");
     // F 12:12 播出：一般流程，等一輪確認。
     let r = st.fetch(&c, &pw, hm(12, 12), auto(false)).unwrap();
     assert_eq!(hold_of(&r, "F"), Some(Some(Hold::Confirm)));

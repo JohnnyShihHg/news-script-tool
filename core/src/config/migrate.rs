@@ -15,6 +15,7 @@ pub fn migrate(cfg: &mut Config) -> bool {
         (&mut cfg.markers.refresh_keywords, &defaults.markers.refresh_keywords),
         (&mut cfg.filter.slug_style_terms, &defaults.filter.slug_style_terms),
         (&mut cfg.filter.blocked_styles, &defaults.filter.blocked_styles),
+        (&mut cfg.filter.excluded_slug_suffixes, &defaults.filter.excluded_slug_suffixes),
         (&mut cfg.filter.flag_styles, &defaults.filter.flag_styles),
         (&mut cfg.annotations.latest_styles, &defaults.annotations.latest_styles),
         (&mut cfg.filter.force_pass_slug_prefixes, &defaults.filter.force_pass_slug_prefixes),
@@ -46,6 +47,15 @@ pub fn migrate(cfg: &mut Config) -> bool {
     // Map entries need explicit insertion since serde doesn't merge into non-empty saved maps.
     if cfg.config_version < 9 {
         cfg.inews.slot_spans.entry("2000".into()).or_insert_with(|| "2200".into());
+    }
+    // v19: 90 秒輪詢下舊預設 3 輪／15 分鐘過長，仍維持舊預設者自動下修為 2 輪／5 分鐘（自訂值保留）。
+    if cfg.config_version < 19 {
+        if cfg.inews.anomaly_quiet_rounds == 3 {
+            cfg.inews.anomaly_quiet_rounds = defaults.inews.anomaly_quiet_rounds;
+        }
+        if cfg.inews.anomaly_max_cooldown_minutes == 15 {
+            cfg.inews.anomaly_max_cooldown_minutes = defaults.inews.anomaly_max_cooldown_minutes;
+        }
     }
 
     cfg.config_version = CURRENT_CONFIG_VERSION;

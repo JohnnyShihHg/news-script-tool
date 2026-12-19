@@ -333,8 +333,8 @@ fn a_version_12_config_gains_the_rundown_guard_and_keeps_its_settings() {
     assert_eq!(cfg.inews.correct_time_max_delta_minutes, 7);
     assert_eq!(cfg.inews.write_stable_rounds, 2);
     assert_eq!(cfg.inews.anomaly_threshold_seconds, 120);
-    assert_eq!(cfg.inews.anomaly_quiet_rounds, 3);
-    assert_eq!(cfg.inews.anomaly_max_cooldown_minutes, 15);
+    assert_eq!(cfg.inews.anomaly_quiet_rounds, 2);
+    assert_eq!(cfg.inews.anomaly_max_cooldown_minutes, 5);
     assert_eq!(cfg.inews.recheck_interval_minutes, 30);
     assert!(cfg.inews.unknown_review && cfg.inews.unknown_review_sound);
 }
@@ -370,4 +370,44 @@ poll_seconds = 30
     let cfg = load_from_str(s).unwrap();
     assert!(cfg.inews.auto_write);
     assert!(!cfg.inews.observe_only);
+}
+
+#[test]
+fn a_version_18_config_gains_nod_suffix_and_shorter_cooldown_while_preserving_custom() {
+    let mut old = Config { config_version: 18, ..Default::default() };
+    old.filter.excluded_slug_suffixes = vec!["SOU".into(), "自訂尾綴".into()];
+    old.inews.anomaly_quiet_rounds = 3;
+    old.inews.anomaly_max_cooldown_minutes = 15;
+    let s = toml::to_string_pretty(&old).unwrap();
+
+    let mut cfg = load_from_str(&s).unwrap();
+    assert!(migrate(&mut cfg));
+    assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
+    for suf in ["SOU", "自訂尾綴", "點頭"] {
+        assert!(cfg.filter.excluded_slug_suffixes.iter().any(|x| x == suf), "missing suffix {suf}");
+    }
+    assert_eq!(cfg.inews.anomaly_quiet_rounds, 2);
+    assert_eq!(cfg.inews.anomaly_max_cooldown_minutes, 5);
+    assert!(!migrate(&mut cfg), "migration is idempotent");
+
+    // 已自訂冷卻數值的 v18 設定不覆蓋
+    let mut custom = Config { config_version: 18, ..Default::default() };
+    custom.inews.anomaly_quiet_rounds = 4;
+    custom.inews.anomaly_max_cooldown_minutes = 10;
+    let s2 = toml::to_string_pretty(&custom).unwrap();
+    let mut cfg2 = load_from_str(&s2).unwrap();
+    assert!(migrate(&mut cfg2));
+    assert_eq!(cfg2.inews.anomaly_quiet_rounds, 4);
+    assert_eq!(cfg2.inews.anomaly_max_cooldown_minutes, 10);
+}
+
+#[test]
+fn nod_weather_slive_with_empty_body_is_excluded_by_default_suffix() {
+    let cfg = Config::default();
+    let text = "新聞名稱(標題): 合成氣象點頭\n樣式: slive\n累積時間: 21:21:42\n編輯備註: 18.21共用\n\n[BAR]\nT2\n";
+    let outcome = crate::process_text("合成氣象點頭.txt", text, &cfg);
+    assert!(
+        matches!(outcome, crate::model::Outcome::ParseFailed { .. }),
+        "點頭字尾應在氣象無內文放行前就被排除，實際：{outcome:?}"
+    );
 }
