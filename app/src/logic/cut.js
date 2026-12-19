@@ -489,8 +489,14 @@
     return { ...edit, head, zoom: next };
   }
 
+  /** 只保留 IN～OUT 區間以外的鏡頭切點（區間內不干擾片頭／片尾微調）。 */
+  function cutOuterShots(edit, shots) {
+    if (!edit || !Array.isArray(shots)) return [];
+    return shots.filter((p) => p < edit.inF || p > edit.outF);
+  }
+
   function cutJump(edit, points, dir) {
-    const sorted = [...new Set([edit.inF, edit.outF, ...(points || [])])].sort((x, y) => x - y);
+    const sorted = [...new Set([edit.inF, edit.outF, ...cutOuterShots(edit, points)])].sort((x, y) => x - y);
     const target = dir > 0 ? sorted.find((p) => p > edit.head) : [...sorted].reverse().find((p) => p < edit.head);
     return target === undefined ? edit : cutSetHead(edit, target);
   }
@@ -525,6 +531,48 @@
     const n = view.b - view.a + 1;
     const i = Math.floor((x / Math.max(width, 1)) * n);
     return view.a + Math.min(Math.max(i, 0), n - 1);
+  }
+
+  /** 邊界拖曳像素 → 影格：in 對齊 pos(inF)，out 對齊 pos(outF + 1)（減 1 回到 outF，避免點擊／拖曳跳 +1 格）。 */
+  function cutEdgeFrameAt(edge, x, width, view) {
+    const n = view.b - view.a + 1;
+    const edgeIdx = Math.round((x / Math.max(width, 1)) * n) + view.a;
+    const f = edge === "out" ? edgeIdx - 1 : edgeIdx;
+    return Math.min(Math.max(f, view.a), view.b);
+  }
+
+  /**
+   * 判斷指標在時間軸上的抓取目標：`"in"`、`"out"` 或 `"head"`。
+   * 左右邊線 ±8px 內直接命中；若顯示外側「起點／終點」膠囊，膠囊高度帶的邊線外側 44px 內也命中。
+   */
+  function cutGrabTarget(edit, { x, y, width, rulerH, trackTop, trackHeight, hasCapsules = false } = {}) {
+    if (!edit || !(y > rulerH)) return "head";
+    const w = Math.max(width || 0, 1);
+    const xIn = cutPos(edit.inF, edit.zoom) * w;
+    const xOut = cutPos(edit.outF + 1, edit.zoom) * w;
+    const edgeTol = 8;
+    const capReach = 44;
+    const onCapBand =
+      hasCapsules &&
+      Number.isFinite(trackTop) &&
+      Number.isFinite(trackHeight) &&
+      Math.abs(y - (trackTop + trackHeight / 2)) <= 14;
+    const hitIn = Math.abs(x - xIn) <= edgeTol || (onCapBand && x >= xIn - capReach && x <= xIn + edgeTol);
+    const hitOut = Math.abs(x - xOut) <= edgeTol || (onCapBand && x >= xOut - edgeTol && x <= xOut + capReach);
+    if (!hitIn && !hitOut) return "head";
+    if (hitIn && !hitOut) return "in";
+    if (hitOut && !hitIn) return "out";
+    return Math.abs(x - xIn) <= Math.abs(x - xOut) ? "in" : "out";
+  }
+
+  /** ch04 預覽按下播放時，若播放頭在 OUT 之前，本輪播到 OUT 自動暫停；停在 OUT 或之後再按則繼續往後播。 */
+  function cutShouldStopAtOut(edit, player = "preview") {
+    return player === "preview" && !!edit && edit.head < edit.outF;
+  }
+
+  /** ch04 逐格回呼中判斷是否已達 OUT 自動暫停點。 */
+  function cutHitOutStop(edit, frame, stopAtOut) {
+    return !!stopAtOut && !!edit && Number.isFinite(frame) && frame >= edit.outF;
   }
 
   function cutPos(f, view) {
@@ -672,10 +720,15 @@
     cutClampWindow,
     cutSetEdge,
     cutSetHead,
+    cutOuterShots,
     cutJump,
     cutTimecode,
     cutKey,
     cutFrameAt,
+    cutEdgeFrameAt,
+    cutGrabTarget,
+    cutShouldStopAtOut,
+    cutHitOutStop,
     cutPos,
     cutTicks,
     cutTimeOf,

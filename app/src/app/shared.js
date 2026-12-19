@@ -82,6 +82,7 @@
     cutMediaSeq: 0,
     cutShownFrame: null,
     cutDrag: null,
+    cutStopAtOut: false,
     cutWidenMediaTimer: null,
   });
 

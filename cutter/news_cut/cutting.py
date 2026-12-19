@@ -1,6 +1,7 @@
 """Cut-point detection algorithms for SOT (2B head match / headline bar), BS/SOBS, and LIVE/4G."""
 from __future__ import annotations
 
+import math
 import re
 import subprocess
 import sys
@@ -20,6 +21,13 @@ from .rundown import bar_score
 CHANGE_W, CHANGE_H = 160, 72    # upper 800 lines of the picture: no bars, no ticker
 CHANGE_FPS = 10
 PIXEL_DELTA = 14                # gray levels
+
+HEAD_CLEAN_W, HEAD_CLEAN_H = 64, 36
+# Main picture area at 64x36: skip top-left logo/天標 (rows 0..2), location tag/bar/ticker (rows 26..35),
+# and morning L-frame sidebars (cols 0..7, 56..63).
+HEAD_CLEAN_ROWS = range(3, 26)
+HEAD_CLEAN_COLS = range(8, 56)
+HEAD_CLEAN_MASK = tuple(y * HEAD_CLEAN_W + x for y in HEAD_CLEAN_ROWS for x in HEAD_CLEAN_COLS)
 
 
 def _changes(segments: list[Segment], a: float, b: float, work: Path, ffmpeg: str) -> list[tuple[float, float]]:
@@ -232,6 +240,154 @@ def cut_by_head(rec: Record, rows: list[Row], segs: list[Segment], tape: sources
     return True
 
 
+def _decode_head_frames(
+    segs: list[Segment], a: float, b: float, work: Path, ffmpeg: str
+) -> list[tuple[float, bytes]]:
+    """Decode ch04 frames in [a, b] with render-consistent TFF bwdif deinterlacing at 64x36 gray."""
+    fps = 30000 / 1001
+    args = [
+        ffmpeg, "-hide_banner", "-loglevel", "error",
+        *open_range_args(segs, a, b, work, skip_ahead=True, ffmpeg=ffmpeg),
+        "-map", "0:v:0", "-an",
+        "-fps_mode", "passthrough",
+        "-vf", f"bwdif=mode=send_frame:parity=tff,scale={HEAD_CLEAN_W}:{HEAD_CLEAN_H}:flags=area,format=gray",
+        "-f", "rawvideo", "-",
+    ]
+    raw = subprocess.run(args, capture_output=True, creationflags=NO_WINDOW).stdout
+    size = HEAD_CLEAN_W * HEAD_CLEAN_H
+    frames = [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
+    return [(a + i / fps, f) for i, f in enumerate(frames)]
+
+
+def _extract_head_vec(frame: bytes) -> tuple[int, ...]:
+    return tuple(frame[i] for i in HEAD_CLEAN_MASK)
+
+
+def _vec_rms(a: tuple[int, ...], b: tuple[int, ...]) -> float:
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / len(a))
+
+
+def _vec_corr(a: tuple[int, ...], b: tuple[int, ...]) -> float:
+    n = len(a)
+    ma = sum(a) / n
+    mb = sum(b) / n
+    sxy = sxx = syy = 0.0
+    for x, y in zip(a, b):
+        dx = x - ma
+        dy = y - mb
+        sxy += dx * dy
+        sxx += dx * dx
+        syy += dy * dy
+    if sxx < 1e-6 or syy < 1e-6:
+        return 0.0
+    return sxy / math.sqrt(sxx * syy)
+
+
+def _dissolve_proj(
+    f: tuple[int, ...], a: tuple[int, ...], b: tuple[int, ...]
+) -> tuple[float, float, float]:
+    """Project `f - b` onto `a - b`; returns `(w_a, orth_ratio, rms_ab)`."""
+    n = len(a)
+    dab2 = 0.0
+    dot = 0.0
+    for fi, ai, bi in zip(f, a, b):
+        d = ai - bi
+        v = fi - bi
+        dab2 += d * d
+        dot += v * d
+    if dab2 < 1e-6:
+        return 0.0, 1.0, 0.0
+    w_a = dot / dab2
+    res2 = sum(((fi - bi) - w_a * (ai - bi)) ** 2 for fi, ai, bi in zip(f, a, b))
+    return w_a, math.sqrt(res2 / dab2), math.sqrt(dab2 / n)
+
+
+def _find_dissolve_clean_offset(
+    frames: list[bytes] | list[tuple[float, bytes]], i0: int, cfg: dict
+) -> int:
+    """Return frame offset (>= 0) from `i0` to the first frame free of dissolve/interlaced ghosting."""
+    n = int(cfg.get("head_clean_max_frames", 6))
+    if n <= 0 or not frames or i0 < 1 or i0 >= len(frames) - 1:
+        return 0
+    pic = [f[1] if isinstance(f, tuple) else f for f in frames]
+    frame_size = HEAD_CLEAN_W * HEAD_CLEAN_H
+    lo = max(0, i0 - 4)
+    hi = min(len(pic), i0 + n + 4)
+    if any(len(pic[idx]) < frame_size for idx in range(lo, hi)):
+        return 0
+    vecs = {idx: _extract_head_vec(pic[idx]) for idx in range(lo, hi)}
+
+    alpha_min = float(cfg.get("head_clean_alpha_min", 0.08))
+    orth_max = float(cfg.get("head_clean_orth_max", 0.35))
+    min_diff = float(cfg.get("head_clean_min_diff", 12.0))
+    max_ab_corr = float(cfg.get("head_clean_max_ab_corr", 0.80))
+    step_eps = min(0.05, alpha_min * 0.65)
+    max_ref = min(n, len(pic) - 1 - i0)
+    if max_ref < 1:
+        return 0
+
+    best = 0
+    for back in (1, 3, 4):
+        if i0 - back < 0:
+            continue
+        a = vecs[i0 - back]
+        # Find earliest post-cut frame `ref` distinct from A that is no longer dissolving away from A.
+        ref = None
+        for r in range(1, max_ref + 1):
+            cand = vecs[i0 + r]
+            if _vec_rms(a, cand) < min_diff or _vec_corr(a, cand) > max_ab_corr:
+                continue
+            still_dissolving = False
+            if i0 + r + 1 < hi:
+                w1, o1, rms1 = _dissolve_proj(cand, a, vecs[i0 + r + 1])
+                if rms1 >= min_diff and w1 >= step_eps and o1 <= orth_max:
+                    still_dissolving = True
+            if not still_dissolving and i0 + r + 2 < hi:
+                w2, o2, rms2 = _dissolve_proj(cand, a, vecs[i0 + r + 2])
+                if rms2 >= min_diff and w2 >= alpha_min and o2 <= orth_max:
+                    still_dissolving = True
+            if not still_dissolving:
+                ref = r
+                break
+        if ref is None:
+            continue
+
+        b = vecs[i0 + ref]
+        rms_ab = _vec_rms(a, b)
+        ws: list[float] = []
+        orths: list[float] = []
+        for k in range(ref + 1):
+            wk, ok, _ = _dissolve_proj(vecs[i0 + k], a, b)
+            ws.append(wk)
+            orths.append(ok)
+        if not (alpha_min <= ws[0] <= 1.15 and orths[0] <= orth_max):
+            continue
+        k_clean = next((k for k in range(1, ref + 1) if ws[k] < alpha_min), None)
+        if k_clean is None or ws[k_clean] < -0.25 or orths[k_clean] > orth_max:
+            continue
+        valid_seq = True
+        for k in range(k_clean):
+            if not (alpha_min <= ws[k] <= 1.15 and orths[k] <= orth_max):
+                valid_seq = False
+                break
+            if k > 0 and ws[k] > ws[k - 1] + 0.04:
+                valid_seq = False
+                break
+        if not valid_seq:
+            continue
+        if i0 + k_clean + 1 < hi:
+            f_clean = vecs[i0 + k_clean]
+            f_next = vecs[i0 + k_clean + 1]
+            # Reject continuous camera pans whose post-cut step stays large or keeps extrapolating past B.
+            if _vec_rms(f_clean, f_next) / rms_ab > orth_max:
+                continue
+            wn, on, _ = _dissolve_proj(f_next, a, b)
+            if on <= orth_max and (wn >= alpha_min or wn < -0.15):
+                continue
+        best = max(best, k_clean)
+    return best
+
+
 def skip_dissolve_head(rec: Record, segs: list[Segment], cfg: dict) -> None:
     """Shift rec.start forward past studio-to-tape dissolve ghosting (comparing ch04 frames only)."""
     if not cfg["head_clean"] or rec.start is None or rec.end is None:
@@ -240,33 +396,17 @@ def skip_dissolve_head(rec: Record, segs: list[Segment], cfg: dict) -> None:
     n = int(cfg["head_clean_max_frames"])
     s = rec.start
     with tempfile.TemporaryDirectory(prefix="autocut_") as td:
-        frames = decode(segs, s - 5 / fps, s + (n + 6) / fps, Path(td), cfg["ffmpeg"])
+        frames = _decode_head_frames(segs, s - 5 / fps, s + (n + 6) / fps, Path(td), cfg["ffmpeg"])
     if not frames:
         return
     i0 = min(range(len(frames)), key=lambda i: abs(frames[i][0] - s))
-    if i0 < 3 or i0 + n + 3 >= len(frames):
-        return
-    pic = [f for _, f in frames]
-    f0 = pic[i0]
-    best = None
-    for back in (1, 3):                          # compare against frames 1 and 3 before start (dissolve may start early)
-        a = pic[i0 - back]
-        a0 = corr(f0, a)
-        if a0 < cfg["head_clean_prev"]:
-            continue
-        same = a0 >= 0.97                        # frame 0 is still pure studio, not a blend
-        drop = cfg["head_clean_drop_same"] if same else cfg["head_clean_drop"]
-        # Dissolves finish in <=3 frames; scanning further risks mis-shifting slow camera pans.
-        for k in range(1, (n if same else min(n, cfg["head_clean_dissolve_frames"])) + 1):
-            fk = pic[i0 + k]
-            sudden = corr(pic[i0 + max(k - 2, 0)], fk) < cfg["head_clean_sudden"]
-            if corr(fk, a) <= a0 - drop and sudden and corr(fk, pic[i0 + k + 1]) >= cfg["head_clean_steady"]:
-                best = k if best is None else min(best, k)
-                break
-    if best:
-        rec.start = round(frames[i0 + best][0], 3)
-        rec.start_clock = format_clock(rec.start)
-        rec.notes.append(f"開頭 {best} 格還是前一個畫面（主播溶接殘影），起點往後 {best} 格")
+    best = _find_dissolve_clean_offset(frames, i0, cfg)
+    if best and i0 + best < len(frames):
+        new_start = round(frames[i0 + best][0], 3)
+        if new_start < rec.end:
+            rec.start = new_start
+            rec.start_clock = format_clock(rec.start)
+            rec.notes.append(f"開頭 {best} 格還是前一個畫面（主播溶接殘影），起點往後 {best} 格")
 
 
 def check_tail(rec: Record, segs: list[Segment], tape: sources.Tape, cfg: dict) -> None:

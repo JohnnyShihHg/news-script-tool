@@ -131,6 +131,10 @@ DEFAULTS = {
     "head_clean_dissolve_frames": 3,      # 溶接殘影最多這麼多格
     "head_clean_sudden": 0.92,            # 乾淨格跟 2 格前低於此值：突然切換而非慢搖鏡
     "head_clean_steady": 0.95,            # 乾淨格跟下一格至少這麼像（非溶接中）
+    "head_clean_alpha_min": 0.08,         # 線性溶接殘影權重達此值（8%）就繼續往後找乾淨格
+    "head_clean_orth_max": 0.35,          # 非線性正交殘差上限（擋掉搖鏡／移動畫面，避免誤切）
+    "head_clean_min_diff": 12.0,          # 前後畫面遮罩區 RMS 灰階差下限（避免同畫面微晃誤判）
+    "head_clean_max_ab_corr": 0.80,       # 前後參考畫面相關係數上限（同鏡頭微移不當場景切換）
     "head_hold": 0.01,                    # held picture: take first frame this close to best
     "edge_change_min": 20.0,              # a start must change picture edges this much (0-255 gray)
     "edge_after": 2.0,                    # drop start whose bar is still another story's this long after

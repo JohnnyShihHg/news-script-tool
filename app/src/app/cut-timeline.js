@@ -22,6 +22,7 @@
     S.cutPv = null;
     S.cutThumbs = null;
     S.cutShownFrame = null;
+    S.cutStopAtOut = false;
   }
 
   function syncCutEditForRecord(rec) {
@@ -35,6 +36,7 @@
     S.cutPv = null;
     S.cutThumbs = null;
     S.cutShownFrame = null;
+    S.cutStopAtOut = false;
     if (S.cutEdit) cutLoadMedia();
   }
 
@@ -119,6 +121,7 @@
       cutFollowPlayback(video);
     });
     video.addEventListener("pause", () => {
+      S.cutStopAtOut = false;
       el("cutPlayBtn").textContent = "▶";
     });
     const toggle = () => (video.paused ? cutPlay(video) : video.pause());
@@ -149,6 +152,7 @@
       S.cutPv = null;
       S.cutThumbs = null;
       S.cutShownFrame = null;
+      S.cutStopAtOut = false;
       cutLoadMedia();
       renderCutTimeline();
     };
@@ -156,30 +160,62 @@
     el("cutGotoTime").addEventListener("keydown", (e) => {
       if (e.key === "Enter") gotoTime();
     });
+    el("cutIo").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-cut-jump]");
+      if (!btn || !S.cutEdit) return;
+      S.cutStopAtOut = false;
+      const target = btn.dataset.cutJump === "in" ? S.cutEdit.inF : S.cutEdit.outF;
+      S.cutEdit = L.cutSetHead(S.cutEdit, target);
+      cutShowHead();
+      el("cutTl")?.focus({ preventScroll: true });
+    });
 
     const tl = el("cutTl");
-    const grabAt = (e, rect) => {
-      const x = e.clientX - rect.left;
-      const onTrack = e.clientY - rect.top > el("cutTlRuler").offsetHeight;
-      const dIn = Math.abs(x - L.cutPos(S.cutEdit.inF, S.cutEdit.zoom) * rect.width);
-      const dOut = Math.abs(x - L.cutPos(S.cutEdit.outF + 1, S.cutEdit.zoom) * rect.width);
-      if (!onTrack || Math.min(dIn, dOut) > 8) return "head";
-      return dIn <= dOut ? "in" : "out";
-    };
+    const ruler = el("cutTlRuler");
+    const track = el("cutTlTrack");
+    const grabAt = (e, rect) =>
+      L.cutGrabTarget(S.cutEdit, {
+        x: e.clientX - rect.left,
+        y: e.clientY - rect.top,
+        width: rect.width,
+        rulerH: ruler.offsetHeight,
+        trackTop: track.offsetTop,
+        trackHeight: track.offsetHeight,
+        hasCapsules: document.documentElement.dataset.theme === "warm-studio",
+      });
     tl.addEventListener("pointerdown", (e) => {
       if (!S.cutEdit || e.button !== 0) return;
+      S.cutStopAtOut = false;
       const rect = tl.getBoundingClientRect();
+      const x = e.clientX - rect.left;
       const kind = grabAt(e, rect);
-      S.cutDrag = { kind, rect };
+      const edgeX =
+        kind === "in"
+          ? L.cutPos(S.cutEdit.inF, S.cutEdit.zoom) * rect.width
+          : kind === "out"
+            ? L.cutPos(S.cutEdit.outF + 1, S.cutEdit.zoom) * rect.width
+            : x;
+      S.cutDrag = { kind, rect, startX: x, grabOffset: x - edgeX, moved: kind === "head" };
       S.cutEdit = { ...S.cutEdit, sel: kind === "head" ? "" : kind };
       tl.setPointerCapture(e.pointerId);
       tl.focus();
       tl.classList.add("dragging");
-      cutDragTo(e.clientX - rect.left);
+      tl.classList.toggle("over-edge", kind !== "head");
+      if (kind === "head") {
+        cutDragTo(x);
+      } else {
+        S.cutEdit = L.cutSetHead(S.cutEdit, kind === "in" ? S.cutEdit.inF : S.cutEdit.outF);
+        cutShowHead();
+      }
     });
     tl.addEventListener("pointermove", (e) => {
       if (S.cutDrag) {
-        cutDragTo(e.clientX - S.cutDrag.rect.left);
+        const x = e.clientX - S.cutDrag.rect.left;
+        if (!S.cutDrag.moved) {
+          if (Math.abs(x - S.cutDrag.startX) <= 2) return;
+          S.cutDrag.moved = true;
+        }
+        cutDragTo(x);
         return;
       }
       if (S.cutEdit) tl.classList.toggle("over-edge", grabAt(e, tl.getBoundingClientRect()) !== "head");
@@ -215,7 +251,9 @@
   }
 
   function cutPlay(video) {
+    S.cutStopAtOut = L.cutShouldStopAtOut(S.cutEdit, S.cutPlayer);
     video.play().catch((err) => {
+      S.cutStopAtOut = false;
       el("cutActionNote").textContent = `⚠ 播不了：${err}`;
     });
   }
@@ -225,14 +263,13 @@
   }
 
   function cutDragTo(x) {
-    const f = L.cutFrameAt(x, S.cutDrag.rect.width, S.cutEdit.zoom);
-    if (S.cutDrag.kind === "in") {
-      S.cutEdit = L.cutSetEdge(S.cutEdit, "in", f);
-      S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.inF);
-    } else if (S.cutDrag.kind === "out") {
-      S.cutEdit = L.cutSetEdge(S.cutEdit, "out", f);
-      S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.outF);
+    if (S.cutDrag.kind === "in" || S.cutDrag.kind === "out") {
+      const edge = S.cutDrag.kind;
+      const f = L.cutEdgeFrameAt(edge, x - S.cutDrag.grabOffset, S.cutDrag.rect.width, S.cutEdit.zoom);
+      S.cutEdit = L.cutSetEdge(S.cutEdit, edge, f);
+      S.cutEdit = L.cutSetHead(S.cutEdit, edge === "in" ? S.cutEdit.inF : S.cutEdit.outF);
     } else {
+      const f = L.cutFrameAt(x, S.cutDrag.rect.width, S.cutEdit.zoom);
       S.cutEdit = L.cutSetHead(S.cutEdit, f);
     }
     cutShowHead();
@@ -247,6 +284,7 @@
   function cutUseProduct(rec) {
     const video = el("cutVideo");
     if (!video || !rec.output) return;
+    S.cutStopAtOut = false;
     S.cutPlayer = "product";
     delete video.dataset.src;
     video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
@@ -254,6 +292,7 @@
   }
 
   function cutUsePreview() {
+    S.cutStopAtOut = false;
     S.cutPlayer = "preview";
     const video = el("cutVideo");
     if (!video || !S.cutPv?.url) {
@@ -357,11 +396,18 @@
         ? `<img alt="" src="${escapeHtml(S.cutPv.wave)}" data-left="${pct(S.cutPv.map.offset)}" data-width="${(pos(S.cutPv.map.offset + S.cutPv.map.frames) - pos(S.cutPv.map.offset)).toFixed(4)}%">`
         : "";
       placeByData(wave);
-      el("cutTlShots").innerHTML = (S.cutPv?.shots || [])
+    }
+
+    const shotsEl = el("cutTlShots");
+    const outerShots = L.cutOuterShots(edit, S.cutPv?.shots);
+    const shotsSig = `${S.cutPv?.token || 0}|${outerShots.length}|${edit.inF}|${edit.outF}|${winSig}`;
+    if (shotsEl.dataset.sig !== shotsSig) {
+      shotsEl.dataset.sig = shotsSig;
+      shotsEl.innerHTML = outerShots
         .filter((f) => f >= win.a && f <= win.b)
         .map((f) => `<span data-left="${pct(f)}"></span>`)
         .join("");
-      placeByData(el("cutTlShots"));
+      placeByData(shotsEl);
     }
 
     const left = pct(edit.inF);
@@ -372,8 +418,15 @@
     clip.classList.toggle("sel-out", edit.sel === "out");
     el("cutTlDimL").style.width = left;
     el("cutTlDimR").style.left = pct(edit.outF + 1);
-    el("cutTlHead").style.left = pct(edit.head);
-    el("cutTlHead").classList.toggle("hidden", edit.head < win.a || edit.head > win.b);
+    const headEl = el("cutTlHead");
+    const headVisible = edit.head >= win.a && edit.head <= win.b;
+    headEl.classList.toggle("hidden", !headVisible);
+    if (headVisible) {
+      const hL = pos(edit.head);
+      const hR = Math.min(pos(edit.head + 1), 100);
+      headEl.style.left = `${hL.toFixed(4)}%`;
+      headEl.style.width = `${Math.max(hR - hL, 0).toFixed(4)}%`;
+    }
 
     const edited = L.cutEdited(edit);
     const frames = edit.outF - edit.inF + 1;
@@ -382,8 +435,8 @@
     el("cutTc").textContent = L.cutTimecode(L.cutTimeOf(edit, edit.head));
     el("cutIo").classList.toggle("cut-edited", edited);
     el("cutIo").innerHTML = `
-      <span><small>IN</small>${L.cutTimecode(inT)}</span>
-      <span><small>OUT</small>${L.cutTimecode(L.cutTimeOf(edit, edit.outF))}</span>
+      <button type="button" class="cut-io-jump" data-cut-jump="in" title="跳到起點（第 1 格）"><small>IN</small>${L.cutTimecode(inT)}</button>
+      <button type="button" class="cut-io-jump" data-cut-jump="out" title="跳到終點（最後 1 格）"><small>OUT</small>${L.cutTimecode(L.cutTimeOf(edit, edit.outF))}</button>
       <span><small>DUR</small>${(frames * L.CUT_FRAME).toFixed(2)}s · ${frames}f</span>
       ${edited ? `<span class="cut-io-flag">已改，按「重新輸出影片」才生效</span>` : ""}`;
     el("cutMonitorSrc").textContent = S.cutPlayer === "preview" ? "ch04 預覽" : "成品";
@@ -474,7 +527,17 @@
     if (S.cutPlayer !== "preview" || typeof video.requestVideoFrameCallback !== "function") return;
     const step = (_now, meta) => {
       if (S.cutPlayer !== "preview" || video.paused || !S.cutEdit || !S.cutPv?.map) return;
-      S.cutEdit = L.cutSetHead(S.cutEdit, L.cutFrameOfMedia(S.cutPv.map, meta.mediaTime));
+      const got = L.cutFrameOfMedia(S.cutPv.map, meta.mediaTime);
+      if (L.cutHitOutStop(S.cutEdit, got, S.cutStopAtOut)) {
+        S.cutStopAtOut = false;
+        video.pause();
+        S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.outF);
+        S.cutShownFrame = null;
+        cutSeekHead();
+        renderCutTimeline();
+        return;
+      }
+      S.cutEdit = L.cutSetHead(S.cutEdit, got);
       S.cutShownFrame = { want: S.cutEdit.head, got: S.cutEdit.head };
       renderCutTimeline();
       video.requestVideoFrameCallback(step);

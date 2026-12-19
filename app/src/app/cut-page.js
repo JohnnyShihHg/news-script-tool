@@ -371,7 +371,7 @@
             </div>
             <div class="cut-tl-head" id="cutTlHead"><span></span></div>
           </div>
-          <div class="cut-hint">↑↓ 跳切點　← → 一格　Shift＋← → 一秒　I／O 設起訖　空白 播放　滾輪 左右移　Ctrl＋滾輪 縮放／擴大範圍</div>
+          <div class="cut-hint">↑↓ 跳頭尾／外側切點　← → 一格　Shift＋← → 一秒　I／O 設起訖　空白 播放　滾輪 左右移　Ctrl＋滾輪 縮放／擴大範圍</div>
         </div>`
       : "";
     box.innerHTML = `

@@ -509,7 +509,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             continue
         drafted = rec.check == DRAFT or blind_credit_tail_checked
         rec.status, rec.reason = CUTTABLE, ""
-        if not drafted and tp is not None:
+        if not drafted and rec.slug not in bs_slugs:
             try:
                 skip_dissolve_head(rec, segs, cfg)
             except Exception as e:

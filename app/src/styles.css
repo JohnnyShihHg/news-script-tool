@@ -1242,9 +1242,28 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   color: #fff;
   font-variant-numeric: tabular-nums;
 }
-.cut-io { display: inline-flex; gap: 12px; font-family: Consolas, "Cascadia Mono", monospace; color: var(--ed-text); }
+.cut-io { display: inline-flex; align-items: center; gap: 10px; font-family: Consolas, "Cascadia Mono", monospace; color: var(--ed-text); }
 .cut-io small { color: var(--ed-dim); margin-right: 4px; font-family: inherit; font-size: 10px; }
-.cut-io.cut-edited span:not(.cut-io-flag) { color: var(--ed-trim); }
+.cut-io-jump {
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.05);
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.3;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.cut-io-jump:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: var(--ed-clip-hi);
+  color: #fff;
+}
+.cut-io-jump:hover:not(:disabled) small { color: var(--ed-clip-hi); }
+.cut-io.cut-edited span:not(.cut-io-flag),
+.cut-io.cut-edited .cut-io-jump { color: var(--ed-trim); }
 .cut-io-flag { color: var(--ed-trim); font-family: inherit; }
 .cut-frame-note { margin-left: auto; color: var(--ed-dim); }
 
@@ -1295,23 +1314,24 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 .cut-tl-dim { position: absolute; top: 18px; bottom: 0; background: rgba(10, 11, 13, 0.72); pointer-events: none; }
 .cut-tl-dim.left { left: 0; }
 .cut-tl-dim.right { right: 0; }
-/* 片段：上面一條標籤（BAR＋slug＋長度），外框圓角；兩端把手 */
+/* 片段：上下有框（上方標籤條＋下方底線），左右為 1px 外側細邊線，完全不遮擋縮圖 */
 .cut-tl-clip {
   position: absolute;
   top: 0;
   bottom: 0;
-  border: 2px solid var(--ed-clip);
-  border-radius: var(--radius-lg);
+  border: 0;
+  border-bottom: 2px solid var(--ed-clip);
+  border-radius: 0;
   pointer-events: none;
   box-sizing: border-box;
 }
 .cut-tl-label {
-  height: 16px;
+  height: 18px;
   background: var(--ed-clip);
   color: #e9fffc;
   font-size: 11px;
-  line-height: 16px;
-  padding: 0 12px;
+  line-height: 18px;
+  padding: 0 6px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1327,29 +1347,17 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 }
 .cut-tl-h {
   position: absolute;
-  top: -2px;
+  top: 0;
   bottom: -2px;
-  width: 10px;
+  width: 1px;
   background: var(--ed-clip);
 }
-.cut-tl-h::after {
-  content: "";
-  position: absolute;
-  left: 4px;
-  top: 50%;
-  width: 2px;
-  height: 18px;
-  margin-top: -9px;
-  border-radius: 1px;
-  background: rgba(255, 255, 255, 0.8);
-}
-.cut-tl-h.in { left: -2px; border-radius: var(--radius-lg) 0 0 var(--radius-lg); }
-.cut-tl-h.out { right: -2px; border-radius: 0 var(--radius-lg) var(--radius-lg) 0; }
-.cut-tl:hover .cut-tl-clip, .cut-tl:focus .cut-tl-clip { border-color: var(--ed-clip-hi); }
+.cut-tl-h.in { left: -1px; }
+.cut-tl-h.out { right: -1px; }
+.cut-tl:hover .cut-tl-clip, .cut-tl:focus .cut-tl-clip { border-bottom-color: var(--ed-clip-hi); }
 .cut-tl:hover .cut-tl-h, .cut-tl:focus .cut-tl-h, .cut-tl:hover .cut-tl-label, .cut-tl:focus .cut-tl-label { background: var(--ed-clip-hi); }
-.cut-tl-clip.sel-in .cut-tl-h.in, .cut-tl-clip.sel-out .cut-tl-h.out { background: var(--ed-trim); }
-.cut-tl-clip.sel-in { border-left-color: var(--ed-trim); }
-.cut-tl-clip.sel-out { border-right-color: var(--ed-trim); }
+.cut-tl-clip.sel-in .cut-tl-h.in { left: -2px; width: 2px; background: var(--ed-trim); }
+.cut-tl-clip.sel-out .cut-tl-h.out { right: -2px; width: 2px; background: var(--ed-trim); }
 /* 鏡頭切點：膠捲上方的小三角 */
 .cut-tl-shots { position: absolute; left: 0; right: 0; top: 18px; height: 54px; pointer-events: none; }
 .cut-tl-shots span {
@@ -1367,9 +1375,21 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   border: 4px solid transparent;
   border-top-color: #fff;
 }
-/* 播放頭：白線，尺規上一個圓角把手 */
+/* 播放頭：左側 2px 白線＋尺規圓角把手＋往右延伸 1 格的半透明單格高亮帶 */
 .cut-tl-head { position: absolute; top: 0; bottom: 0; width: 0; pointer-events: none; }
-.cut-tl-head::before { content: ""; position: absolute; left: -1px; top: 14px; bottom: 0; width: 2px; background: #fff; }
+.cut-tl-head.hidden { display: none; }
+.cut-tl-head::before { content: ""; position: absolute; left: -1px; top: 14px; bottom: 0; width: 2px; background: #fff; z-index: 2; }
+.cut-tl-head::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 24px;
+  bottom: 0;
+  background: rgba(255, 255, 255, 0.22);
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.35);
+  z-index: 1;
+}
 .cut-tl-head span {
   position: absolute;
   left: -6px;
@@ -1378,6 +1398,7 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   height: 14px;
   background: #fff;
   border-radius: 3px 3px 6px 6px;
+  z-index: 2;
 }
 .cut-hint {
   padding: 5px 10px 7px;

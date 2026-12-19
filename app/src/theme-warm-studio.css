@@ -375,10 +375,6 @@
   white-space: nowrap;
 }
 
-[data-theme="warm-studio"] .cut-tl-h {
-  width: 12px;
-}
-
 [data-theme="warm-studio"] .cut-tl-h.in::before,
 [data-theme="warm-studio"] .cut-tl-h.out::before {
   position: absolute;
@@ -397,12 +393,12 @@
 
 [data-theme="warm-studio"] .cut-tl-h.in::before {
   content: "起點";
-  right: 14px;
+  right: calc(100% + 5px);
 }
 
 [data-theme="warm-studio"] .cut-tl-h.out::before {
   content: "終點";
-  left: 14px;
+  left: calc(100% + 5px);
 }
 
 [data-theme="warm-studio"] .cut-tl-clip.sel-in .cut-tl-h.in::before,

@@ -2343,17 +2343,34 @@ test("cut timeline zoom: Ctrl+wheel keeps the frame under the mouse in place; pa
   assert.ok(back.head >= back.zoom.a);
 });
 
-test("cut timeline ↑↓ jump between in, out and shot changes; timecode HH:MM:SS:FF", () => {
-  let e = L.cutSetHead(L.cutEditFor(tlRec), 500);
-  const shots = [120, 800, 1600];
-  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 800);
-  assert.equal(L.cutKey(e, "ArrowUp", false, shots).edit.head, 120);
-  e = L.cutSetHead(e, 1600);
-  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 2590, "下一個是終點");
-  e = L.cutSetHead(e, 2590);
-  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 2590, "最後一個點之後不動");
-  e = L.cutSetHead(e, 60);
+test("cut timeline ↑↓ skip inner shots (jump straight to in/out) and visit outer shots; timecode HH:MM:SS:FF", () => {
+  const base = L.cutEditFor(tlRec); // inF=0, outF=2590
+  const shots = [-250, -120, 0, 120, 800, 1600, 2590, 2720, 2900];
+  assert.deepEqual(L.cutOuterShots(base, shots), [-250, -120, 2720, 2900], "區間內與端點上的切點不顯示／不干擾");
+  assert.deepEqual(L.cutOuterShots(null, shots), []);
+  assert.deepEqual(L.cutOuterShots(base, null), []);
+
+  // 區間內：↑ 直達片頭 inF，↓ 直達片尾 outF
+  let e = L.cutSetHead(base, 500);
+  assert.equal(L.cutKey(e, "ArrowUp", false, shots).edit.head, 0, "區間內按 ↑ 直達起點");
+  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 2590, "區間內按 ↓ 直達終點");
+
+  // 站在片頭 inF：再按 ↑ 才跳到左側外側切點；按 ↓ 直達終點
+  e = L.cutSetHead(base, 0);
+  assert.equal(L.cutKey(e, "ArrowUp", false, shots).edit.head, -120, "起點再按 ↑ 跳到左側切點");
+  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 2590, "起點按 ↓ 直達終點");
+
+  // 站在片尾 outF：再按 ↓ 才跳到右側外側切點；按 ↑ 直達起點
+  e = L.cutSetHead(base, 2590);
+  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 2720, "終點再按 ↓ 跳到右側切點");
+  assert.equal(L.cutKey(e, "ArrowUp", false, shots).edit.head, 0, "終點按 ↑ 直達起點");
+
+  // 最後一個點之後不動；沒有鏡頭切點也能跳起訖
+  e = L.cutSetHead(base, 2900);
+  assert.equal(L.cutKey(e, "ArrowDown", false, shots).edit.head, 2900, "最後一個點之後不動");
+  e = L.cutSetHead(base, 60);
   assert.equal(L.cutKey(e, "ArrowUp", false, []).edit.head, 0, "沒有鏡頭切點也能跳起點");
+
   assert.equal(L.cutTimecode(26251.649), "07:17:31:19");
   assert.equal(L.cutTimecode(26251), "07:17:31:00");
   assert.equal(L.cutTimecode(26251 + 29 * L.CUT_FRAME), "07:17:31:29");
@@ -3139,5 +3156,68 @@ test("collectOtherWritten：排除本台已寫與清除 keep_refresh 舊紀錄",
   assert.deepEqual(res.entries.map((e) => e.slug), ["抓新稿1800", "別台稿1800"]);
   assert.equal(loggedSlugs.has("1800|別台稿1800"), true);
   assert.equal(res.logLine, "[別台寫入] 已在文件、不是這台寫的：2 則（抓新稿1800、別台稿1800）｜播出 18:05:00、18:05:00");
+});
+
+test("cutEdgeFrameAt：點在右邊線 pos(outF + 1) 回傳 outF（不跳 +1 格），左右邊界皆精準對齊", () => {
+  const view = { a: -10, b: 89 }; // 100 格
+  const width = 1000;
+  // 重現舊 BUG：原本用 cutFrameAt(pos(outF + 1) * w) 會算出 outF + 1
+  const outF = 50;
+  const xOut = L.cutPos(outF + 1, view) * width;
+  assert.equal(L.cutFrameAt(xOut, width, view), outF + 1, "舊的 cutFrameAt 在右邊線會多 1 格");
+  assert.equal(L.cutEdgeFrameAt("out", xOut, width, view), outF, "cutEdgeFrameAt('out') 精準回傳 outF");
+
+  // 點在左邊線 pos(inF) 回傳 inF
+  const inF = 12;
+  const xIn = L.cutPos(inF, view) * width;
+  assert.equal(L.cutEdgeFrameAt("in", xIn, width, view), inF);
+
+  // 非整除寬度下，所有格的左右邊線都無誤差
+  const oddWidth = 733;
+  for (const f of [-10, -1, 0, 25, 50, 88, 89]) {
+    assert.equal(L.cutEdgeFrameAt("in", L.cutPos(f, view) * oddWidth, oddWidth, view), f, `in f=${f}`);
+    assert.equal(L.cutEdgeFrameAt("out", L.cutPos(f + 1, view) * oddWidth, oddWidth, view), f, `out f=${f}`);
+  }
+
+  // 超出視窗兩端會夾回 [view.a, view.b]
+  assert.equal(L.cutEdgeFrameAt("in", -50, width, view), view.a);
+  assert.equal(L.cutEdgeFrameAt("in", width + 50, width, view), view.b);
+  assert.equal(L.cutEdgeFrameAt("out", 0, width, view), view.a);
+  assert.equal(L.cutEdgeFrameAt("out", width + 50, width, view), view.b);
+});
+
+test("cutGrabTarget：邊線 ±8px 與 warm-studio 外側起點／終點膠囊皆可命中，尺規與其他區域為播放頭", () => {
+  const e = { inF: 20, outF: 69, zoom: { a: 0, b: 99 } }; // xIn = 200, xOut = 700 (width 1000)
+  const base = { width: 1000, rulerH: 24, trackTop: 32, trackHeight: 92 };
+  // 尺規上永遠是播放頭
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 200, y: 12, hasCapsules: true }), "head");
+  // 左右邊線 ±8px 內命中
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 206, y: 40, hasCapsules: false }), "in");
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 694, y: 110, hasCapsules: false }), "out");
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 450, y: 78, hasCapsules: true }), "head");
+  // 外側「起點／終點」膠囊（軌道中間高度 y=78，邊線外側 24px）只在有膠囊主題命中
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 176, y: 78, hasCapsules: true }), "in");
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 724, y: 78, hasCapsules: true }), "out");
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 176, y: 78, hasCapsules: false }), "head");
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 724, y: 78, hasCapsules: false }), "head");
+  // 膠囊上方／下方空白處不誤抓邊線，維持移動播放頭
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 176, y: 40, hasCapsules: true }), "head");
+  assert.equal(L.cutGrabTarget(e, { ...base, x: 724, y: 116, hasCapsules: true }), "head");
+});
+
+test("cutShouldStopAtOut／cutHitOutStop：ch04 從區間內播放到 OUT 自動暫停，停在 OUT 再按繼續播", () => {
+  const e = L.cutEditFor(tlRec); // inF=0, outF=2590, head=0
+  assert.equal(L.cutShouldStopAtOut(e, "preview"), true, "ch04 預覽且 head < outF → 啟用 OUT 自動暫停");
+  assert.equal(L.cutShouldStopAtOut(L.cutSetHead(e, 2589), "preview"), true);
+  assert.equal(L.cutShouldStopAtOut(L.cutSetHead(e, 2590), "preview"), false, "停在 OUT 再按播放 → 繼續往後播");
+  assert.equal(L.cutShouldStopAtOut(L.cutSetHead(e, 2600), "preview"), false, "OUT 之後按播放 → 不停");
+  assert.equal(L.cutShouldStopAtOut(e, "product"), false, "成品模式不用 ch04 OUT 暫停");
+  assert.equal(L.cutShouldStopAtOut(null, "preview"), false);
+
+  assert.equal(L.cutHitOutStop(e, 2589, true), false, "尚未到達 OUT");
+  assert.equal(L.cutHitOutStop(e, 2590, true), true, "剛好播到 OUT → 觸發暫停");
+  assert.equal(L.cutHitOutStop(e, 2592, true), true, "跳格超過 OUT → 觸發暫停並校正回 OUT");
+  assert.equal(L.cutHitOutStop(e, 2590, false), false, "未啟用 stopAtOut → 不停");
+  assert.equal(L.cutHitOutStop(e, NaN, true), false);
 });
 
