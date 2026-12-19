@@ -3661,5 +3661,50 @@ test("collectOtherWritten + refreshArmed：本台寫過之同節 keep_refresh �
   assert.deepEqual(r4.entries, []);
 });
 
+test("cutDragPlaybackState：拖 IN／OUT 邊線主動暫停；播著拖播放頭回 OUT 之前重啟到 OUT 自動停", () => {
+  const rec = { start: 36000, end: 36010, written: "10:00:00" };
+  const base = L.cutEditForRecord(rec);
+  const inside = L.cutSetHead(base, base.outF - 30);
+  const atOut = L.cutSetHead(base, base.outF);
+  const afterOut = L.cutSetHead(base, base.outF + 30);
+
+  // 拖 IN / OUT 邊線：無論正在播放或暫停、位置前後，一律主動暫停並關閉 stopAtOut
+  for (const kind of ["in", "out"]) {
+    assert.deepEqual(L.cutDragPlaybackState(kind, inside, { player: "preview", playing: true }), {
+      pause: true,
+      stopAtOut: false,
+    });
+    assert.deepEqual(L.cutDragPlaybackState(kind, afterOut, { player: "preview", playing: false }), {
+      pause: true,
+      stopAtOut: false,
+    });
+  }
+
+  // 拖白色播放頭：維持原播放狀態；播放中拖回 OUT 之前 → 重啟 stopAtOut；拖到 OUT 或之後 → 關閉 stopAtOut
+  assert.deepEqual(L.cutDragPlaybackState("head", inside, { player: "preview", playing: true }), {
+    pause: false,
+    stopAtOut: true,
+  });
+  assert.deepEqual(L.cutDragPlaybackState("head", atOut, { player: "preview", playing: true }), {
+    pause: false,
+    stopAtOut: false,
+  });
+  assert.deepEqual(L.cutDragPlaybackState("head", afterOut, { player: "preview", playing: true }), {
+    pause: false,
+    stopAtOut: false,
+  });
+
+  // 暫停中拖播放頭、或在成品模式下：不改變播放狀態且 stopAtOut 為 false
+  assert.deepEqual(L.cutDragPlaybackState("head", inside, { player: "preview", playing: false }), {
+    pause: false,
+    stopAtOut: false,
+  });
+  assert.deepEqual(L.cutDragPlaybackState("head", inside, { player: "product", playing: true }), {
+    pause: false,
+    stopAtOut: false,
+  });
+});
+
+
 
 

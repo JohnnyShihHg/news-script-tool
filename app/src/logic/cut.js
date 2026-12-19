@@ -583,6 +583,22 @@
     return !!stopAtOut && !!edit && Number.isFinite(frame) && frame >= edit.outF;
   }
 
+  /**
+   * 拖曳時間軸（播放頭或 IN／OUT 邊線）後應如何更新播放狀態：
+   * - 拖 IN／OUT 邊線（精準對刀）：一律主動暫停，關閉 stopAtOut。
+   * - 拖白色播放頭：維持原本播放狀態；若正在 ch04 預覽播放中，依目前播放頭位置重算 stopAtOut
+   *   （拖進 OUT 之前 → 啟用到 OUT 自動停；拖到 OUT 或之後 → 繼續往後看）。
+   */
+  function cutDragPlaybackState(kind, edit, { player = "preview", playing = false } = {}) {
+    if (kind === "in" || kind === "out") {
+      return { pause: true, stopAtOut: false };
+    }
+    return {
+      pause: false,
+      stopAtOut: playing ? cutShouldStopAtOut(edit, player) : false,
+    };
+  }
+
   /** 重建 DOM（例如按「對」或輪詢更新）時，是否應把既有 ch04 預覽重新掛回 <video>。 */
   function cutShouldReattachPreview({ player, pv, mediaSeq } = {}) {
     return player === "preview" && Boolean(pv && pv.url && pv.token === mediaSeq);
@@ -848,6 +864,7 @@
     cutGrabTarget,
     cutShouldStopAtOut,
     cutHitOutStop,
+    cutDragPlaybackState,
     cutShouldReattachPreview,
     cutShouldRetryPreview,
     cutPos,

@@ -214,6 +214,7 @@
         cutDragTo(x);
       } else {
         S.cutEdit = L.cutSetHead(S.cutEdit, kind === "in" ? S.cutEdit.inF : S.cutEdit.outF);
+        cutSyncDragPlayback(kind);
         cutShowHead();
       }
     });
@@ -271,6 +272,14 @@
     return S.cutPv?.shots || [];
   }
 
+  function cutSyncDragPlayback(kind) {
+    const video = el("cutVideo");
+    const playing = !!(video && !video.paused);
+    const st = L.cutDragPlaybackState(kind, S.cutEdit, { player: S.cutPlayer, playing });
+    if (st.pause && playing) video.pause();
+    S.cutStopAtOut = st.stopAtOut;
+  }
+
   function cutDragTo(x) {
     if (S.cutDrag.kind === "in" || S.cutDrag.kind === "out") {
       const edge = S.cutDrag.kind;
@@ -281,6 +290,7 @@
       const f = L.cutFrameAt(x, S.cutDrag.rect.width, S.cutEdit.zoom);
       S.cutEdit = L.cutSetHead(S.cutEdit, f);
     }
+    cutSyncDragPlayback(S.cutDrag.kind);
     cutShowHead();
   }
 
@@ -538,6 +548,10 @@
     if (S.cutPlayer !== "preview" || typeof video.requestVideoFrameCallback !== "function") return;
     const step = (_now, meta) => {
       if (S.cutPlayer !== "preview" || video.paused || !S.cutEdit || !S.cutPv?.map) return;
+      if (S.cutDrag || video.seeking) {
+        video.requestVideoFrameCallback(step);
+        return;
+      }
       const got = L.cutFrameOfMedia(S.cutPv.map, meta.mediaTime);
       if (L.cutHitOutStop(S.cutEdit, got, S.cutStopAtOut)) {
         S.cutStopAtOut = false;
@@ -575,8 +589,12 @@
       }
       const moved = r.edit.head !== S.cutEdit.head;
       S.cutEdit = r.edit;
-      if (moved) cutShowHead();
-      else renderCutTimeline();
+      if (moved) {
+        cutSyncDragPlayback("head");
+        cutShowHead();
+      } else {
+        renderCutTimeline();
+      }
     });
   }
 

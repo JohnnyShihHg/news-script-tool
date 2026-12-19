@@ -653,6 +653,91 @@ class P34PrevDayDraftExclusionTests(unittest.TestCase):
         self.assertEqual(recs["合成重播連線1800"].status, auto.CUTTABLE)
         self.assertEqual(recs["氣象重播1800"].status, auto.CUTTABLE)
 
+    def test_restart_with_later_since_still_reevaluates_orphan_wait_records(self) -> None:
+        """重現 12/19：21:46 寫入並進入 WAIT 的稿，在 22:16 手動停啟自動剪輯（since 變成 21:50）後，
+        仍必須被重新評估直到結案（沒播轉 NOCLIP、延後播轉 CUTTABLE/DONE），不可永久凍結在 WAIT。"""
+        day = date(2026, 12, 19)
+        slug_miss = "合成孤兒未播2100"
+        slug_late = "合成孤兒晚播2100"
+        slug_done = "合成早前已剪2000"
+        ev_done = sources.WriteEvent(datetime(2026, 12, 19, 20, 15, 0), slug_done, False, show="2000")
+        ev_miss = sources.WriteEvent(datetime(2026, 12, 19, 21, 46, 11), slug_miss, False, show="2000")
+        ev_late = sources.WriteEvent(datetime(2026, 12, 19, 21, 46, 20), slug_late, False, show="2000")
+
+        tapes = {
+            slug_miss: [sources.Tape("miss.mxf", 69.5, datetime(2026, 12, 19, 20, 38, 4))],
+            slug_late: [sources.Tape("late.mxf", 60.0, datetime(2026, 12, 19, 20, 40, 0))],
+        }
+        stories = [
+            RundownStory(slug=slug_done, style="SOT", tape_seconds=60, bars=["早前已剪標題"], show="2000"),
+            RundownStory(slug=slug_miss, style="短sot", tape_seconds=0, bars=["孤兒未播標題"], show="2000"),
+            RundownStory(slug=slug_late, style="短sot", tape_seconds=0, bars=["孤兒晚播標題"], show="2000"),
+        ]
+
+        def fake_cut_points(rec, *_a, **_kw):
+            if rec.slug == slug_miss:
+                rec.reason = f"{auto.NOT_SEEN}：沒找到"
+            elif rec.slug == slug_late:
+                rec.start, rec.end = 22 * 3600 + 300.0, 22 * 3600 + 360.0
+                rec.start_clock, rec.end_clock = auto.format_clock(rec.start), auto.format_clock(rec.end)
+                rec.check = "對上"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            cfg["render"] = False
+            # 先落地重啟前已有的 state：1 則已剪輯、2 則早於 since=21:50 的 WAIT
+            auto.save_state(root, day, {
+                slug_done: auto.Record(slug=slug_done, written="20:15:00", status=auto.DONE, show="2000", style="SOT",
+                                       output=str(root / "1219" / "2000" / "done.mp4"), start=72900.0, end=72960.0),
+                slug_miss: auto.Record(slug=slug_miss, written="21:46:11", status=auto.WAIT, show="2000", style="短sot",
+                                       reason="畫面上還找不到，同節次等待延後播出（最多等到 22:16）",
+                                       tape_file="miss.mxf", tape_seconds=69.5),
+                slug_late: auto.Record(slug=slug_late, written="21:46:20", status=auto.WAIT, show="2000", style="短sot",
+                                       reason="畫面上還找不到，同節次等待延後播出（最多等到 22:16）",
+                                       tape_file="late.mxf", tape_seconds=60.0),
+            })
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(
+                    sources, "write_events",
+                    side_effect=lambda d: [ev_done, ev_miss, ev_late] if d == day else [],
+                ))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value=tapes))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 19, 19, 55, 0), "2000")]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value={day: {"2000": stories}}))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=[
+                    Segment(Path("s2141.mp4"), 21 * 3600 + 41 * 60),
+                    Segment(Path("s2211.mp4"), 22 * 3600 + 11 * 60),
+                ]))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", return_value=True))
+                stack.enter_context(mock.patch.object(auto, "cut_points", side_effect=fake_cut_points))
+                stack.enter_context(mock.patch.object(auto, "skip_dissolve_head"))
+                stack.enter_context(mock.patch.object(auto, "check_tail"))
+                # 重啟後 since="21:50"、now=22:26（split841 已封檔）：兩筆 WAIT 都必須被重判結案
+                recs = auto.process_day(day, cfg, _DummyIndex(), lambda _m: None,
+                                        datetime(2026, 12, 19, 22, 26, 0), since="21:50")
+                self.assertEqual(recs[slug_miss].status, auto.NOCLIP)
+                self.assertEqual(recs[slug_late].status, auto.CUTTABLE)
+                # 落盤後先前 DONE 紀錄透過 keep_unjudged 保留、且兩筆都脫離 WAIT
+                saved = auto.load_state(root, day)
+                self.assertEqual(saved[slug_done]["status"], auto.DONE)
+                self.assertEqual(saved[slug_miss]["status"], auto.NOCLIP)
+                self.assertEqual(saved[slug_late]["status"], auto.CUTTABLE)
+                # 下一輪再跑：已結案的不再進 pending_wait_slugs，冪等不重算
+                recs2 = auto.process_day(day, cfg, _DummyIndex(), lambda _m: None,
+                                         datetime(2026, 12, 19, 22, 27, 0), since="21:50")
+                self.assertNotIn(slug_miss, recs2)
+                self.assertNotIn(slug_done, recs2)
+
 
 if __name__ == "__main__":
     unittest.main()

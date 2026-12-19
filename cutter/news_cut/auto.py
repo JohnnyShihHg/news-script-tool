@@ -187,7 +187,14 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     recs: dict[str, Record] = {}
     events = sources.write_events(day) + sources.extra_writes(day, root)
     if since:
-        events = [ev for ev in events if _event_in_since(ev, day, since)]
+        # 既有 state 裡尚未結案的「等待中」稿件即使寫入時間早於重啟後的 since，也必須繼續重判，
+        # 否則手動停啟自動剪輯會把原本在等的稿永久孤立成殭屍 WAIT（12/19 案例）。
+        pending_wait_slugs = {
+            str(v.get("slug") or k)
+            for k, v in old.items()
+            if v.get("status") == WAIT
+        }
+        events = [ev for ev in events if _event_in_since(ev, day, since) or ev.slug in pending_wait_slugs]
     if until:
         events = [ev for ev in events if day_clock(ev.when, day)[:5] < until]
     rundowns = load_rundowns(day)
