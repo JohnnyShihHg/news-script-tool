@@ -156,3 +156,21 @@ fn the_json_has_the_agreed_shape_and_round_trips() {
     assert!(json.find("\"location\"").unwrap() < json.find("\"version\"").unwrap());
     assert_eq!(keys.len(), 10);
 }
+
+#[test]
+fn video_id_is_recorded_and_round_trips_when_present() {
+    let story = parse_nsml(
+        "<nsml><fields><string id=\"page-number\">*308</string><string id=\"title\">合成尾牙18SL</string>\
+         <string id=\"v-style\"></string><string id=\"video-id\">20261220-308-X5</string>\
+         <duration id=\"tape-time\">90</duration><date id=\"modify-date\">1793499135</date></fields>\
+         <body><p><a idref=\"0\"/></p><p>內文。</p></body><aeset><ae id=\"0\"><ap>[BAR_最新大]</ap><ap>T2合成標題</ap></ae></aeset></nsml>",
+    );
+    let rec = story_record(&entry(), &story).unwrap();
+    assert_eq!(rec.style, "");
+    assert_eq!(rec.video_id, "20261220-308-X5");
+    let mut day = RundownDay::new("2026-12-20");
+    day.merge("1800", vec![rec]);
+    let json = day.to_json();
+    assert!(json.contains("\"video_id\": \"20261220-308-X5\""));
+    assert_eq!(RundownDay::from_json(&json).unwrap(), day);
+}

@@ -91,6 +91,9 @@ pub struct RundownStory {
     pub version: u32,
     /// `modify-date`（iNEWS 的最後修改時間），台北時間 `yyyy-mm-dd HH:MM:SS`。
     pub updated: String,
+    /// `video-id`（影像編號，例 `20261220-308-X5`），供剪輯端在樣式空白時比照文稿規則以尾碼推斷樣式。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub video_id: String,
 }
 
 /// Unix 秒 → 台北時間 `yyyy-mm-dd HH:MM:SS`。空的或不是數字回空字串。
@@ -121,6 +124,7 @@ pub fn story_record(entry: &ListEntry, story: &NsmlStory) -> Option<RundownStory
         location: script.location,
         version: 0,
         updated: format_stamp(story.raw("modify-date")),
+        video_id: story.raw("video-id").trim().to_string(),
     })
 }
 

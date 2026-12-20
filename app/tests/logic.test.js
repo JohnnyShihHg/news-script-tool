@@ -2185,8 +2185,14 @@ test("cut timeline for 不出片: a rough range people can cut by hand, and 移�
   // 有自動猜的位置就從那裡；沒帶長用 90 秒
   assert.equal(L.cutEditForRecord({ status: "不出片", written: "13:42:48", guess: 48000 }).origin, 48000);
   assert.equal(Math.round((L.cutEditForRecord({ status: "不出片", written: "13:42:48" }).outF + 1) * L.CUT_FRAME), 90);
-  // 等待中、不處理不給時間軸；有成品的照舊
+  // 等待中不給時間軸；不處理允許預設範圍手動定位重剪；有成品的照舊
   assert.equal(L.cutEditForRecord({ status: "等待中", written: "13:42:48" }), null);
+  const skipped = L.cutEditForRecord({ status: "不處理", written: "19:25:33" });
+  assert.ok(skipped);
+  assert.equal(skipped.origin, 19 * 3600 + 25 * 60 + 33);
+  assert.equal(skipped.rough, true);
+  assert.equal(Math.round((skipped.outF + 1) * L.CUT_FRAME), 90);
+  assert.equal(L.cutEditForRecord({ status: "不處理", written: "" }), null);
   assert.equal(L.cutEditForRecord({ status: "已剪輯", start: 100, end: 200 }).rough, undefined);
   // 移到 13:22:16：長度不變，算要送出
   const moved = L.cutEditMoveTo(e, L.cutParseClock("13:22:16"));

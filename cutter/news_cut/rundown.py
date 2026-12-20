@@ -34,6 +34,7 @@ class RundownStory:
     show: str = ""          # show folder name, e.g. "1200"
     id: str = ""
     updated: str = ""
+    video_id: str = ""
     tops: list[str] = field(default_factory=list)   # 天標 (top-left title), from the XML only
 
 
@@ -89,7 +90,8 @@ def load_json(path: Path) -> dict[str, list[RundownStory]]:
     for show, items in data.get("shows", {}).items():
         shows[show] = [RundownStory(slug=s.get("slug", ""), style=s.get("style", ""), tape_seconds=int(s.get("tape_seconds") or 0),
                                     bars=list(s.get("bars", [])), credit=s.get("credit", ""), dual=bool(s.get("dual")),
-                                    location=s.get("location", ""), show=show, id=s.get("id", ""), updated=s.get("updated", ""))
+                                    location=s.get("location", ""), show=show, id=s.get("id", ""), updated=s.get("updated", ""),
+                                    video_id=s.get("video_id", ""))
                        for s in items]
     return shows
 

@@ -330,10 +330,10 @@
     return { origin: rec.start, baseIn: 0, baseOut: outF, inF: 0, outF, extra, view, zoom: view, head: 0, sel: "" };
   }
 
-  /** 有成品照 cutEditFor；「不出片」也給預設範圍讓人手動定位重剪（12/14）。 */
+  /** 有成品照 cutEditFor；「不出片」「不處理」也給預設範圍讓人手動定位重剪。 */
   function cutEditForRecord(rec) {
     const edit = cutEditFor(rec);
-    if (edit || !rec || rec.status !== "不出片") return edit;
+    if (edit || !rec || (rec.status !== "不出片" && rec.status !== "不處理")) return edit;
     if (rec.guess !== undefined && rec.guess !== null) {
       if (!Number.isFinite(rec.guess) || rec.guess < -7200) return null;
       return cutEditMoveTo(null, rec.guess, rec.tape_seconds > 0 ? rec.tape_seconds : 90);
@@ -432,7 +432,15 @@
       return make("error", 12, "不出片", rec.reason || "自動找不到這則畫面，可在下方時間軸「移到」定位後按「重新出片」", "尚未輸出 · 可手動定位", false, ["warn", "todo", "todo", "todo"]);
     }
     if (rec.status === "不處理") {
-      return make("idle", 0, "不處理", rec.reason || "此類型不自動出片", "已略過", false, ["todo", "todo", "todo", "todo"]);
+      return make(
+        "idle",
+        0,
+        "不處理",
+        rec.reason ? `${rec.reason}（可在下方時間軸「移到」手動定位後按「重新輸出影片」）` : "此類型不自動出片，可在下方時間軸手動定位後按「重新輸出影片」",
+        "已略過 · 可手動定位",
+        false,
+        ["todo", "todo", "todo", "todo"],
+      );
     }
     if (rec.status === "已剪輯") {
       const confirmed = review?.verdict === "對" || rec.check === "人工";

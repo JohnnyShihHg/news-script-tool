@@ -219,6 +219,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             written_bars.append((h, ev.slug, Texts(story_bars(r), tops.get(ev.slug, []))))
     xlist = sources.prelisted(day)
     found = sources.stories(day)
+    video_ids = sources.story_video_ids(day)
+    style_rules = sources.filter_rules()
     collab_titles = sources.load_collab_titles(day) if cfg.get("collab_title_sync", True) else []
     noted = sources.blocked_by_note(day, found)
     secs = sources.sections(day)
@@ -310,7 +312,15 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             rec.status, rec.reason = SKIP, "rundown 找不到這個 slug"
             continue
         rec.show = ev_show
-        rec.style = r.style
+        raw_style = r.style.strip()
+        editor_note = found.get(ev.slug, ("", ""))[0]
+        video_id = r.video_id or video_ids.get(ev.slug, "")
+        eff_style, style_note = sources.infer_style(
+            raw_style, ev.slug, video_id=video_id, editor_note=editor_note, rules=style_rules
+        )
+        rec.style = eff_style
+        if style_note:
+            rec.notes.append(style_note)
         bars = story_bars(r)
         rec.title = rec.title or (bars[0] if bars else "")
         ct = sources.collab_title_for(collab_titles, ev.slug, rec.show)
@@ -318,9 +328,9 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             if rec.title:
                 rec.notes.append(f"標題採協作文件修改版（原：{rec.title}）")
             rec.title = ct[0]
-        style_lower = r.style.strip().lower()
+        style_lower = eff_style.strip().lower()
         live = style_lower in live_styles
-        if not style_lower and "推播" in ev.slug and live_styles:
+        if not raw_style and (style_lower == "推播" or "推播" in ev.slug) and live_styles:
             live = True
             rec.notes.append("rundown 類型空白，slug 是推播，照 LIVE 剪")
         bare = re.sub(r"^\([^)]*\)", "", ev.slug).strip()
@@ -329,17 +339,17 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         always_cut = prefixed or bool(matched_term)
         if always_cut and cfg["bs_whole"] and ("bs" in style_lower or (not style_lower and bare.lower().endswith("bs"))):
             label = "專題" if prefixed else f"含「{matched_term}」"
-            rec.notes.append(f"{label} {r.style.strip() or 'BS'}：從上一則結束回棚剪到下一則開始前（含主播）")
+            rec.notes.append(f"{label} {eff_style or 'BS'}：從上一則結束回棚剪到下一則開始前（含主播）")
             live = True
             bs_slugs.add(ev.slug)
         if style_lower not in styles and not live:
             if not always_cut:
-                rec.status, rec.reason = SKIP, f"類型「{r.style or '空白'}」不是 SOT"
+                rec.status, rec.reason = SKIP, f"類型「{eff_style or '空白'}」不是 SOT"
                 continue
             if prefixed:
-                rec.notes.append(f"類型「{r.style or '空白'}」不是 SOT，但 slug 是「{bare[0]}」字頭，照 SOT 剪")
+                rec.notes.append(f"類型「{eff_style or '空白'}」不是 SOT，但 slug 是「{bare[0]}」字頭，照 SOT 剪")
             else:
-                rec.notes.append(f"類型「{r.style or '空白'}」不是 SOT，但 slug 含「{matched_term}」，照剪輯流程處理")
+                rec.notes.append(f"類型「{eff_style or '空白'}」不是 SOT，但 slug 含「{matched_term}」，照剪輯流程處理")
         if ev.slug in prev and not live and not matched_term:
             if not cfg["prev_day_draft"]:
                 rec.status, rec.reason = SKIP, f"前一天 {prev[ev.slug]['written'][:5]} 已寫入過（重播）"
@@ -355,7 +365,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 # Live/studio weather (e.g. blank style or 直進) with no 2B: cut as LIVE even if iNEWS has estimated seconds.
                 live = True
                 tp = sources.Tape("", cfg["live_window_after"] - cfg["window_after"], ev.when)
-                rec.notes.append(f"含「{matched_term}」且無 2B（類型「{r.style or '空白'}」），改照 LIVE 標題條剪")
+                rec.notes.append(f"含「{matched_term}」且無 2B（類型「{eff_style or '空白'}」），改照 LIVE 標題條剪")
             elif cfg["inews_length"] and r.tape_seconds > 0 and waited >= timedelta(minutes=cfg["inews_length_after_minutes"]):
                 tp = sources.Tape("", r.tape_seconds + cfg["tail_seconds"][0], ev.when)
                 rec.notes.append(f"無 2B，用 iNEWS 帶長 {r.tape_seconds} 秒")

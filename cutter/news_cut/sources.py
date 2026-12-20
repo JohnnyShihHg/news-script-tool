@@ -410,13 +410,21 @@ def prelisted(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> s
 
 
 TOOL_DIR = LOG_DIR.parent
-_NSML_FIELD = {k: re.compile(rf'<(?:string|date) id="{k}">([^<]*)</') for k in ("title", "v-editnote", "modify-date", "v-style")}
-_story_cache: dict[str, tuple[float, str, str, int, str]] = {}  # file -> (mtime, slug, note, modified, headline)
+_NSML_FIELD = {
+    k: re.compile(rf'<(?:string|date) id="{k}">([^<]*)</')
+    for k in ("title", "v-editnote", "modify-date", "v-style", "video-id")
+}
+_story_cache: dict[str, tuple[float, str, str, int, str, str]] = {}  # file -> (mtime, slug, note, modified, headline, video_id)
 _AP_RE = re.compile(r"<ap\b[^>]*?(?:/>|>(.*?)</ap>)", re.S)
 _TAG_RE = re.compile(r"<[^>]*>")
 _BIG_BAR = re.compile(r"(?i)^\[BAR_.*大\]$")
 _ANY_BAR = re.compile(r"(?i)^\[BAR(_[^\]]*)?\]$")
 _HALF_TO_FULL = {"!": "！", "(": "（", ")": "）", ",": "，", ":": "：", ";": "；", "?": "？"}
+_DEFAULT_SLUG_STYLE_TERMS = ["推播", "推稿標=推播", "SLIVE", "SL", "連線"]
+_DEFAULT_VIDEO_ID_STYLES = ["X5=SL"]
+_DEFAULT_AMBIGUOUS_STYLES = {
+    "D": {"live_terms": ["DL", "DLIVE", "SL", "連線", "延遲"], "live_style": "DLIVE", "else_style": "DRY"},
+}
 
 
 def _unescape(s: str) -> str:
@@ -430,7 +438,90 @@ def _annotations() -> dict:
 
 
 def _fold(s: str) -> str:
-    return "".join(chr(ord(c) - 0xFEE0) if "\uff01" <= c <= "\uff5e" else c for c in s.strip()).lower()
+    return "".join(
+        " " if c == "\u3000" else (chr(ord(c) - 0xFEE0) if "\uff01" <= c <= "\uff5e" else c)
+        for c in s.strip()
+    ).lower()
+
+
+def _style_key(s: str) -> str:
+    """Normalized style key matching core/src/clean.rs `style_key`."""
+    return "".join(c for c in _fold(s) if c != "-" and not c.isspace())
+
+
+def _split_alias(entry: str) -> tuple[str, str] | None:
+    norm = str(entry).replace("＝", "=")
+    if "=" not in norm:
+        return None
+    left, right = norm.split("=", 1)
+    return left.strip(), right.strip()
+
+
+def filter_rules(config_path: Path | None = None) -> dict:
+    """Style-inference rules from the script tool's config.toml `[filter]` (same defaults as core/src/config/rules.rs)."""
+    raw = read_tool_config(config_path).get("filter", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    slug_terms = raw.get("slug_style_terms")
+    video_styles = raw.get("video_id_styles")
+    ambiguous = raw.get("ambiguous_styles")
+    return {
+        "slug_style_terms": list(slug_terms) if isinstance(slug_terms, list) else list(_DEFAULT_SLUG_STYLE_TERMS),
+        "video_id_styles": list(video_styles) if isinstance(video_styles, list) else list(_DEFAULT_VIDEO_ID_STYLES),
+        "ambiguous_styles": dict(ambiguous) if isinstance(ambiguous, dict) else dict(_DEFAULT_AMBIGUOUS_STYLES),
+    }
+
+
+def infer_style(
+    style: str,
+    slug: str,
+    video_id: str = "",
+    editor_note: str = "",
+    rules: dict | None = None,
+) -> tuple[str, str]:
+    """Resolve ambiguous/blank rundown style using the same rules as core/src/lib.rs (`classify_text`).
+
+    Returns `(effective_style, note)` where `note` is empty when `style` needed no inference.
+    """
+    cfg = rules if rules is not None else filter_rules()
+    cur = str(style or "").strip()
+    if cur:
+        cur_key = _style_key(cur)
+        for k, rule in (cfg.get("ambiguous_styles") or {}).items():
+            if not isinstance(rule, dict) or _style_key(str(k)) != cur_key:
+                continue
+            hay = f"{_fold(slug)} {_fold(editor_note)}"
+            live_terms = rule.get("live_terms") or []
+            hit = next((t.strip() for t in live_terms if str(t).strip() and _fold(str(t)) in hay), None)
+            chosen = str(rule.get("live_style" if hit is not None else "else_style") or "").strip()
+            if not chosen:
+                return cur, ""
+            if hit is not None:
+                return chosen, f"樣式「{cur}」，slug／編輯備註含「{hit}」，判定為「{chosen}」"
+            return chosen, f"樣式「{cur}」，slug／編輯備註沒有連線類的詞，判定為「{chosen}」"
+        return cur, ""
+
+    folded_slug = _fold(slug)
+    for entry in cfg.get("slug_style_terms") or []:
+        pair = _split_alias(str(entry))
+        if pair is not None:
+            term, mapped = pair[0], (pair[1] or pair[0])
+        else:
+            term = str(entry).strip()
+            mapped = term
+        if term and _fold(term) in folded_slug:
+            return mapped, f"rundown 類型空白，依 slug 判定為「{mapped}」"
+
+    vid = str(video_id or "").strip()
+    if vid:
+        last = vid.rsplit("-", 1)[-1].strip()
+        if last:
+            for entry in cfg.get("video_id_styles") or []:
+                pair = _split_alias(str(entry))
+                if pair and pair[0] and pair[1] and pair[0].lower() == last.lower():
+                    return pair[1], f"rundown 類型空白，依影像編號 {vid} 判定為「{pair[1]}」"
+
+    return "", ""
 
 
 def title_prefix(note: str, style: str, title: str) -> str:
@@ -491,13 +582,13 @@ def _note_terms() -> list[tuple[list[str], str]]:
             (a.get("copyright_terms") or ["未授權", "不授權", "版權問題"], a.get("copyright_label") or "(版權問題)")]
 
 
-def stories(day: date) -> dict[str, tuple[str, str]]:
-    """slug -> (編輯備註, tool headline) from the newest local copy of each iNEWS story of the day
-    (the script tool's own copies under search/YYYYMMDD/stories)."""
+def _scan_stories(day: date) -> dict[str, tuple[int, str, str, str]]:
+    """slug -> (modify-date, 編輯備註, tool headline, video-id) from newest local NSML copies."""
     folder = TOOL_DIR / "search" / f"{day:%Y%m%d}" / "stories"
     if not folder.exists():
         return {}
-    newest: dict[str, tuple[int, str, str]] = {}
+    rules = filter_rules()
+    newest: dict[str, tuple[int, str, str, str]] = {}
     for f in folder.glob("*.nsml"):
         key = str(f)
         try:
@@ -506,15 +597,34 @@ def stories(day: date) -> dict[str, tuple[str, str]]:
             if c is None or c[0] != mt:
                 t = f.read_text(encoding="utf-8", errors="replace")
                 g = {k: (_unescape(m[1]).strip() if (m := r.search(t)) else "") for k, r in _NSML_FIELD.items()}
-                c = (mt, g["title"], g["v-editnote"], int(g["modify-date"] or 0),
-                     title_prefix(g["v-editnote"], g["v-style"], headline(t)) + headline(t))
+                eff_style, _ = infer_style(g["v-style"], g["title"], g["video-id"], g["v-editnote"], rules=rules)
+                h = headline(t)
+                c = (
+                    mt,
+                    g["title"],
+                    g["v-editnote"],
+                    int(g["modify-date"] or 0),
+                    title_prefix(g["v-editnote"], eff_style, h) + h,
+                    g["video-id"],
+                )
                 _story_cache[key] = c
         except (OSError, ValueError):
             continue
-        _, slug, note, mod, head = c
+        _, slug, note, mod, head, vid = c
         if slug and (slug not in newest or mod >= newest[slug][0]):
-            newest[slug] = (mod, note, head)
-    return {s: (n, h) for s, (_, n, h) in newest.items()}
+            newest[slug] = (mod, note, head, vid)
+    return newest
+
+
+def stories(day: date) -> dict[str, tuple[str, str]]:
+    """slug -> (編輯備註, tool headline) from the newest local copy of each iNEWS story of the day
+    (the script tool's own copies under search/YYYYMMDD/stories)."""
+    return {s: (n, h) for s, (_, n, h, _) in _scan_stories(day).items()}
+
+
+def story_video_ids(day: date) -> dict[str, str]:
+    """slug -> 影像編號 (`video-id`) from the newest local NSML copy of each story of the day."""
+    return {s: vid for s, (_, _, _, vid) in _scan_stories(day).items() if vid}
 
 
 def blocked_by_note(day: date, found: dict[str, tuple[str, str]] | None = None) -> dict[str, str]:
