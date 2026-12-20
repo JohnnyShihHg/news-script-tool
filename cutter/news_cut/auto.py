@@ -198,8 +198,10 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     if until:
         events = [ev for ev in events if day_clock(ev.when, day)[:5] < until]
     rundowns = load_rundowns(day)
-    # Include day + 1 because 24-show tapes airing past midnight appear in the next calendar day's 2B txt.
-    tapes = sources.load_tapes([day - timedelta(days=1), day, day + timedelta(days=1)], cfg["tape_dir"])
+    # Look back TAPE_LOOKBACK_DAYS for re-aired older tapes (common in late-night shows), and include
+    # day + 1 because 24-show tapes airing past midnight appear in the next calendar day's 2B txt.
+    tape_days = [day + timedelta(days=offset) for offset in range(-sources.TAPE_LOOKBACK_DAYS, 2)]
+    tapes = sources.load_tapes(tape_days, cfg["tape_dir"])
     segs = day_segments(day, cfg["recording_root"])
     midnight = datetime.combine(day, datetime.min.time())
     styles = {s.lower() for s in cfg["sot_styles"]}
@@ -387,6 +389,11 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 continue
         rec.tape_file, rec.tape_seconds = tp.file, (0.0 if live else tp.seconds)
         rec.tape_modified = f"{tp.modified:%Y-%m-%d %H:%M:%S}" if (tp.file and not live) else ""
+        if not bars and rec.title:
+            fallback_title = re.sub(r"^(?:獨家|最新|快訊)》\s*", "", rec.title).strip()
+            if fallback_title:
+                bars = [fallback_title]
+                rec.notes.append("rundown 沒有標題字卡，改用文稿標題比對畫面")
         texts = Texts(bars, tops.get(ev.slug, []))
         if not bars and not texts.tops:
             rec.status, rec.reason = NOCLIP, "rundown 沒有這則的標題字卡，無法比對畫面"

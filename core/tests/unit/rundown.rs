@@ -51,6 +51,12 @@ fn a_card_ends_at_the_blank_line_the_next_cue_or_the_block_close() {
     // [BAR] 後面沒有 T2、直接接下一張：不能把下一張的 T2 算進來。
     let info = parse_script(&lines("[<\n[BAR]\n[SUPER右]\nT2不是標題\n>]\nT2區塊外"));
     assert!(info.bars.is_empty(), "{:?}", info.bars);
+    // [BAR] 後即使空一行再接下一張，也不能偷抓下一張的 T2。
+    let info2 = parse_script(&lines("[<\n[BAR_大]\n\n[SUPER右]\nT2不是標題\n>]"));
+    assert!(info2.bars.is_empty(), "{:?}", info2.bars);
+    // 但 [BAR_大] 與自己的 T2 之間多空一行（真實專題稿常見）必須抓得到。
+    let info3 = parse_script(&lines("[<\n[BAR_大]\n\nT2餐飲集團版圖擴張 立足台灣 進軍海外\n\nT2下段不要\n>]"));
+    assert_eq!(info3.bars, ["餐飲集團版圖擴張 立足台灣 進軍海外"]);
 }
 
 #[test]

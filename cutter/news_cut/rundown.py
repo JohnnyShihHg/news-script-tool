@@ -55,7 +55,11 @@ def parse_script(lines: list[str]) -> dict:
             continue
         block = []
         for l in lines[i + 1:]:
-            if not l or l.startswith("[") or l == ">]":
+            if not l:
+                if block:
+                    break
+                continue
+            if l.startswith("[") or l == ">]":
                 break
             block.append(l)
         if is_top:

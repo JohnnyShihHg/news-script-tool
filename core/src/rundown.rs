@@ -50,7 +50,11 @@ pub fn parse_script<S: AsRef<str>>(lines: &[S]) -> ScriptInfo {
         if !(is_bar || is_super || is_location) {
             continue;
         }
-        let block = lines[i + 1..].iter().take_while(|l| !l.is_empty() && !l.starts_with('[') && **l != ">]");
+        // 跳過 cue 與內容之間的前導空行（真實稿常見 `[BAR_大]\n\nT2…`），但遇到下一張 `[...]` 或 `>]` 仍立即結束。
+        let block = lines[i + 1..]
+            .iter()
+            .skip_while(|l| l.is_empty())
+            .take_while(|l| !l.is_empty() && !l.starts_with('[') && **l != ">]");
         if is_bar {
             for t2 in block.clone().filter_map(|l| tag_text(l, "T2")).filter(|t| !t.is_empty()) {
                 if !info.bars.iter().any(|b| b == t2) {

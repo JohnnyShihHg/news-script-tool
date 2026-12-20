@@ -85,7 +85,7 @@ class Row:
             if not self.has_bar:
                 return self.bar2
             return self.bar2 if _effective_bar_len(self.bar2) > _effective_bar_len(self.bar) else self.bar
-        return self.bar if self.has_bar or not self.bar2 else self.bar2
+        return self.bar or self.bar2
 
 
 def _ratio(pixels, test) -> float:

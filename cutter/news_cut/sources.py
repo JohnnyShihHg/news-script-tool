@@ -711,31 +711,61 @@ def renewed(day: date, log_dir: Path = LOG_DIR, start: str | None = None) -> set
     return out
 
 
+TAPE_LOOKBACK_DAYS = 14
+_tape_file_cache: dict[str, tuple[float, int, list[tuple[str, Tape]]]] = {}
+_TAPE_CACHE_MAX = 40
+
+
+def _parse_tape_file(path: Path) -> list[tuple[str, Tape]]:
+    rows: list[tuple[str, Tape]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        p = line.split("\t")
+        if line.startswith("#") or len(p) < 10 or p[0] == "file":
+            continue
+        try:
+            tape = Tape(p[0], float(p[4]), datetime.strptime(p[7], "%Y-%m-%d %H:%M:%S"))
+            if len(p) >= 12 and p[10] and float(p[10]) >= 0 and len(p[11]) == 32 * 18 * 2:
+                tape.head_offset, tape.head = float(p[10]), bytes.fromhex(p[11])
+                if len(p) >= 13 and len(p[12]) == 32 * 18 * 2:
+                    tape.head2 = bytes.fromhex(p[12])
+            if len(p) >= 15 and p[13] and float(p[13]) >= 0 and len(p[14]) == 32 * 18 * 2:
+                tape.tail_offset, tape.tail = float(p[13]), bytes.fromhex(p[14])
+                if len(p) >= 16 and len(p[15]) == 32 * 18 * 2:
+                    tape.tail2 = bytes.fromhex(p[15])
+            rows.append((p[3], tape))
+        except ValueError:
+            continue
+    return rows
+
+
 def load_tapes(days: list[date], tape_dir: Path | str = TAPE_DIR) -> dict[str, list[Tape]]:
     out: dict[str, list[Tape]] = {}
     if not str(tape_dir).strip():
         return out                       # 沒設定 2B 資料夾：每則都當作沒有帶子
+    active_keys: set[str] = set()
     for d in days:
         path = Path(tape_dir) / f"{d:%Y%m%d}.txt"
-        if not path.exists():
+        key = str(path)
+        try:
+            st = path.stat()
+        except OSError:
             continue
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            p = line.split("\t")
-            if line.startswith("#") or len(p) < 10 or p[0] == "file":
-                continue
+        active_keys.add(key)
+        cached = _tape_file_cache.get(key)
+        if cached is not None and cached[0] == st.st_mtime and cached[1] == st.st_size:
+            rows = cached[2]
+        else:
             try:
-                tape = Tape(p[0], float(p[4]), datetime.strptime(p[7], "%Y-%m-%d %H:%M:%S"))
-                if len(p) >= 12 and p[10] and float(p[10]) >= 0 and len(p[11]) == 32 * 18 * 2:
-                    tape.head_offset, tape.head = float(p[10]), bytes.fromhex(p[11])
-                    if len(p) >= 13 and len(p[12]) == 32 * 18 * 2:
-                        tape.head2 = bytes.fromhex(p[12])
-                if len(p) >= 15 and p[13] and float(p[13]) >= 0 and len(p[14]) == 32 * 18 * 2:
-                    tape.tail_offset, tape.tail = float(p[13]), bytes.fromhex(p[14])
-                    if len(p) >= 16 and len(p[15]) == 32 * 18 * 2:
-                        tape.tail2 = bytes.fromhex(p[15])
-                out.setdefault(p[3], []).append(tape)
-            except ValueError:
+                rows = _parse_tape_file(path)
+            except OSError:
                 continue
+            _tape_file_cache[key] = (st.st_mtime, st.st_size, rows)
+        for slug, tape in rows:
+            out.setdefault(slug, []).append(tape)
+    if len(_tape_file_cache) > _TAPE_CACHE_MAX:
+        for k in list(_tape_file_cache):
+            if k not in active_keys:
+                _tape_file_cache.pop(k, None)
     return out
 
 

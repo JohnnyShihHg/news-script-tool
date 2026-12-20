@@ -103,7 +103,7 @@ def bar_chains(rows: list[Row], texts: Texts, others: list[Texts], cfg: dict) ->
     """Runs of keyframes whose headline bar is this story's (and not as much another written story's)."""
     hits = []
     for r in rows:
-        if not (r.text or r.top):
+        if not (r.text or r.bar or r.bar2 or r.top):
             continue
         sc = row_score(texts, r, cfg)
         if sc < cfg["match_min"]:
@@ -540,8 +540,20 @@ def _pick_bar_chain(
               if hint_a <= c[0].t <= hint_b and c[-1].t - c[0].t >= cfg["chain_min"]]
     if not chains:
         any_hit = any(row_score(texts, r, cfg) >= cfg["match_min"] for r in rows)
-        rec.reason = ("寫入時間附近的標題條和另一則寫入稿太像，分不出來" if any_hit
-                      else "寫入時間附近的 ch04 畫面找不到這則的標題條")
+        if any_hit:
+            in_win_conflict = any(
+                hint_a <= r.t <= hint_b
+                and (sc := row_score(texts, r, cfg)) >= cfg["match_min"]
+                and any(row_score(ob, r, cfg) >= sc - cfg["match_margin"] for ob in others)
+                for r in rows
+            )
+            rec.reason = (
+                "寫入時間附近的標題條和另一則寫入稿太像，分不出來"
+                if in_win_conflict
+                else "寫入時間附近的標題條出現太短或不在搜尋時間窗內"
+            )
+        else:
+            rec.reason = "寫入時間附近的 ch04 畫面找不到這則的標題條"
         return None
     chains.sort(key=lambda c: -(c[-1].t - c[0].t))
     if len(chains) > 1 and chains[1][-1].t - chains[1][0].t >= 0.6 * (chains[0][-1].t - chains[0][0].t):
