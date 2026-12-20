@@ -420,7 +420,7 @@ if (-not $browser) {
                   "fake-pending.html?mode=pending", "fake-pending.html?mode=connecting", "fake-pending.html?mode=ignoredom",
                   "fake-pending.html?mode=typing", "fake-pending.html?mode=brief",
                   "fake-autotxt.html?mode=on", "fake-autotxt.html?mode=off", "fake-autotxt.html?mode=nofolder", "fake-autotxt.html?mode=fake",
-                  "fake-room.html?mode=drawer", "fake-room.html?mode=migrate", "fake-room.html?mode=stay", "fake-room.html?mode=nonempty")
+                  "fake-room.html?mode=drawer", "fake-room.html?mode=layout", "fake-room.html?mode=migrate", "fake-room.html?mode=stay", "fake-room.html?mode=nonempty")
   $otherSpecs = @($otherPages | ForEach-Object {
     $file, $query = $_.Split("?", 2)
     @{ RelPath = "tools\collab-guard\tests\$file"; Query = "?$query"; BudgetMs = 40000 }

@@ -1,8 +1,9 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>fake room</title>
-<!-- 守門員 2.0.0／2.1.1 房間抽屜、工具列縮放防跑版、兩步驟搬家（含 Quill Delta 與便條紙）、視覺化留房測試頁：
+<!-- 守門員 2.0.0／2.1.1／2.1.2 房間抽屜、工具列與右側快捷鍵面板防跑版、兩步驟搬家（含 Quill Delta 與便條紙）、視覺化留房測試頁：
      ?mode=drawer    #toolbar 出現「☰ 房間」按鈕，點擊可開關原本隱藏的 .sidebar 抽屜；並驗證 Chrome 80% 最小字級（15 CSS px）與窄視窗下「一般 (F1)」不折行溢出、「儲存」與「房間」不重疊
+     ?mode=layout    模擬真實小幫手 CSS 與 Chrome 大字級／最小字級（根字級 24px＋小字 16px）：驗證文字大小輸入框（- 24 +）不爆框、站內搜尋列計數不撞鈕、右側快捷鍵（「【東森深度報導】 F9」「【健康管理師 珮薰】 F12」「threads/社群/勿上網 F4」）不撞按鍵標記、右下角自動載入／匯入記事本 TXT／在線人數不溢出右緣且捲動不遮蓋「分隔線」、四種面板收合組合皆正確
      ?mode=migrate   新空房（updates:[], nextCursor:0）自動帶入暫存的 Quill Delta 與便條紙、清除草稿、顯示步驟 2 橫幅
      ?mode=stay      偵測到 [MOVED:helper4-20261217] 出現視覺化倒數橫幅，按「先留在舊房查看」不跳轉，按「解除搬家通知」清掉標記
      ?mode=nonempty  目標房已有內容時拒絕覆蓋並顯示警告 -->
@@ -31,6 +32,47 @@
   .ql-snow .ql-picker svg { position: absolute; margin-top: -9px; right: 0; top: 50%; width: 18px; }
   .ql-snow .ql-picker-options { display: none; position: absolute; top: 100%; left: 0; }
   .toolbar-search-slot { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; }
+  /* 2.1.2：模擬真實小幫手文字大小組、站內搜尋列與右側快捷鍵面板（含原版會爆框／裁切的固定像素 CSS） */
+  .font-size-control { display: inline-flex; align-items: center; gap: 3px; height: 28px; margin-right: 8px; }
+  .font-size-control input { width: 45px; height: 24px; border: 1px solid #b9c0cc; border-radius: 5px; padding: 0 4px; font-size: 16px; font-weight: 800; text-align: center; box-sizing: border-box; }
+  .font-size-step-btn { width: 24px !important; height: 24px !important; padding: 0 !important; }
+  .search-panel { display: none; grid-template-columns: 14px minmax(96px, 1fr) 32px repeat(3, 24px); align-items: center; gap: 2px; width: 286px; padding: 2px 4px; border: 1px solid #b9c0cc; border-radius: 7px; background: #fff; font-size: 16px; box-sizing: border-box; }
+  .search-panel.show { display: grid; }
+  .search-panel input { width: 100%; height: 24px; border: 0; font-size: 16px; }
+  .search-count { min-width: 32px; font-size: 16px; text-align: center; white-space: nowrap; }
+  #layoutStage { display: none; }
+  body.mode-layout #layoutStage { display: grid; height: 500px; width: 100%; overflow: hidden; font-size: 24px; }
+  .main { grid-template-columns: 220px minmax(0, 1fr) clamp(235px, 20vw, 250px); min-height: 0; overflow: hidden; }
+  .main.outline-collapsed { grid-template-columns: 220px minmax(0, 1fr) clamp(235px, 20vw, 250px); }
+  .main.quick-panel-collapsed { grid-template-columns: 220px minmax(0, 1fr) 42px; }
+  @media (max-width: 860px) {
+    .main { grid-template-columns: 150px minmax(0, 1fr) 220px; }
+    .main.outline-collapsed { grid-template-columns: 150px minmax(0, 1fr) 220px; }
+    .main.quick-panel-collapsed { grid-template-columns: 150px minmax(0, 1fr) 42px; }
+  }
+  .outline-panel { background: #f7f8fa; min-height: 0; overflow: hidden; padding: 16px 10px; box-sizing: border-box; }
+  .quick-panel { background: #f7f8fa; min-height: 0; overflow: auto; padding: 14px 12px; box-sizing: border-box; }
+  .quick-panel-header { position: sticky; top: 0; z-index: 3; min-height: 38px; display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; padding: 0 4px; background: #f7f8fa; font-size: 16px; font-weight: 900; }
+  .quick-panel-inner { display: grid; gap: 8px; padding-bottom: 158px; }
+  .main.quick-panel-collapsed .quick-panel { overflow: hidden; padding: 12px 5px; }
+  .main.quick-panel-collapsed .quick-panel-title, .main.quick-panel-collapsed .quick-panel-inner { display: none; }
+  .quick-insert-btn { width: 100%; min-height: 40px; height: auto; display: grid; grid-template-columns: minmax(0, 1fr) 34px; align-items: center; column-gap: 8px; padding: 9px 10px; text-align: left; white-space: normal; line-height: 1.35; font-size: inherit; font-weight: 800; background: #fff; border: 1px solid #b9c0cc; border-radius: 6px; box-sizing: border-box; }
+  .quick-insert-label { width: 100%; min-width: 0; white-space: nowrap; }
+  .quick-insert-key { width: 34px; min-width: 34px; height: 22px; display: inline-flex; align-items: center; justify-content: center; padding: 0 5px; border: 1px solid #c7cdd7; border-radius: 5px; background: #f2f4f7; font-size: 16px; font-weight: 800; line-height: 1; justify-self: end; box-sizing: border-box; }
+  .quick-insert-btn.bracket-align .quick-insert-label { transform: translateX(-10px); }
+  .social-note-btn .quick-insert-label { overflow: visible; white-space: nowrap; font-size: 16px; }
+  .quick-panel-footer { position: fixed; right: 12px; bottom: 14px; z-index: 41; width: calc(clamp(235px, 20vw, 250px) - 24px); display: grid; gap: 8px; }
+  .notepad-import-btn, .auto-txt-panel { height: 40px; min-height: 40px; box-sizing: border-box; }
+  .notepad-import-btn, .auto-txt-panel, .sync-status-badge { position: static; width: 100%; }
+  .auto-txt-panel { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 10px; border: 1px solid #b9c0cc; border-radius: 7px; background: #fff; font-size: 16px; }
+  .auto-txt-toggle-row, .auto-txt-folder-row { display: flex; align-items: center; gap: 7px; }
+  .auto-txt-toggle-row { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 16px; font-weight: 900; white-space: nowrap; }
+  .auto-txt-toggle-row input { width: 17px; height: 17px; margin: 0; }
+  .auto-txt-folder-row { flex: 0 0 auto; margin-left: auto; }
+  .auto-txt-folder-row button { height: 28px; min-height: 28px; padding: 0 6px; font-size: 16px; white-space: nowrap; border: 1px solid #b9c0cc; border-radius: 6px; background: #fff; }
+  .sync-status-badge { min-height: 36px; display: flex; align-items: center; gap: 7px; padding: 7px 9px; border: 1px solid #b9c0cc; border-radius: 7px; background: #fff; font-size: 16px; font-weight: 750; box-sizing: border-box; }
+  .sync-status-indicator { width: 9px; height: 9px; flex: 0 0 auto; border-radius: 999px; background: #14814d; }
+  .sync-online-count { margin-left: auto; padding: 2px 6px; border-radius: 999px; background: #eef2f7; font-size: 16px; white-space: nowrap; }
 </style>
 <header class="topbar">
   <input id="documentTitle" value="小幫手4號" />
@@ -47,10 +89,10 @@
       <span class="ql-picker-options"><span class="ql-picker-item">一般 (F1)</span></span>
     </span>
   </span>
-  <span class="ql-formats">
-    <button class="ql-minus" type="button">-</button>
-    <button class="ql-plus" type="button">+</button>
-    <input id="fontSizeInput" value="17" style="width:36px;height:24px" />
+  <span class="ql-formats font-size-control">
+    <button id="fontSizeDownBtn" class="font-size-step-btn ql-minus" type="button">-</button>
+    <input id="fontSizeInput" type="number" min="12" max="48" value="24" />
+    <button id="fontSizeUpBtn" class="font-size-step-btn ql-plus" type="button">+</button>
   </span>
   <span class="ql-formats">
     <button class="ql-bold" type="button"><svg viewBox="0 0 18 18"><path d="M5,4H9.5A2.5,2.5,0,0,1,12,6.5v0A2.5,2.5,0,0,1,9.5,9H5A0,0,0,0,1,5,9V4A0,0,0,0,1,5,4Z"></path></svg></button>
@@ -64,13 +106,49 @@
   <span class="toolbar-search-slot">
     <input id="toolbarSearchInput" placeholder="搜尋" style="width:90px" />
     <button id="toolbarSearchNext" type="button">▼</button>
+    <div id="searchPanel" class="search-panel">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle></svg>
+      <input id="searchInput" placeholder="搜尋" />
+      <span id="searchCount" class="search-count">12/34</span>
+      <button id="searchPrevBtn" type="button">▲</button>
+      <button id="searchNextBtn" type="button">▼</button>
+      <button id="searchCloseBtn" type="button">✕</button>
+    </div>
   </span>
 </div>
+<main id="layoutStage" class="main">
+  <aside class="outline-panel"><div class="outline-header"><span class="outline-title">文件分頁</span></div></aside>
+  <section class="editor-shell"><div style="min-height:10px"></div></section>
+  <aside id="quickPanel" class="quick-panel">
+    <div class="quick-panel-header"><span class="quick-panel-title">快捷鍵</span></div>
+    <div class="quick-panel-inner" id="quickInsertPanel">
+      <button class="quick-insert-btn" type="button"><span class="quick-insert-label">最新》</span><kbd class="quick-insert-key">F6</kbd></button>
+      <button id="btnF9" class="quick-insert-btn flush-left bracket-align" type="button"><span class="quick-insert-label">【東森深度報導】</span><kbd class="quick-insert-key">F9</kbd></button>
+      <button id="btnF10" class="quick-insert-btn flush-left bracket-align" type="button"><span class="quick-insert-label">【淑麗氣象】</span><kbd class="quick-insert-key">F10</kbd></button>
+      <button id="btnF12" class="quick-insert-btn flush-left bracket-align" type="button"><span class="quick-insert-label">【健康GO了沒】<br>【健康管理師 珮薰】</span><kbd class="quick-insert-key">F12</kbd></button>
+      <button id="btnF4" class="quick-insert-btn flush-left social-note-btn" type="button"><span class="quick-insert-label">threads/社群/勿上網</span><kbd class="quick-insert-key">F4</kbd></button>
+      <button id="btnSep" class="quick-insert-btn flush-left" type="button"><span class="quick-insert-label">分隔線</span></button>
+      <div id="quickPanelFooter" class="quick-panel-footer">
+        <section id="autoTxtPanel" class="auto-txt-panel">
+          <label class="auto-txt-toggle-row"><input id="autoTxtToggle" type="checkbox" /><span>自動載入 TXT</span></label>
+          <div class="auto-txt-folder-row"><button id="autoTxtChooseFolderBtn" type="button">更換資料夾</button></div>
+        </section>
+        <button id="notepadImportBtn" class="quick-insert-btn flush-left notepad-import-btn" type="button"><span class="quick-insert-label">匯入記事本</span><kbd class="quick-insert-key">TXT</kbd></button>
+        <div id="syncStatusBadge" class="sync-status-badge">
+          <span class="sync-status-indicator"></span>
+          <span id="layoutSyncText">已同步</span>
+          <span id="syncOnlineCount" class="sync-online-count">3 人在線</span>
+        </div>
+      </div>
+    </div>
+  </aside>
+</main>
 <div id="editor"><div class="ql-editor"></div></div>
 <textarea id="sideNoteInput"></textarea>
 <script>
   const params = new URLSearchParams(location.search);
   const mode = params.get("mode") || "drawer";
+  if (mode === "layout") document.body.classList.add("mode-layout");
   const roomName = params.get("room") || (mode === "migrate" || mode === "nonempty" ? "helper4-20261217" : "helper4-blank-room-20260724");
   localStorage.setItem("collabWordRoom", roomName);
   window.__collabGuardTestConfig = {
@@ -218,6 +296,98 @@
         const narrowSearchRect = toolbar.querySelector(".toolbar-search-slot").getBoundingClientRect();
         checks.push([narrowTbRect.height > 44 && narrowSearchRect.bottom <= narrowTbRect.bottom + 2, `窄視窗換行時工具列高度自動撐開（高 ${Math.round(narrowTbRect.height)}、底 ${Math.round(narrowSearchRect.bottom)}/${Math.round(narrowTbRect.bottom)}）`]);
         toolbar.style.width = "";
+      } else if (mode === "layout") {
+        // 2.1.2：驗證文字大小輸入框（- 24 +）、站內搜尋列、右側快捷鍵與右下角 footer 在 Chrome 大字級（根字級 24px＋小字 16px）
+        // 下皆不爆框、不撞按鍵標記、不被右緣裁切，且捲動不遮蓋「分隔線」、四種收合組合皆正確。
+        const toolbar = document.getElementById("toolbar");
+        const fsDown = document.getElementById("fontSizeDownBtn");
+        const fsInput = document.getElementById("fontSizeInput");
+        const fsUp = document.getElementById("fontSizeUpBtn");
+        const tbRect = toolbar.getBoundingClientRect();
+        const dRect = fsDown.getBoundingClientRect();
+        const iRect = fsInput.getBoundingClientRect();
+        const uRect = fsUp.getBoundingClientRect();
+        checks.push([
+          iRect.width >= 48 && iRect.height >= 26 && iRect.bottom <= tbRect.bottom + 1 && fsInput.scrollWidth <= fsInput.clientWidth + 2,
+          `文字大小輸入框（24）寬高足夠且不爆框（${Math.round(iRect.width)}x${Math.round(iRect.height)}，scroll ${fsInput.scrollWidth}/${fsInput.clientWidth}）`,
+        ]);
+        checks.push([
+          dRect.right <= iRect.left + 0.5 && iRect.right <= uRect.left + 0.5,
+          `文字大小 - / 24 / + 水平不重疊（-右 ${Math.round(dRect.right)}、框 ${Math.round(iRect.left)}..${Math.round(iRect.right)}、+左 ${Math.round(uRect.left)}）`,
+        ]);
+
+        // 站內搜尋列計數欄不撞上箭頭鈕
+        const searchPanel = document.getElementById("searchPanel");
+        searchPanel.classList.add("show");
+        const cntRect = document.getElementById("searchCount").getBoundingClientRect();
+        const prevRect = document.getElementById("searchPrevBtn").getBoundingClientRect();
+        checks.push([cntRect.right <= prevRect.left + 0.5, `搜尋計數（12/34）不撞上箭頭鈕（計數右 ${Math.round(cntRect.right)}、鈕左 ${Math.round(prevRect.left)}）`]);
+        searchPanel.classList.remove("show");
+
+        // 右側快捷鍵面板：驗證每顆按鈕的文字與按鍵標記互不重疊、不溢出右緣
+        const stage = document.getElementById("layoutStage");
+        const panel = document.getElementById("quickPanel");
+        const footer = document.getElementById("quickPanelFooter");
+        const checkPanelCards = (tag) => {
+          const pRect = panel.getBoundingClientRect();
+          for (const id of ["btnF9", "btnF10", "btnF12", "btnF4", "notepadImportBtn"]) {
+            const b = document.getElementById(id);
+            const lbl = b.querySelector(".quick-insert-label");
+            const kbd = b.querySelector(".quick-insert-key");
+            const bRect = b.getBoundingClientRect();
+            const lRect = lbl.getBoundingClientRect();
+            const kRect = kbd.getBoundingClientRect();
+            checks.push([
+              bRect.right <= pRect.right + 1 && kRect.right <= bRect.right + 1 && lRect.right <= kRect.left + 0.5,
+              `${tag} ${id} 文字與按鍵標記不重疊且不溢框（文右 ${Math.round(lRect.right)}、鍵 ${Math.round(kRect.left)}..${Math.round(kRect.right)}、鈕右 ${Math.round(bRect.right)}、欄右 ${Math.round(pRect.right)}）`,
+            ]);
+            checks.push([
+              kbd.scrollWidth <= kbd.clientWidth + 2,
+              `${tag} ${id} 按鍵標記（${kbd.textContent}）不撐破框（${kbd.scrollWidth}/${kbd.clientWidth}）`,
+            ]);
+          }
+          const fRect = footer.getBoundingClientRect();
+          const atRect = document.getElementById("autoTxtPanel").getBoundingClientRect();
+          const folderBtnRect = document.getElementById("autoTxtChooseFolderBtn").getBoundingClientRect();
+          const syncRect = document.getElementById("syncStatusBadge").getBoundingClientRect();
+          const onlineRect = document.getElementById("syncOnlineCount").getBoundingClientRect();
+          checks.push([
+            fRect.right <= pRect.right + 1 && atRect.right <= pRect.right + 1 && folderBtnRect.right <= atRect.right + 1,
+            `${tag} 自動載入 TXT 與更換資料夾不溢右緣（鈕右 ${Math.round(folderBtnRect.right)}、卡右 ${Math.round(atRect.right)}、欄右 ${Math.round(pRect.right)}）`,
+          ]);
+          checks.push([
+            syncRect.right <= pRect.right + 1 && onlineRect.right <= syncRect.right + 1,
+            `${tag} 同步狀態與在線人數不溢右緣（人數右 ${Math.round(onlineRect.right)}、卡右 ${Math.round(syncRect.right)}、欄右 ${Math.round(pRect.right)}）`,
+          ]);
+        };
+        checkPanelCards("窄窗");
+
+        // 矮視窗捲動到最底時，「分隔線」必須在右下角 footer 上方、不被「匯入記事本」遮蓋
+        stage.style.height = "360px";
+        panel.scrollTop = panel.scrollHeight;
+        const sepRect = document.getElementById("btnSep").getBoundingClientRect();
+        const footRectShort = footer.getBoundingClientRect();
+        checks.push([
+          sepRect.bottom <= footRectShort.top + 1,
+          `矮視窗捲動到底時「分隔線」不被 footer 遮蓋（分隔線底 ${Math.round(sepRect.bottom)}、footer 頂 ${Math.round(footRectShort.top)}）`,
+        ]);
+        stage.style.height = "500px";
+
+        // 四種面板收合組合驗證
+        const wBothOpen = panel.getBoundingClientRect().width;
+        stage.classList.add("outline-collapsed");
+        const wLeftClosedOutline = stage.querySelector(".outline-panel").getBoundingClientRect().width;
+        const wLeftClosedQuick = panel.getBoundingClientRect().width;
+        stage.classList.add("quick-panel-collapsed");
+        const wBothClosedQuick = panel.getBoundingClientRect().width;
+        stage.classList.remove("outline-collapsed");
+        const wRightClosedQuick = panel.getBoundingClientRect().width;
+        stage.classList.remove("quick-panel-collapsed");
+        checks.push([
+          wBothOpen >= 210 && Math.abs(wLeftClosedOutline - 42) <= 2 && Math.abs(wLeftClosedQuick - wBothOpen) <= 2 &&
+          Math.abs(wBothClosedQuick - 42) <= 2 && Math.abs(wRightClosedQuick - 42) <= 2,
+          `四種面板收合組合寬度正確（展 ${Math.round(wBothOpen)}、左收 ${Math.round(wLeftClosedOutline)}/${Math.round(wLeftClosedQuick)}、雙收 ${Math.round(wBothClosedQuick)}、右收 ${Math.round(wRightClosedQuick)}）`,
+        ]);
       } else if (mode === "migrate") {
         await wait(2000);
         const banner = document.getElementById("collabGuardRoomBanner");

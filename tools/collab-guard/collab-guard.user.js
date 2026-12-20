@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.1.1
+// @version      2.1.2
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -116,7 +116,8 @@
     compactLineButtons: true,  // 行動作按鈕縮小，比較容易塞進左邊空白不蓋到文字
     keepLineButtonsOffText: true, // 行動作列蓋到文字時往左挪開
     fixOutlineCollapse: true,  // 修他「文件分頁」漢堡收合後寬度沒縮的 bug
-    fixToolbarLayout: true,    // 修工具列在 Chrome 80% 縮放等情境下「一般 (F1)」折行溢出、「儲存」與「房間」重疊（2.1.1）
+    fixToolbarLayout: true,    // 修工具列在 Chrome 縮放／大字級下「一般 (F1)」折行、文字大小輸入框爆框、「儲存」與「房間」重疊及搜尋列擠壓（2.1.1／2.1.2）
+    fixQuickPanelLayout: true, // 修右側快捷鍵區在大字級／縮放下文字撞快捷鍵標記、右下角自動載入／匯入記事本／在線人數右緣被裁切與捲動遮蓋（2.1.2）
     enableRoomTools: true,     // 上方工具列放「☰ 房間」按鈕打開隱藏側欄，並提供兩步驟搬家與跟隨跳轉（2.0.0）
     roomMoveCountdownSeconds: 5, // 偵測到房間搬家通知時，Chrome 端倒數幾秒後自動跳轉（期間可按「先留在舊房查看」）
     autoFollowRoomMove: false, // App 協作視窗設 true：無人看守時偵測到搬家通知直接跟隨跳轉（沒在寫入、沒待同步才跳）
@@ -181,7 +182,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.1.1", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "2.1.2", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -1537,6 +1538,53 @@
   function applyLayoutFixes() {
     const rules = [];
 
+    if (CONFIG.fixQuickPanelLayout) {
+      // 2.1.2：Chrome 調大字級或啟用最小字級（含 80% 縮放觸發最小字級）時，右側快捷鍵面板出現三類跑版：
+      //  1. .quick-insert-btn 未指定 font-size 直接繼承根字級（大字級可膨到 20–24px），且 .quick-insert-label 寫死
+      //     white-space:nowrap、.quick-insert-key 寫死寬 34px，導致「【東森深度報導】」「【健康管理師 珮薰】」撞上 F9/F12、
+      //     F10–F12/TXT 撐破按鍵框；
+      //  2. .quick-panel-footer 是 display:grid 卻沒寫 grid-template-columns:minmax(0,1fr)，內部 .auto-txt-panel
+      //     （「自動載入 TXT」＋「更換資料夾」）min-content 寬度超過 226px，把整個 footer 欄撐出視窗右緣，連帶讓
+      //     「匯入記事本 TXT」與「3 人在線」一起被右緣裁切；
+      //  3. .quick-panel-footer 原為 position:fixed，矮視窗捲動時會浮在「分隔線」上方遮蓋，且寬度與捲軸不同步。
+      // 改以螢幕寬度自適應欄寬（桌機微幅放寬至 clamp(256px,21vw,284px)，窄窗維持 220px）、footer 改為面板內
+      // position:sticky 貼底＋minmax(0,1fr) 鎖定寬度、按鈕與各列允許自適應高度與安全折行，並全程限定 @media screen
+      // 避開列印樣式與 .quick-panel-collapsed 收合狀態。
+      rules.push(
+        ":root{--cg-quick-panel-w:clamp(256px,21vw,284px)}",
+        "@media screen{" +
+          ".main:not(.outline-collapsed):not(.quick-panel-collapsed){grid-template-columns:220px minmax(0,1fr) var(--cg-quick-panel-w) !important}" +
+          ".outline-item{height:auto !important;min-height:34px !important}" +
+          ".main:not(.quick-panel-collapsed) .quick-panel{display:flex !important;flex-direction:column !important;overflow-y:auto !important;overflow-x:hidden !important;padding:0 12px !important}" +
+          ".main:not(.quick-panel-collapsed) .quick-panel-header{flex:0 0 auto !important;padding:14px 4px 8px !important;margin-bottom:0 !important}" +
+          ".main:not(.quick-panel-collapsed) .quick-panel-inner{flex:1 0 auto !important;display:flex !important;flex-direction:column !important;gap:8px !important;min-width:0 !important;padding-bottom:0 !important}" +
+          ".quick-panel-footer{position:sticky !important;bottom:0 !important;left:auto !important;right:auto !important;z-index:4 !important;width:100% !important;max-width:100% !important;min-width:0 !important;margin-top:auto !important;padding:10px 0 14px !important;background:#f7f8fa !important;display:grid !important;grid-template-columns:minmax(0,1fr) !important;gap:8px !important;box-sizing:border-box !important}" +
+          ".quick-insert-btn{width:100% !important;max-width:100% !important;min-width:0 !important;height:auto !important;min-height:40px !important;display:grid !important;grid-template-columns:minmax(0,1fr) auto !important;align-items:center !important;column-gap:8px !important;padding:8px 10px !important;font-size:14px !important;line-height:1.35 !important;box-sizing:border-box !important}" +
+          ".quick-insert-btn.bracket-align{padding-left:4px !important;padding-right:10px !important}" +
+          ".quick-insert-btn.bracket-align .quick-insert-label{transform:none !important}" +
+          ".quick-insert-label{width:100% !important;min-width:0 !important;max-width:100% !important;white-space:normal !important;overflow-wrap:anywhere !important;word-break:break-word !important;overflow:hidden !important;text-align:left !important}" +
+          ".social-note-btn .quick-insert-label{white-space:normal !important;overflow-wrap:anywhere !important;overflow:hidden !important;font-size:13px !important;letter-spacing:-0.2px !important}" +
+          ".quick-insert-key{width:auto !important;min-width:34px !important;height:auto !important;min-height:22px !important;padding:2px 6px !important;line-height:1.15 !important;white-space:nowrap !important;justify-self:end !important;box-sizing:border-box !important}" +
+          ".notepad-import-btn{height:auto !important;min-height:40px !important;width:100% !important;max-width:100% !important;box-sizing:border-box !important}" +
+          ".auto-txt-panel{height:auto !important;min-height:40px !important;width:100% !important;max-width:100% !important;min-width:0 !important;display:flex !important;flex-wrap:wrap !important;align-items:center !important;justify-content:space-between !important;gap:5px 6px !important;padding:6px 8px !important;box-sizing:border-box !important}" +
+          ".auto-txt-toggle-row{flex:1 1 auto !important;min-width:0 !important;gap:5px !important;white-space:nowrap !important}" +
+          ".auto-txt-toggle-row input{flex:0 0 auto !important}" +
+          ".auto-txt-folder-row{flex:0 0 auto !important;margin-left:auto !important;max-width:100% !important}" +
+          ".auto-txt-folder-row button{height:auto !important;min-height:28px !important;padding:2px 7px !important;max-width:100% !important;line-height:1.2 !important;white-space:nowrap !important;box-sizing:border-box !important}" +
+          ".sync-status-badge{width:100% !important;max-width:100% !important;min-width:0 !important;height:auto !important;min-height:36px !important;flex-wrap:wrap !important;gap:4px 7px !important;padding:7px 9px !important;box-sizing:border-box !important}" +
+          "#syncStatusBadgeText{min-width:0 !important;overflow-wrap:anywhere !important}" +
+          ".sync-online-count{flex:0 0 auto !important;margin-left:auto !important;white-space:nowrap !important}" +
+          ".unfreeze-text-btn{height:auto !important;min-height:28px !important;padding:3px 9px !important}" +
+        "}",
+        "@media screen and (max-width:860px){" +
+          ".main:not(.outline-collapsed):not(.quick-panel-collapsed){grid-template-columns:150px minmax(0,1fr) 220px !important}" +
+          ".main:not(.quick-panel-collapsed) .quick-panel{padding:0 8px !important}" +
+          ".main:not(.quick-panel-collapsed) .quick-panel-header{padding:10px 4px 8px !important}" +
+          ".quick-panel-footer{padding:8px 0 10px !important}" +
+        "}",
+      );
+    }
+
     if (CONFIG.fixOutlineCollapse) {
       // 他的 CSS 把收合後的欄寬寫成跟展開時一模一樣：
       //   .main                   { grid-template-columns: 220px minmax(0,1fr) clamp(235px,20vw,250px) }
@@ -1548,16 +1596,18 @@
       // 結果把第三欄寫死成展開寬度：兩邊同時收合時，右邊會被這條規則蓋回去、縮不了。
       // 三個 class 的選擇器比兩個 class 的更具體，所以組合那條會贏。
       rules.push(
-        ".main.outline-collapsed{grid-template-columns:42px minmax(0,1fr) clamp(235px,20vw,250px) !important}",
-        ".main.outline-collapsed.quick-panel-collapsed{grid-template-columns:42px minmax(0,1fr) 42px !important}",
-        "@media (max-width:860px){" +
-          ".main.outline-collapsed{grid-template-columns:42px minmax(0,1fr) 220px !important}" +
+        "@media screen{" +
+          ".main.outline-collapsed:not(.quick-panel-collapsed){grid-template-columns:42px minmax(0,1fr) var(--cg-quick-panel-w,clamp(235px,20vw,250px)) !important}" +
+          ".main.outline-collapsed.quick-panel-collapsed{grid-template-columns:42px minmax(0,1fr) 42px !important}" +
+          // 欄寬縮到 42px 之後，他原本的內距（左右各 10px + 標題列 4px）只留 14px，
+          // 塞不下 30px 的漢堡按鈕。照他右邊面板收合時的做法：內距縮小、按鈕置中。
+          ".main.outline-collapsed .outline-panel{padding:16px 5px !important}" +
+          ".main.outline-collapsed .outline-header{padding:0 !important;justify-content:center !important}" +
+        "}",
+        "@media screen and (max-width:860px){" +
+          ".main.outline-collapsed:not(.quick-panel-collapsed){grid-template-columns:42px minmax(0,1fr) 220px !important}" +
           ".main.outline-collapsed.quick-panel-collapsed{grid-template-columns:42px minmax(0,1fr) 42px !important}" +
         "}",
-        // 欄寬縮到 42px 之後，他原本的內距（左右各 10px + 標題列 4px）只留 14px，
-        // 塞不下 30px 的漢堡按鈕。照他右邊面板收合時的做法：內距縮小、按鈕置中。
-        ".main.outline-collapsed .outline-panel{padding:16px 5px !important}",
-        ".main.outline-collapsed .outline-header{padding:0 !important;justify-content:center !important}",
       );
     }
 
@@ -1573,25 +1623,39 @@
     }
 
     if (CONFIG.fixToolbarLayout) {
-      // 2.1.1：Chrome 80% 等縮小倍率下（繁中 Chrome 預設最小字級 12px → 換算為 15 CSS px），
-      // 固定像素寬的 Quill 工具列項目會塞不下相對放大的中文標籤，導致：
+      // 2.1.1／2.1.2：Chrome 縮放或調大最小字級（繁中 Chrome 80% → 15 CSS px、大字級設定 → 16–18+ CSS px）下，
+      // 固定像素寬高的 Quill 工具列項目會塞不下相對放大的文字，導致：
       //  1. 段落樣式下拉（.ql-picker.ql-header，「一般 (F1)」）折成兩行並向下溢出工具列底線；
-      //  2. 「儲存」等含文字按鈕吃回 Quill Snow 的固定寬（28px）或 float:left SVG，文字下沉並向右溢出壓到「☰ 房間」；
-      //  3. 窄視窗工具列換行時若高度寫死，第二排會壓到下方文件區。
-      // 只修工具列容器高度、.ql-formats 群組對齊、文字型下拉（排除色彩／圖示下拉）與有文字標籤的按鈕（不動純圖示鈕）。
+      //  2. 文字大小輸入框（.font-size-control input[type=number]，寬 45px 高 24px）右側又被瀏覽器原生上下箭頭佔走
+      //     約 16px，數字偏左擠壓甚至爆框，且左右 -/+ 鈕吃到 Quill Snow 的 float:left SVG 偏移；
+      //  3. 「儲存」等含文字按鈕吃回 Quill Snow 的固定寬（28px）或 float:left SVG，文字下沉並向右溢出壓到「☰ 房間」；
+      //  4. 站內搜尋列（.search-panel）計數欄寫死 32px，大字級會撞上箭頭鈕；
+      //  5. 窄視窗工具列換行時若高度寫死，第二排會壓到下方文件區。
+      // 只修工具列容器高度、.ql-formats 群組對齊、文字型下拉（排除色彩／圖示下拉）、文字大小控制組、
+      // 有文字標籤的按鈕（不動純圖示鈕）與站內搜尋列。
       rules.push(
         "#toolbar{height:auto !important;max-height:none !important;min-height:42px !important}",
         "#toolbar .ql-formats{display:inline-flex !important;align-items:center !important;vertical-align:middle !important;flex-wrap:nowrap !important;flex-shrink:0 !important;width:auto !important}",
         "#toolbar .ql-formats::after{display:none !important;content:none !important}",
-        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker){width:auto !important;min-width:98px !important;max-width:none !important;height:28px !important;float:none !important;vertical-align:middle !important;flex-shrink:0 !important}",
-        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-label{position:relative !important;display:inline-flex !important;align-items:center !important;width:auto !important;min-width:100% !important;height:100% !important;padding:0 24px 0 8px !important;white-space:nowrap !important;line-height:1.2 !important;box-sizing:border-box !important}",
-        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-label::before{white-space:nowrap !important;line-height:1.2 !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker){width:auto !important;min-width:98px !important;max-width:none !important;height:auto !important;min-height:28px !important;float:none !important;vertical-align:middle !important;flex-shrink:0 !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-label{position:relative !important;display:inline-flex !important;align-items:center !important;width:auto !important;min-width:100% !important;height:auto !important;min-height:28px !important;padding:2px 24px 2px 8px !important;white-space:nowrap !important;line-height:1.25 !important;box-sizing:border-box !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-label::before{white-space:nowrap !important;line-height:1.25 !important}",
         "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-label svg{position:absolute !important;right:4px !important;top:50% !important;margin-top:0 !important;transform:translateY(-50%) !important;width:16px !important;height:16px !important;pointer-events:none !important}",
         "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-options{min-width:100% !important;white-space:nowrap !important}",
-        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-item{white-space:nowrap !important}",
-        "#toolbar button.cg-toolbar-text-btn,#toolbar #saveBtn{display:inline-flex !important;align-items:center !important;justify-content:center !important;gap:4px !important;width:auto !important;min-width:max-content !important;max-width:none !important;height:28px !important;padding:0 9px !important;float:none !important;vertical-align:middle !important;white-space:nowrap !important;line-height:1.2 !important;box-sizing:border-box !important;flex-shrink:0 !important}",
-        "#toolbar button.cg-toolbar-text-btn svg,#toolbar #saveBtn svg{width:14px !important;height:14px !important;flex:none !important;display:block !important;float:none !important}",
-        "#toolbar button.cg-toolbar-text-btn span,#toolbar #saveBtn span{white-space:nowrap !important;line-height:1.2 !important}",
+        "#toolbar .ql-picker:not(.ql-icon-picker):not(.ql-color-picker) .ql-picker-item{height:auto !important;min-height:24px !important;line-height:1.35 !important;white-space:nowrap !important}",
+        "#toolbar .font-size-control{display:inline-flex !important;align-items:center !important;gap:4px !important;height:auto !important;min-height:28px !important;width:auto !important;flex-shrink:0 !important}",
+        "#toolbar .font-size-control .font-size-step-btn{display:inline-flex !important;align-items:center !important;justify-content:center !important;float:none !important;width:26px !important;min-width:26px !important;height:28px !important;padding:0 !important;flex:0 0 auto !important;box-sizing:border-box !important}",
+        "#toolbar .font-size-control .font-size-step-btn svg{width:14px !important;height:14px !important;float:none !important;display:block !important}",
+        "#toolbar .font-size-control input[type=\"number\"]::-webkit-inner-spin-button,#toolbar .font-size-control input[type=\"number\"]::-webkit-outer-spin-button{-webkit-appearance:none !important;margin:0 !important}",
+        "#toolbar .font-size-control input,#toolbar #fontSizeInput{-moz-appearance:textfield !important;appearance:textfield !important;width:3.4em !important;min-width:48px !important;max-width:72px !important;height:auto !important;min-height:28px !important;padding:2px 6px !important;line-height:1.25 !important;text-align:center !important;float:none !important;flex:0 0 auto !important;box-sizing:border-box !important}",
+        "#toolbar button.cg-toolbar-text-btn,#toolbar #saveDocBtn,#toolbar #saveBtn{display:inline-flex !important;align-items:center !important;justify-content:center !important;gap:4px !important;width:auto !important;min-width:max-content !important;max-width:none !important;height:auto !important;min-height:28px !important;padding:3px 9px !important;float:none !important;vertical-align:middle !important;white-space:nowrap !important;line-height:1.25 !important;box-sizing:border-box !important;flex-shrink:0 !important}",
+        "#toolbar button.cg-toolbar-text-btn svg,#toolbar #saveDocBtn svg,#toolbar #saveBtn svg{width:14px !important;height:14px !important;flex:none !important;display:block !important;float:none !important}",
+        "#toolbar button.cg-toolbar-text-btn span,#toolbar #saveDocBtn span,#toolbar #saveBtn span{white-space:nowrap !important;line-height:1.25 !important}",
+        "#toolbar .search-panel{grid-template-columns:14px minmax(88px,1fr) auto repeat(3,24px) !important;width:auto !important;min-width:250px !important;max-width:calc(100% - 4px) !important;height:auto !important}",
+        "#toolbar .search-panel input{min-width:0 !important;height:auto !important;min-height:24px !important;line-height:1.25 !important}",
+        "#toolbar .search-panel .search-count{min-width:32px !important;padding:0 4px !important;white-space:nowrap !important}",
+        "#toolbar .search-panel button{display:inline-flex !important;align-items:center !important;justify-content:center !important;float:none !important;width:24px !important;height:24px !important;padding:0 !important}",
+        "#toolbar .search-panel button svg{width:14px !important;height:14px !important;float:none !important;display:block !important}",
       );
     }
 
@@ -1612,7 +1676,7 @@
   function hasToolbarButtonLabelText(btn) {
     if (!btn || btn.id === "collabGuardDrawerBtn") return false;
     if (btn.closest && btn.closest(".toolbar-search-slot")) return false;
-    if (btn.id === "saveBtn") return true;
+    if (btn.id === "saveDocBtn" || btn.id === "saveBtn") return true;
     let text = "";
     const collect = (node) => {
       for (const child of node.childNodes) {
@@ -2336,7 +2400,7 @@
     style.id = "collabGuardRoomStyles";
     style.textContent =
       "#toolbar .cg-toolbar-group{display:inline-flex !important;align-items:center !important;vertical-align:middle !important;flex-shrink:0 !important;margin-right:8px !important}" +
-      "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn{display:inline-flex !important;align-items:center !important;justify-content:center !important;gap:4px !important;width:auto !important;min-width:max-content !important;height:28px !important;padding:0 9px !important;margin:0 !important;float:none !important;vertical-align:middle !important;flex-shrink:0 !important;border:1px solid transparent !important;border-radius:6px !important;background:transparent !important;color:#303540 !important;font-family:inherit !important;font-size:12px !important;font-weight:800 !important;line-height:1.2 !important;white-space:nowrap !important;cursor:pointer !important;box-sizing:border-box !important}" +
+      "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn{display:inline-flex !important;align-items:center !important;justify-content:center !important;gap:4px !important;width:auto !important;min-width:max-content !important;height:auto !important;min-height:28px !important;padding:3px 9px !important;margin:0 !important;float:none !important;vertical-align:middle !important;flex-shrink:0 !important;border:1px solid transparent !important;border-radius:6px !important;background:transparent !important;color:#303540 !important;font-family:inherit !important;font-size:12px !important;font-weight:800 !important;line-height:1.25 !important;white-space:nowrap !important;cursor:pointer !important;box-sizing:border-box !important}" +
       "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn svg{width:14px !important;height:14px !important;flex:none !important;display:block !important;float:none !important}" +
       "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn:hover{background:#f1f4f8 !important;border-color:#d7dbe3 !important;color:#111827 !important}" +
       "#toolbar #collabGuardDrawerBtn.cg-toolbar-btn.is-open{background:#e8f2ff !important;border-color:#8eb8ee !important;color:#1769aa !important}" +
