@@ -1115,6 +1115,104 @@ test("the write progress is saved and restored across a restart (v0.3.38)", () =
   assert.deepEqual(orphan.programs, []);
 });
 
+test("reconcileLastShow clears stale lastShow after a multi-show outage so later shows are not deadlocked (12/23)", () => {
+  // 重現 2026-12-23：1000 寫過稿後斷線，12:12 恢復時已在 1200，只補掃 1100，1000 永遠不會再收尾。
+  const closed = new Set(["0600", "0700", "0800", "0900"]);
+  const programs = new Map();
+  const meta = { show: "1200", previous_show: "1100", closed_show: "1100" };
+  L.noteInewsRound(closed, programs, meta);
+  const lastShow = L.reconcileLastShow("1000", closed, meta);
+  assert.equal(lastShow, "");
+  // 清掉後 1200 新稿可立刻寫入，不再被 1000 擋住。
+  const plan = L.composeInewsWrite([mk("十二點一", "1200")], { lastShow, closed, programs }, BEFORE, toText);
+  assert.deepEqual(plan.held, []);
+  assert.equal(plan.text, "==== 12 ====\n\n十二點一");
+  assert.equal(plan.lastShow, "1200");
+  // 第二輪仍在 1200：lastShow 維持 1200，不重複清除。
+  assert.equal(L.reconcileLastShow(plan.lastShow, closed, { show: "1200", previous_show: "1100" }), "1200");
+});
+
+test("reconcileLastShow keeps waiting on normal switches, spanned shows, and closed shows owing dividers", () => {
+  const closed = new Set(["0900"]);
+  const programs = new Map();
+  // 正常換節 1000 → 1100：1000 是 previous_show，照常等待 5 分鐘補掃。
+  assert.equal(L.reconcileLastShow("1000", closed, { show: "1100", previous_show: "1000" }), "1000");
+  const heldPlan = L.composeInewsWrite([mk("十一點一", "1100")], { lastShow: "1000", closed, programs }, BEFORE, toText);
+  assert.equal(heldPlan.written.length, 0);
+  assert.equal(heldPlan.held.length, 1);
+
+  // 跨節節目（1200 併入 1300，換到 1400 時 previous_show 仍為 1200）：照常等待 1200 補掃。
+  assert.equal(L.reconcileLastShow("1200", closed, { show: "1400", previous_show: "1200" }), "1200");
+
+  // 本輪剛好補掃收尾且欠分隔線：先 noteInewsRound 再 reconcileLastShow，保留 1000 寫出分隔線。
+  const sweepMeta = { show: "1100", previous_show: "1000", closed_show: "1000" };
+  L.noteInewsRound(closed, programs, sweepMeta);
+  const kept = L.reconcileLastShow("1000", closed, sweepMeta);
+  assert.equal(kept, "1000");
+  const afterPlan = L.composeInewsWrite([], { lastShow: kept, closed, programs }, AFTER, toText);
+  assert.equal(afterPlan.text, "==== 10 ====");
+  assert.equal(afterPlan.lastShow, "");
+
+  // 已收尾且仍欠節目分隔線（即使已再跨到下一節）：closed 裡有它就保留，不漏寫分隔線。
+  const progClosed = new Set(["2000"]);
+  assert.equal(L.reconcileLastShow("2000", progClosed, { show: "2400", previous_show: "2200" }), "2000");
+
+  // 跨節斷線後，本輪剛好補掃 2000 帶節目分隔線：先清掉過期的 1800，再由 resumeShowForProgram 接回 2000。
+  const skipClosed = new Set(["1700"]);
+  const skipPrograms = new Map();
+  const skipMeta = { show: "2200", previous_show: "2000", closed_show: "2000", program_divider: "==== 22 關鍵時刻 ====" };
+  L.noteInewsRound(skipClosed, skipPrograms, skipMeta);
+  const cleared = L.reconcileLastShow("1800", skipClosed, skipMeta);
+  assert.equal(cleared, "");
+  assert.equal(L.resumeShowForProgram(cleared, skipMeta), "2000");
+
+  // 邊界：空值、缺 meta.show、resumed_show、Array 形式的 closed、跨停播與跨午夜節次。
+  assert.equal(L.reconcileLastShow("", closed, { show: "1200", previous_show: "1100" }), "");
+  assert.equal(L.reconcileLastShow("1000", closed, {}), "1000");
+  assert.equal(L.reconcileLastShow("1000", [], { show: "1200", previous_show: "1100", resumed_show: "1000" }), "1000");
+  assert.equal(L.reconcileLastShow("1000", ["1000"], { show: "1200", previous_show: "1100" }), "1000");
+  assert.equal(L.reconcileLastShow("2000", new Set(), { show: "2400", previous_show: "2200" }), "");
+  assert.equal(L.reconcileLastShow("2000", new Set(), { show: "0100", previous_show: "2400" }), "");
+});
+
+test("expired show marked closed lets carried pending stories write as late without duplicate divider, and timeout confirm won't revert lastShow", () => {
+  // P1 回歸：1000 還有待寫卡片（例如斷線前等關鍵字）被 mergeInewsItems 帶著，恢復到 1200 時將 1000 標進 closed 並清 lastShow。
+  const closed = new Set(["0900", "1000", "1100"]);
+  const programs = new Map();
+  // before 模式：1000 殘留稿走 late 不重複寫 ==== 10 ====，1200 寫 ==== 12 ==== 並推進 lastShow 到 1200。
+  const beforePlan = L.composeInewsWrite(
+    [mk("十點殘留", "1000"), mk("十二點一", "1200")],
+    { lastShow: "", closed, programs },
+    BEFORE,
+    toText,
+  );
+  assert.deepEqual(beforePlan.held, []);
+  assert.equal(beforePlan.text, "十點殘留\n\n==== 12 ====\n\n十二點一");
+  assert.equal(beforePlan.lastShow, "1200");
+  // after 模式：lastShow 已清空，isDividerOwed 為 false，不會補寫多餘的 ==== 10 ====。
+  assert.equal(L.isDividerOwed([], new Set(), { lastShow: "", closed, programs }, AFTER, toText), false);
+  const afterPlan = L.composeInewsWrite(
+    [mk("十點殘留", "1000"), mk("十二點一", "1200")],
+    { lastShow: "", closed, programs },
+    AFTER,
+    toText,
+  );
+  assert.deepEqual(afterPlan.held, []);
+  assert.equal(afterPlan.text, "十點殘留\n\n十二點一");
+  assert.equal(afterPlan.lastShow, "1200");
+
+  // P2 回歸：寫入逾時後遇到跨節斷線，補認時不把 lastWrittenShow 倒退回已跨過的 1000。
+  assert.equal(L.adoptConfirmedLastShow("", "1000", { show: "1200", previous_show: "1100" }), "");
+  assert.equal(L.adoptConfirmedLastShow("1200", "1000", { show: "1200", previous_show: "1100" }), "1200");
+  // 正常同節、正常換節（上一有效節次）、剛接續節次、清空 "" 或缺 meta：照常採納。
+  assert.equal(L.adoptConfirmedLastShow("", "1000", { show: "1000", previous_show: "0900" }), "1000");
+  assert.equal(L.adoptConfirmedLastShow("", "1000", { show: "1100", previous_show: "1000" }), "1000");
+  assert.equal(L.adoptConfirmedLastShow("", "1000", { show: "1200", previous_show: "1100", resumed_show: "1000" }), "1000");
+  assert.equal(L.adoptConfirmedLastShow("1000", "", { show: "1100", previous_show: "1000" }), "");
+  assert.equal(L.adoptConfirmedLastShow("", "1000", null), "1000");
+  assert.equal(L.adoptConfirmedLastShow("1200", null, { show: "1200" }), "1200");
+});
+
 const rwCard = (slug) => ({ bucket: "passed", kind: "Passed", dto: { Passed: { slug } }, body: "內文", keywords: "" });
 
 // v0.3.41（AUDIT_REPORT #5）：iNEWS 換了 key 的同一則稿，靠內容指紋認回「已寫過」。

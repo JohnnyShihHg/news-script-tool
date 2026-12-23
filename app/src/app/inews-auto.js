@@ -256,6 +256,7 @@
         return;
       }
       const meta = summary.inews;
+      S.inewsLastMeta = meta;
       await restoreWriteSessionOnce(meta);
       // 換了播出日：清掉昨天記憶體裡的寫入／收尾／同步／比對狀態，以免隔天誤判或卡住。
       if (meta.day && S.writeSessionDay && meta.day !== S.writeSessionDay) {
@@ -280,6 +281,16 @@
         S.inewsVersions.clear();
       }
       L.noteInewsRound(S.closedShows, S.programDividers, meta);
+      const nextLastShow = L.reconcileLastShow(S.lastWrittenShow, S.closedShows, meta);
+      if (S.lastWrittenShow && !nextLastShow) {
+        const expiredShow = S.lastWrittenShow;
+        logDecision(
+          `[寫入進度] 上一則寫到的 ${expiredShow} 節已跨過（目前 ${meta.show}，上一節 ${meta.previous_show || "（無）"}），不再等待它補掃收尾`,
+        );
+        S.closedShows.add(expiredShow);
+        S.programDividers.delete(expiredShow);
+        S.lastWrittenShow = "";
+      }
       S.lastWrittenShow = L.resumeShowForProgram(S.lastWrittenShow, meta);
       // before 位置時分隔線需跟第一則一起寫，不能因接續節次而跳過。
       if (meta.resumed_show && !S.lastWrittenShow && S.inewsCfg.divider_position !== "before") {

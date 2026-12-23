@@ -184,7 +184,7 @@
       S.refreshArmed.delete(c.item.inews?.show ? `${c.item.inews.show}|${s}` : s);
       L.noteWriteTimes([c.item], c.entry.writeAt ?? Date.now(), S.writeSync, slugOf);
       if (typeof c.entry.pendingLastShow === "string" && !c.entry.manual) {
-        S.lastWrittenShow = c.entry.pendingLastShow;
+        S.lastWrittenShow = L.adoptConfirmedLastShow(S.lastWrittenShow, c.entry.pendingLastShow, S.inewsLastMeta);
       }
     }
     App.saveWriteSession();

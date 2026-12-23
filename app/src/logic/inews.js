@@ -571,6 +571,33 @@
     return adopted;
   }
 
+  function isShowActiveInMeta(show, meta) {
+    return show === meta.show || show === meta.previous_show || show === meta.resumed_show;
+  }
+
+  /**
+   * 檢查 `lastShow` 是否仍可能收尾（已收尾、目前節次、上一有效節次或剛接續的節次）；
+   * 若中途斷線／暫停跨過多節導致該節不會再補掃，清成空字串避免永久擋住後續節次。
+   */
+  function reconcileLastShow(lastShow, closed, meta) {
+    if (!lastShow) return "";
+    if (!meta?.show) return lastShow;
+    const isClosed = closed instanceof Set ? closed.has(lastShow) : Array.isArray(closed) && closed.includes(lastShow);
+    return isClosed || isShowActiveInMeta(lastShow, meta) ? lastShow : "";
+  }
+
+  /**
+   * 逾時補認寫入時決定是否採納 `pendingLastShow`：
+   * 僅當它仍是目前節次、上一有效節次或剛接續的節次（或清空為 ""）時採納，
+   * 避免斷線跨節後補認舊節次把 `lastWrittenShow` 倒退回已跨過的節次。
+   */
+  function adoptConfirmedLastShow(currentLastShow, pendingLastShow, meta) {
+    if (typeof pendingLastShow !== "string") return currentLastShow;
+    if (!pendingLastShow) return "";
+    if (!meta?.show) return pendingLastShow;
+    return isShowActiveInMeta(pendingLastShow, meta) ? pendingLastShow : currentLastShow;
+  }
+
   /** 同播出日才接回 write-session；若 `lastShow` 已過太久不會再補掃則清成空字串避免卡死後續寫入。 */
   function restoreWriteSession(saved, meta) {
     if (!saved || saved.version !== 1 || !meta?.day || saved.day !== meta.day) return null;
@@ -578,10 +605,7 @@
     const programs = Object.entries(saved.programs && typeof saved.programs === "object" ? saved.programs : {}).filter(
       ([show, text]) => closed.includes(show) && typeof text === "string" && text
     );
-    let lastShow = typeof saved.lastShow === "string" ? saved.lastShow : "";
-    const willClose =
-      closed.includes(lastShow) || lastShow === meta.show || lastShow === meta.previous_show || lastShow === meta.resumed_show;
-    if (!willClose) lastShow = "";
+    const lastShow = reconcileLastShow(typeof saved.lastShow === "string" ? saved.lastShow : "", closed, meta);
     const prints = Array.isArray(saved.prints) ? saved.prints.filter((s) => typeof s === "string" && s) : [];
     const deleted = Array.isArray(saved.deleted) ? saved.deleted.filter((s) => typeof s === "string" && s) : [];
     return { lastShow, closed, programs, prints, deleted };
@@ -900,6 +924,8 @@
     fnv1a,
     contentPrint,
     adoptWrittenPrints,
+    reconcileLastShow,
+    adoptConfirmedLastShow,
     restoreWriteSession,
     parsePrograms,
     formatDivider,

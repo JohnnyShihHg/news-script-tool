@@ -31,6 +31,7 @@
     inewsCfg: {},
     inewsVersions: new Map(),
     inewsShow: "",
+    inewsLastMeta: null,
     lastWrittenShow: "",
     closedShows: new Set(),
     programDividers: new Map(),
