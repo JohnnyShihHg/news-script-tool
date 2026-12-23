@@ -1,7 +1,7 @@
 //! 自動刷新核心狀態機（換節最後同步、延遲補掃、定時複查、異常保護）。
 
 use super::ftp::{FtpError, FtpResult, FtpSession};
-use super::store::{broadcast_days, day_order, taipei_now};
+use super::store::{broadcast_days, day_order, taipei_now, window_end_unix};
 use super::types::{
     CachedStory, Credentials, FetchMode, FetchResult, InewsMeta, RecheckCtx, RecheckMeta,
     RecheckState, Rundown, SavedSession, SearchRow, SearchShow, ShowSnapshot, StoryMeta,
@@ -289,7 +289,8 @@ impl InewsState {
         let mut closed_show = None;
         let mut program_divider = None;
         let mut resumed_show = None;
-        let today = broadcast_days(taipei_now(), &cfg.broadcast_day_start).0;
+        let now_taipei = taipei_now();
+        let today = broadcast_days(now_taipei, &cfg.broadcast_day_start).0;
         // 區域暫存至所有 FTP 讀取成功後才寫回 self，避開斷線重試遺失換節狀態。
         let mut next_last_show = self.last_show.clone();
         let mut next_swept_for = self.swept_for.clone();
@@ -450,21 +451,52 @@ impl InewsState {
                     }
                     let rows = rows_of(&rundowns, &w.slot.show);
                     let s = select_aired(cfg, &rows, &w, marker);
+                    let w_end_unix = window_end_unix(now_taipei, &cfg.broadcast_day_start, &w);
                     for &i in &s.rows {
-                        let key = rundowns[&w.slot.show][i].0.story_key();
+                        let (entry, story) = &rundowns[&w.slot.show][i];
+                        let key = entry.story_key();
                         // 僅撿具樣式且非空白／非 `=` 分隔列，並以節次＋slug 去重（避開 CM、主編與存檔換 key）。
                         let row = &rows[i];
                         let story_row = row.styled
                             && !row.title.trim().is_empty()
                             && !row.title.trim_start().starts_with('=');
-                        let take = story_row
-                            && if second {
-                                self.recheck.candidates.contains(&key)
-                            } else {
-                                !self
-                                    .seen_slugs
-                                    .contains(&seen_key(&w.slot.show, &row.title))
-                            };
+                        if !story_row {
+                            continue;
+                        }
+                        let unseen = !self
+                            .seen_slugs
+                            .contains(&seen_key(&w.slot.show, &row.title));
+                        // 節次已播完後才新建（或無序號且事後修改）的稿，是借舊稿單改寫的草稿，不當補掃播出稿。
+                        if let Some(skip) = inews::recheck_skip_reason(story, w_end_unix) {
+                            if second && unseen {
+                                let end_str = clock(w.end());
+                                let detail = match skip {
+                                    inews::RecheckSkip::CreatedAfterEnd { create_unix } => {
+                                        format!(
+                                            "撰稿時間 {} 晚於節次結束（{end_str}）",
+                                            inews::format_date(&create_unix.to_string())
+                                        )
+                                    }
+                                    inews::RecheckSkip::UnpagedModifiedAfterEnd { modify_unix } => {
+                                        format!(
+                                            "無序號且修改時間 {} 晚於節次結束（{end_str}）",
+                                            inews::format_date(&modify_unix.to_string())
+                                        )
+                                    }
+                                };
+                                extra_logs.push(format!(
+                                    "[複查略過] {} {}：{detail}，不當作補掃播出稿",
+                                    w.slot.show,
+                                    row.title.trim()
+                                ));
+                            }
+                            continue;
+                        }
+                        let take = if second {
+                            self.recheck.candidates.contains(&key)
+                        } else {
+                            unseen
+                        };
                         if take {
                             candidates.insert(key);
                             let mut p = Pick::new(&w.slot.show, i, s.cume[i]);

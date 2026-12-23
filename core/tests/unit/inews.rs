@@ -754,3 +754,53 @@ fn a_live_that_has_not_started_holds_nothing() {
     assert!(holds.is_empty());
     assert_eq!(sel.held, 0);
 }
+
+fn dated_story(page: &str, create: &str, modify: &str) -> NsmlStory {
+    parse_nsml(&format!(
+        "<nsml><fields>\
+         <string id=\"page-number\">{page}</string>\
+         <string id=\"title\">合成複查稿</string>\
+         <string id=\"v-style\">sl</string>\
+         <date id=\"create-date\">{create}</date>\
+         <date id=\"modify-date\">{modify}</date>\
+         </fields></nsml>"
+    ))
+}
+
+#[test]
+fn recheck_skips_story_created_after_show_end() {
+    let show_end = 1_797_824_400; // 2026-12-21 11:40:00+08:00
+    // 容許誤差內（+5 分鐘整）：不擋。
+    let within_grace = dated_story("", &(show_end + RECHECK_POST_END_GRACE_SECS).to_string(), "");
+    assert_eq!(recheck_skip_reason(&within_grace, show_end), None);
+    // 超過容許誤差（+5 分 1 秒），即使有填序號仍擋下（物理上不可能在已結束節次播出）。
+    let created_late = show_end + RECHECK_POST_END_GRACE_SECS + 1;
+    let paged_late = dated_story("*274", &created_late.to_string(), &created_late.to_string());
+    assert_eq!(
+        recheck_skip_reason(&paged_late, show_end),
+        Some(RecheckSkip::CreatedAfterEnd { create_unix: created_late })
+    );
+}
+
+#[test]
+fn recheck_skips_unpaged_story_modified_after_show_end_but_allows_paged_or_pre_end() {
+    let show_end = 1_797_824_400;
+    let pre = (show_end - 3600).to_string();
+    let post = (show_end + RECHECK_POST_END_GRACE_SECS + 60).to_string();
+
+    // 舊稿被借到已結束節次稿單改寫（無序號＋事後修改）：擋下。
+    let unpaged_post = dated_story(" ", &pre, &post);
+    assert_eq!(
+        recheck_skip_reason(&unpaged_post, show_end),
+        Some(RecheckSkip::UnpagedModifiedAfterEnd { modify_unix: show_end + RECHECK_POST_END_GRACE_SECS + 60 })
+    );
+    // 有序號的既有稿在節次後修改（如製作人補標記／修文）：放行。
+    let paged_post = dated_story("*05", &pre, &post);
+    assert_eq!(recheck_skip_reason(&paged_post, show_end), None);
+    // 無序號但修改時間在節次結束前：放行。
+    let unpaged_pre = dated_story("", &pre, &(show_end - 60).to_string());
+    assert_eq!(recheck_skip_reason(&unpaged_pre, show_end), None);
+    // 缺少時間欄位或非數字（如舊範本／最小假稿）：不誤擋。
+    let missing_dates = dated_story("", "", "bad");
+    assert_eq!(recheck_skip_reason(&missing_dates, show_end), None);
+}

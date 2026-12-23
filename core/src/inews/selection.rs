@@ -329,3 +329,35 @@ pub fn hold_preview_teasers(rows: &[RundownRow], sel: &mut Selection, keyword: &
     }
     held
 }
+
+/// 定時複查容許的時間誤差（秒）：稿件撰稿時間（或無序號稿的修改時間）晚於節次結束超過此值，
+/// 視為節次播完後才在舊稿單新建／借稿編修的草稿，不當作補掃漏抓的已播出稿。
+pub const RECHECK_POST_END_GRACE_SECS: i64 = 5 * 60;
+
+/// 定時複查判定應略過（非真實播出稿）的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecheckSkip {
+    /// 撰稿時間（create-date）晚於該節次結束時間＋容許誤差：物理上不可能在該節次播出。
+    CreatedAfterEnd { create_unix: i64 },
+    /// 無序號（page-number 空白）且修改時間（modify-date）晚於節次結束＋容許誤差：事後借舊稿單編修的草稿。
+    UnpagedModifiedAfterEnd { modify_unix: i64 },
+}
+
+/// 判斷定時複查掃到的新稿是否為節次結束後才出現在舊稿單裡的未播草稿。
+/// `window_end_unix` 為該節次結束時間的 Unix 秒數；缺少時間欄位時回傳 `None`（不誤擋）。
+pub fn recheck_skip_reason(story: &NsmlStory, window_end_unix: i64) -> Option<RecheckSkip> {
+    let cutoff = window_end_unix + RECHECK_POST_END_GRACE_SECS;
+    if let Ok(create_unix) = story.raw("create-date").trim().parse::<i64>() {
+        if create_unix > cutoff {
+            return Some(RecheckSkip::CreatedAfterEnd { create_unix });
+        }
+    }
+    if story.page_number().trim().is_empty() {
+        if let Ok(modify_unix) = story.raw("modify-date").trim().parse::<i64>() {
+            if modify_unix > cutoff {
+                return Some(RecheckSkip::UnpagedModifiedAfterEnd { modify_unix });
+            }
+        }
+    }
+    None
+}

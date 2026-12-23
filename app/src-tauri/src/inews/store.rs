@@ -117,6 +117,22 @@ pub(super) fn day_order(day_start: &str, nominal: u32) -> i64 {
     (i64::from(nominal) - day_offset(day_start).num_seconds()).rem_euclid(86_400)
 }
 
+/// 同播出日內 `w` 的結束時間對應的 Unix 秒數（以 `day_start` 對齊，跨午夜不會錯日）。
+pub(super) fn window_end_unix(
+    now: chrono::NaiveDateTime,
+    day_start: &str,
+    w: &inews::Window,
+) -> i64 {
+    let offset = day_offset(day_start);
+    let bdate = broadcast_date(now, day_start);
+    let nominal_local = bdate.and_time(chrono::NaiveTime::MIN)
+        + offset
+        + chrono::Duration::seconds(day_order(day_start, w.slot.nominal));
+    let end_local =
+        nominal_local + chrono::Duration::seconds(w.end() - i64::from(w.slot.nominal));
+    end_local.and_utc().timestamp() - 8 * 3600
+}
+
 /// 一節屬於哪個播出日：取離 `now` 最近的開始時間，再扣掉播出日分界（0100 算前一天）。
 pub fn show_broadcast_date(
     now: chrono::NaiveDateTime,

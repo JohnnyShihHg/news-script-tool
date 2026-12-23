@@ -18,7 +18,7 @@ pub use sync::{taipei_seconds_of_day, InewsState};
 pub use types::{Credentials, FetchMode, InewsMeta, SavedSession};
 
 #[cfg(test)]
-use store::show_broadcast_date;
+use store::{show_broadcast_date, window_end_unix};
 #[cfg(test)]
 use types::{FetchResult, SearchRow, SearchShow, ShowSnapshot};
 

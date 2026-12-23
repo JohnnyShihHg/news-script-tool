@@ -1,4 +1,4 @@
-//! 主視窗尺寸記憶與開機自動啟動（HKCU Run）。
+//! 主視窗尺寸記憶、關閉連動附屬視窗與開機自動啟動（HKCU Run）。
 
 use crate::storage::{atomic_write, log_decision, state_file};
 use crate::{cutter, lock_or_recover, require_main_window};
@@ -112,6 +112,34 @@ pub(crate) fn apply_initial_window(app: &tauri::App) {
     }
 }
 
+/// 視窗關閉時要一併關閉的附屬視窗標籤：只有 `"main"` 關閉時才連帶關閉其餘視窗（如 `"collab"`）。
+pub(crate) fn secondary_windows_to_close<'a>(
+    closing_label: &str,
+    open_labels: impl IntoIterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    if closing_label != "main" {
+        return Vec::new();
+    }
+    open_labels.into_iter().filter(|&l| l != "main").collect()
+}
+
+fn close_secondary_windows(closing_label: &str, app: &tauri::AppHandle) {
+    let windows = app.webview_windows();
+    let targets: Vec<String> =
+        secondary_windows_to_close(closing_label, windows.keys().map(String::as_str))
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    for label in targets {
+        if let Some(w) = windows.get(&label) {
+            // 用 destroy() 繞過協作頁無條件 beforeunload 攔截，且在事件回呼內非同步派送不死鎖。
+            if let Err(e) = w.destroy() {
+                log_window_error(&format!("關閉附屬視窗 {label}"), e);
+            }
+        }
+    }
+}
+
 pub(crate) fn on_main_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     if window.label() != "main" {
         return;
@@ -130,6 +158,10 @@ pub(crate) fn on_main_window_event(window: &tauri::Window, event: &tauri::Window
                     log_window_error("記住視窗大小", e);
                 }
             }
+            close_secondary_windows(window.label(), window.app_handle());
+        }
+        tauri::WindowEvent::Destroyed => {
+            close_secondary_windows(window.label(), window.app_handle());
         }
         _ => {}
     }

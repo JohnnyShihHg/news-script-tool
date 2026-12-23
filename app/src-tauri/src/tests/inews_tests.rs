@@ -932,3 +932,135 @@ fn sim_the_recheck_ignores_re_saved_stories_and_non_story_rows() {
     let meta = r.meta.recheck.as_ref().expect("recheck meta");
     assert!(meta.aired_slugs.contains(&"1100|A模擬稿1100".to_string()), "{:?}", meta.aired_slugs);
 }
+
+#[test]
+fn window_end_unix_aligns_daytime_and_cross_midnight_shows() {
+    use news_script_core::inews::{Slot, StartSource, Window};
+    let slot = |show: &str, nominal: u32, start: i64| Slot {
+        show: show.into(),
+        nominal,
+        start,
+        source: StartSource::HardTime,
+        off_air: false,
+    };
+    let unix_of = |d: u32, h: u32, m: u32| at(d, h, m).and_utc().timestamp() - 8 * 3600;
+
+    // 日間：10/27 14:01 複查 1100（11:40 結束）→ 10/27 11:40:00+08:00。
+    let w1100 = Window {
+        slot: slot("1100", 11 * 3600, 10 * 3600 + 55 * 60),
+        next: Some(slot("1200", 12 * 3600, 11 * 3600 + 40 * 60)),
+    };
+    assert_eq!(window_end_unix(at(27, 14, 1), "02:00", &w1100), unix_of(27, 11, 40));
+
+    // 跨午夜（02:00 分界，10/28 01:30 仍屬 10/27 播出日）：
+    // 2300（23:55 結束）→ 10/27 23:55；2400（00:55 結束）→ 10/28 00:55。
+    let w2300 = Window {
+        slot: slot("2300", 23 * 3600, 22 * 3600 + 55 * 60),
+        next: Some(slot("2400", 0, -5 * 60)),
+    };
+    assert_eq!(window_end_unix(at(28, 1, 30), "02:00", &w2300), unix_of(27, 23, 55));
+
+    let w2400 = Window {
+        slot: slot("2400", 0, -5 * 60),
+        next: Some(slot("0100", 3600, 55 * 60)),
+    };
+    assert_eq!(window_end_unix(at(28, 1, 30), "02:00", &w2400), unix_of(28, 0, 55));
+}
+
+#[test]
+fn sim_recheck_skips_post_end_drafts_and_keeps_genuine_missed_story() {
+    // 重現 12/21：1100 播完並補掃後，編輯在舊 1100 稿單插了事後新建／無序號改寫的草稿；
+    // 複查應擋下這兩種草稿並記 `[複查略過]`，同時仍補寫真正漏抓的已播出稿。
+    let server = sim_server(&["1100", "1200"]);
+    let q1100 = "51新聞台.SHOWS.1100.ONAIR";
+    server.set_queue(q1100, &sim_rows("1100", 39300, &["A", "B", "C"]));
+    server.set_queue(Q1200, &sim_rows("1200", 42900, &["A", "B"]));
+    let mut c = cfg(server.port);
+    c.slot_spans.clear();
+    let mut st = InewsState::default();
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    st.fetch(&c, &pw, hm(11, 0), auto(true)).unwrap();
+    st.fetch(&c, &pw, hm(11, 1), auto(false)).unwrap();
+    st.fetch(&c, &pw, hm(11, 56), auto(false)).unwrap();
+    st.fetch(&c, &pw, hm(11, 57), auto(false)).unwrap();
+    let r = st.fetch(&c, &pw, hm(12, 6), auto(false)).unwrap();
+    assert_eq!(r.meta.closed_show.as_deref(), Some("1100"));
+
+    // 1100 的結束時間對齊目前播出日的 11:55:00（1200 硬時間 42900s），避免凌晨跑測試錯日。
+    let bdate = broadcast_date(taipei_now(), &c.broadcast_day_start);
+    let end_1100_unix = (bdate.and_time(chrono::NaiveTime::MIN)
+        + chrono::Duration::seconds(42900))
+    .and_utc()
+    .timestamp()
+        - 8 * 3600;
+    let dated = |page: &str, title: &str, style: &str, create: i64, modify: i64| {
+        format!(
+            "<nsml><fields><string id=\"page-number\">{page}</string><string id=\"title\">{title}</string>\
+             <string id=\"v-style\">{style}</string><duration id=\"total-time\">25</duration>\
+             <string id=\"cume-time\"></string><date id=\"create-date\">{create}</date>\
+             <date id=\"modify-date\">{modify}</date></fields><body><p>{title}的合成內文。</p></body></nsml>"
+        )
+    };
+
+    let mut rows = sim_rows("1100", 39300, &["A", "B", "C"]);
+    // 1) 1100 結束後 2 小時才新建的無頁碼草稿（對應 12/21 事件）。
+    rows.push((
+        "1100DR01:000000A1:00000001".into(),
+        "草稿1".into(),
+        dated("", "合成新建草稿14", "sl", end_1100_unix + 7200, end_1100_unix + 8400),
+    ));
+    // 2) 舊稿被借進 1100、無序號且在節次結束後才修改。
+    rows.push((
+        "1100DR02:000000A2:00000001".into(),
+        "草稿2".into(),
+        dated("", "合成借稿草稿14", "sl", end_1100_unix - 5400, end_1100_unix + 3600),
+    ));
+    // 3) 真正播前建立、有序號的漏抓已播出稿。
+    rows.push((
+        "1100OK01:000000A3:00000001".into(),
+        "真稿".into(),
+        dated("*05", "合成漏抓真稿1100", "SOT", end_1100_unix - 3600, end_1100_unix - 600),
+    ));
+    server.set_queue(q1100, &rows);
+
+    // pass 0（12:27）：只把真稿放進候選，兩則草稿連 Hold::Confirm 都不該進。
+    let r = st.fetch(&c, &pw, hm(12, 27), auto(false)).unwrap();
+    let rechecks: Vec<&str> = r
+        .meta
+        .stories
+        .iter()
+        .filter(|s| s.recheck)
+        .map(|s| s.file_name.as_str())
+        .collect();
+    assert_eq!(rechecks, ["合成漏抓真稿1100.txt"]);
+
+    // pass 1（12:28）：只寫真稿，兩則草稿各記一筆 `[複查略過]`。
+    let r = st.fetch(&c, &pw, hm(12, 28), auto(false)).unwrap();
+    let rechecks: Vec<&str> = r
+        .meta
+        .stories
+        .iter()
+        .filter(|s| s.recheck)
+        .map(|s| s.file_name.as_str())
+        .collect();
+    assert_eq!(rechecks, ["合成漏抓真稿1100.txt"]);
+    assert!(
+        r.extra_logs.iter().any(|l| l.contains("[複查略過] 1100 合成新建草稿14：撰稿時間")),
+        "{:?}",
+        r.extra_logs
+    );
+    assert!(
+        r.extra_logs.iter().any(|l| l.contains("[複查略過] 1100 合成借稿草稿14：無序號且修改時間")),
+        "{:?}",
+        r.extra_logs
+    );
+    assert!(
+        r.extra_logs
+            .iter()
+            .any(|l| l == "[複查] 1100：補掃後才出現的已播出稿 1 則（合成漏抓真稿1100），寫在文件最下面"),
+        "{:?}",
+        r.extra_logs
+    );
+}

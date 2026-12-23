@@ -253,7 +253,9 @@ mod collab_script_cases {
 mod window_size_tests {
     use crate::collab_bridge::percent_decode;
     use crate::inews_cmds::parse_broadcast_day_start_secs;
-    use crate::window_ops::{auto_window_size, initial_window_size, parse_window_preset};
+    use crate::window_ops::{
+        auto_window_size, initial_window_size, parse_window_preset, secondary_windows_to_close,
+    };
 
     #[test]
     fn the_default_window_is_one_preset_smaller_than_the_screen() {
@@ -280,6 +282,20 @@ mod window_size_tests {
         assert_eq!(parse_window_preset("auto", (1920, 1080)), Ok(Some((1280, 720))));
         assert!(parse_window_preset("1000x500", (1920, 1080)).is_err());
         assert!(parse_window_preset("big", (1920, 1080)).is_err());
+    }
+
+    #[test]
+    fn closing_main_window_closes_collab_but_closing_collab_keeps_main() {
+        assert_eq!(
+            secondary_windows_to_close("main", ["main", "collab"]),
+            vec!["collab"]
+        );
+        assert_eq!(
+            secondary_windows_to_close("main", ["main", "collab", "preview"]),
+            vec!["collab", "preview"]
+        );
+        assert!(secondary_windows_to_close("main", ["main"]).is_empty());
+        assert!(secondary_windows_to_close("collab", ["main", "collab"]).is_empty());
     }
 
     #[test]
