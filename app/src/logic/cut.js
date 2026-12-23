@@ -526,20 +526,144 @@
     return `${sec < 0 ? "-" : ""}${p(Math.floor(whole / 3600))}:${p(Math.floor(whole / 60) % 60)}:${p(whole % 60)}:${p(ff)}`;
   }
 
-  function cutKey(edit, key, shift, points) {
+  const CUT_SHUTTLE_SPEEDS = [1, 2, 4, 8, 16];
+  const CUT_SLOW_RATE = 0.25;
+  const CUT_SHUTTLE_HOLD_MS = 220;
+  const CUT_REVERSE_MAX_WALL_DT = 0.1;
+
+  /** 將按鍵（含中文輸入法下的 e.code）正規化為剪輯頁快捷鍵。 */
+  function cutNormalizeKey(key, code) {
+    if (typeof key === "string") {
+      const low = key.toLowerCase();
+      if (low === "j" || low === "k" || low === "l" || low === "i" || low === "o") return low;
+    }
+    if (code === "KeyJ") return "j";
+    if (code === "KeyK") return "k";
+    if (code === "KeyL") return "l";
+    if (code === "KeyI") return "i";
+    if (code === "KeyO") return "o";
+    return key;
+  }
+
+  function cutShuttleInitial() {
+    return { rate: 0, mode: "idle" };
+  }
+
+  /**
+   * 業界標準 J-K-L 預覽播放狀態機（最高 16x，不影響輸出影片速度）：
+   * - fwd（L）：暫停／倒轉／慢動作時 → +1x；已正向播放時依 1→2→4→8→16 次方加速。
+   * - rev（J）：暫停／正向／慢動作時 → -1x；已倒轉播放時依 -1→-2→-4→-8→-16 次方加速。
+   * - stop（K）：無論快轉或倒轉，立即暫停（rate = 0）。
+   * - slow_fwd / slow_rev（按住 K 再按住 L / J）：±0.25x 極慢速預覽。
+   * - toggle（空白鍵／播放鍵）：播著就停，停著就正常 +1x。
+   */
+  function cutShuttleNext(state, cmd) {
+    const cur = state && Number.isFinite(state.rate) ? state : cutShuttleInitial();
+    if (cmd === "stop") return { rate: 0, mode: "idle" };
+    if (cmd === "toggle") {
+      return cur.rate !== 0 ? { rate: 0, mode: "idle" } : { rate: 1, mode: "shuttle" };
+    }
+    if (cmd === "slow_fwd") return { rate: CUT_SLOW_RATE, mode: "slow" };
+    if (cmd === "slow_rev") return { rate: -CUT_SLOW_RATE, mode: "slow" };
+    if (cmd === "fwd") {
+      if (cur.mode !== "shuttle" || !(cur.rate > 0)) return { rate: 1, mode: "shuttle" };
+      const next = CUT_SHUTTLE_SPEEDS.find((s) => s > cur.rate) ?? CUT_SHUTTLE_SPEEDS[CUT_SHUTTLE_SPEEDS.length - 1];
+      return { rate: next, mode: "shuttle" };
+    }
+    if (cmd === "rev") {
+      if (cur.mode !== "shuttle" || !(cur.rate < 0)) return { rate: -1, mode: "shuttle" };
+      const abs = Math.abs(cur.rate);
+      const next = CUT_SHUTTLE_SPEEDS.find((s) => s > abs) ?? CUT_SHUTTLE_SPEEDS[CUT_SHUTTLE_SPEEDS.length - 1];
+      return { rate: -next, mode: "shuttle" };
+    }
+    return { rate: cur.rate, mode: cur.mode || "idle" };
+  }
+
+  /** Chromium 音訊重採樣在 0.5x～4x 外會靜音或拖慢解碼；超過 4x、慢動作與倒轉一律靜音保流暢。 */
+  function cutShuttleShouldMute(rate) {
+    if (!Number.isFinite(rate) || rate === 0) return false;
+    return rate < 0 || rate < 0.5 || rate > 4;
+  }
+
+  /** 走帶列倍速徽章狀態。 */
+  function cutShuttleBadge(state, { buffering = false } = {}) {
+    const rate = state && Number.isFinite(state.rate) ? state.rate : 0;
+    if (!rate) return { visible: false, text: "", kind: "idle", buffering: false };
+    const abs = Math.abs(rate);
+    const label = abs < 1 ? `${rate > 0 ? "+" : "-"}${abs}x` : `${rate}x`;
+    const kind = state.mode === "slow" ? "slow" : rate < 0 ? "rev" : rate > 1 ? "fwd" : "play";
+    return {
+      visible: true,
+      text: buffering ? `${label} …` : label,
+      kind,
+      buffering: Boolean(buffering),
+    };
+  }
+
+  /**
+   * 倒轉播放單步計算（seek 完成後依真實經過時間推進，含載入卡頓上限夾制與次格餘數累積）：
+   * - 正常解碼時維持真實倍速（-0.25x／-1x／-2x／-4x／-8x／-16x），無時間漂移。
+   * - 遇到載入／硬碟 I/O 停頓時，elapsedSec 夾在 maxWallDt（預設 100ms），避免乘上高倍速暴衝跳格。
+   * - 未滿 1 格時不發無效 seek，把不足 1 格的餘數存進 carrySec 給下一次累加。
+   */
+  function cutReverseStep({
+    currentTime,
+    minTime = 0,
+    rate,
+    elapsedSec,
+    carrySec = 0,
+    frameDur = CUT_FRAME,
+    maxWallDt = CUT_REVERSE_MAX_WALL_DT,
+  } = {}) {
+    if (!(rate < 0) || !Number.isFinite(currentTime) || !Number.isFinite(minTime) || !(frameDur > 0)) {
+      return { targetTime: currentTime, carrySec: 0, shouldSeek: false, reachedStart: false };
+    }
+    if (currentTime <= minTime + frameDur * 0.1) {
+      return { targetTime: minTime, carrySec: 0, shouldSeek: false, reachedStart: true };
+    }
+    const dt = Number.isFinite(elapsedSec) ? Math.min(Math.max(elapsedSec, 0), maxWallDt) : 0;
+    const totalDelta = (Number.isFinite(carrySec) ? carrySec : 0) + dt * rate;
+    const stepFrames = Math.trunc(Math.abs(totalDelta) / frameDur);
+    if (stepFrames < 1) {
+      return { targetTime: currentTime, carrySec: totalDelta, shouldSeek: false, reachedStart: false };
+    }
+    const movedSec = stepFrames * frameDur;
+    const nextCarry = totalDelta + movedSec;
+    const rawNext = currentTime - movedSec;
+    if (rawNext <= minTime + frameDur * 0.25) {
+      return { targetTime: minTime, carrySec: 0, shouldSeek: true, reachedStart: true };
+    }
+    return { targetTime: rawNext, carrySec: nextCarry, shouldSeek: true, reachedStart: false };
+  }
+
+  /** 成品模式（不切 ch04）單格微調目標時間與格號。 */
+  function cutProductStepTime(currentTime, duration, dir, frameDur = CUT_FRAME) {
+    if (!Number.isFinite(currentTime) || !Number.isFinite(duration) || !(duration > 0) || !(frameDur > 0)) return null;
+    const maxIdx = Math.max(0, Math.floor((duration - frameDur * 0.25) / frameDur));
+    const curIdx = Math.min(Math.max(Math.floor((currentTime + frameDur * 0.1) / frameDur), 0), maxIdx);
+    const nextIdx = Math.min(Math.max(curIdx + (dir < 0 ? -1 : 1), 0), maxIdx);
+    const time = nextIdx === 0 ? 0 : Math.min((nextIdx + 0.5) * frameDur, Math.max(duration - 0.001, 0));
+    return { index: nextIdx, time };
+  }
+
+  function cutKey(edit, key, shift, points, code) {
+    const k = cutNormalizeKey(key, code);
     const step = shift ? 30 : 1;
-    if (key === "ArrowUp") return { edit: cutJump(edit, points, -1), action: "" };
-    if (key === "ArrowDown") return { edit: cutJump(edit, points, 1), action: "" };
-    if (key === "ArrowLeft" || key === "ArrowRight") {
-      const d = key === "ArrowLeft" ? -step : step;
+    if (k === "ArrowUp") return { edit: cutJump(edit, points, -1), action: "" };
+    if (k === "ArrowDown") return { edit: cutJump(edit, points, 1), action: "" };
+    if (k === "ArrowLeft" || k === "ArrowRight") {
+      const d = k === "ArrowLeft" ? -step : step;
       if (edit.sel === "in") return { edit: cutSetHead(cutSetEdge(edit, "in", edit.inF + d), edit.inF + d), action: "" };
       if (edit.sel === "out") return { edit: cutSetHead(cutSetEdge(edit, "out", edit.outF + d), edit.outF + d), action: "" };
       return { edit: cutSetHead(edit, edit.head + d), action: "" };
     }
-    if (key === "i" || key === "I") return { edit: cutSetEdge(edit, "in", edit.head), action: "" };
-    if (key === "o" || key === "O") return { edit: cutSetEdge(edit, "out", edit.head), action: "" };
-    if (key === " ") return { edit, action: "play" };
-    if (key === "Escape") return { edit: { ...edit, sel: "" }, action: "" };
+    if (k === "i") return { edit: cutSetEdge(edit, "in", edit.head), action: "" };
+    if (k === "o") return { edit: cutSetEdge(edit, "out", edit.head), action: "" };
+    if (k === "j") return { edit, action: "shuttle_rev" };
+    if (k === "k") return { edit, action: "shuttle_stop" };
+    if (k === "l") return { edit, action: "shuttle_fwd" };
+    if (k === " ") return { edit, action: "play" };
+    if (k === "Escape") return { edit: { ...edit, sel: "" }, action: "" };
     return { edit, action: null };
   }
 
@@ -866,6 +990,17 @@
     cutOuterShots,
     cutJump,
     cutTimecode,
+    CUT_SHUTTLE_SPEEDS,
+    CUT_SLOW_RATE,
+    CUT_SHUTTLE_HOLD_MS,
+    CUT_REVERSE_MAX_WALL_DT,
+    cutNormalizeKey,
+    cutShuttleInitial,
+    cutShuttleNext,
+    cutShuttleShouldMute,
+    cutShuttleBadge,
+    cutReverseStep,
+    cutProductStepTime,
     cutKey,
     cutFrameAt,
     cutEdgeFrameAt,

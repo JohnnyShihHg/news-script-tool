@@ -58,6 +58,7 @@
     if (cutTimer) clearTimeout(cutTimer);
     cutTimer = null;
     if (!visible) {
+      App.cutStopShuttle?.({ confirmFrame: false });
       const v = el("cutVideo");
       if (v) v.pause();
       return;
@@ -326,6 +327,7 @@
     const sig = rec ? JSON.stringify([S.cutSelected, rec, review || null]) : "";
     if (sig === cutShownSig) return;
     cutShownSig = sig;
+    App.cutStopShuttle?.({ confirmFrame: false });
     if (!rec) {
       box.innerHTML = `<div class="empty-state">左邊點一則來看成品。</div>`;
       return;
@@ -344,7 +346,7 @@
     const editor = S.cutEdit
       ? `<div class="cut-editor">
           <div class="cut-monitor">
-            <video id="cutVideo" class="cut-video" preload="metadata"></video>
+            <video id="cutVideo" class="cut-video" preload="auto"></video>
             <span class="cut-monitor-src" id="cutMonitorSrc"></span>
           </div>
           <div class="cut-transport">
@@ -352,7 +354,12 @@
               <button id="cutShowProductBtn">成品</button>
               <button id="cutShowPreviewBtn">ch04</button>
             </div>
-            <button id="cutPlayBtn" class="cut-play" title="播放／暫停（空白鍵）">▶</button>
+            <div class="cut-shuttle-btns">
+              <button id="cutRevBtn" class="cut-play" title="倒轉／連按加速倒轉至 16x（J；按住 K＋J 逐格／慢動作）">◀◀</button>
+              <button id="cutPlayBtn" class="cut-play" title="播放／暫停（空白鍵／K）">▶</button>
+              <button id="cutFwdBtn" class="cut-play" title="前進／連按快轉至 16x（L；按住 K＋L 逐格／慢動作）">▶▶</button>
+            </div>
+            <span class="cut-speed hidden" id="cutSpeedBadge"></span>
             <span class="cut-tc" id="cutTc">--:--:--:--</span>
             <span class="cut-io" id="cutIo"></span>
             <span class="cut-frame-note" id="cutFrameNote"></span>
@@ -372,7 +379,7 @@
             </div>
             <div class="cut-tl-head" id="cutTlHead"><span></span></div>
           </div>
-          <div class="cut-hint">↑↓ 跳頭尾／外側切點　← → 一格　Shift＋← → 一秒　I／O 設起訖　空白 播放　滾輪 左右移　Ctrl＋滾輪 縮放／擴大範圍</div>
+          <div class="cut-hint">J／K／L 倒轉／暫停／快轉（連按至 16x，按住 K＋J／L 慢動作微調）　↑↓ 跳切點　← → 一格　Shift＋← → 一秒　I／O 設起訖　空白 播放　滾輪 平移／Ctrl 縮放</div>
         </div>`
       : "";
     box.innerHTML = `

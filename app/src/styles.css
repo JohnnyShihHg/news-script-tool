@@ -1224,17 +1224,40 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   cursor: pointer;
 }
 .cut-seg button.active { background: #3a3d44; color: #fff; }
+.cut-shuttle-btns { display: inline-flex; align-items: center; gap: 3px; flex: none; }
 .cut-play {
-  width: 30px;
+  min-width: 28px;
   height: 26px;
+  padding: 0 6px;
   border: 0;
   border-radius: var(--radius-md);
   background: #3a3d44;
   color: #fff;
-  font-size: 12px;
+  font-size: 11px;
+  letter-spacing: -1px;
   cursor: pointer;
 }
-.cut-play:hover { background: #4a4e57; }
+.cut-play:hover { background: #4a4e57; color: #fff; }
+.cut-play.active { background: var(--ed-clip); color: #fff; }
+.cut-speed {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: #32363d;
+  color: #e8eaed;
+}
+.cut-speed.hidden { display: none; }
+.cut-speed-fwd { background: var(--ed-clip); color: #e9fffc; }
+.cut-speed-rev { background: #b45309; color: #fff7ed; }
+.cut-speed-slow { background: #4b5563; color: var(--ed-trim); }
+.cut-speed.buffering { opacity: 0.72; }
 .cut-tc {
   font-family: Consolas, "Cascadia Mono", monospace;
   font-size: 17px;

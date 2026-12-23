@@ -13,7 +13,74 @@
     logDecision,
   } = App;
 
+  let cutShuttleSeq = 0;
+  let cutFollowSeq = 0;
+  let cutRevCleanup = null;
+  let cutKeyKDown = false;
+  let cutSlowHoldDir = 0;
+  let cutSlowHoldTimer = null;
+
+  function cutClearSlowHold() {
+    if (cutSlowHoldTimer) {
+      clearTimeout(cutSlowHoldTimer);
+      cutSlowHoldTimer = null;
+    }
+    cutSlowHoldDir = 0;
+  }
+
+  function cutCancelReverse() {
+    cutShuttleSeq += 1;
+    if (cutRevCleanup) {
+      cutRevCleanup();
+      cutRevCleanup = null;
+    }
+  }
+
+  function renderCutShuttleUi() {
+    const rate = S.cutShuttle?.rate || 0;
+    const playBtn = el("cutPlayBtn");
+    if (playBtn) {
+      playBtn.textContent = rate !== 0 ? "❚❚" : "▶";
+      playBtn.classList.toggle("active", rate === 1);
+    }
+    const revBtn = el("cutRevBtn");
+    if (revBtn) revBtn.classList.toggle("active", rate < 0);
+    const fwdBtn = el("cutFwdBtn");
+    if (fwdBtn) fwdBtn.classList.toggle("active", rate > 1 || (rate > 0 && S.cutShuttle.mode === "slow"));
+    const badge = el("cutSpeedBadge");
+    if (badge) {
+      const b = L.cutShuttleBadge(S.cutShuttle, { buffering: S.cutShuttleBuffering });
+      badge.className = `cut-speed cut-speed-${b.kind}${b.buffering ? " buffering" : ""}${b.visible ? "" : " hidden"}`;
+      badge.textContent = b.text;
+    }
+  }
+
+  function cutStopShuttle({ confirmFrame = true } = {}) {
+    cutCancelReverse();
+    cutFollowSeq += 1;
+    const wasRate = S.cutShuttle?.rate || 0;
+    S.cutShuttle = L.cutShuttleInitial();
+    S.cutShuttleBuffering = false;
+    S.cutStopAtOut = false;
+    const video = el("cutVideo");
+    if (video) {
+      if (!video.paused) video.pause();
+      video.playbackRate = 1;
+      video.muted = false;
+      if (confirmFrame && wasRate !== 0 && S.cutEdit && S.cutPlayer === "preview" && S.cutPv?.ready) {
+        const got = L.cutFrameOfMedia(S.cutPv.map, video.currentTime);
+        S.cutEdit = L.cutSetHead(S.cutEdit, got);
+        S.cutShownFrame = null;
+        cutSeekHead();
+      }
+    }
+    renderCutShuttleUi();
+  }
+
   function resetCutTimeline() {
+    cutClearSlowHold();
+    cutKeyKDown = false;
+    cutStopShuttle({ confirmFrame: false });
     clearTimeout(S.cutWidenMediaTimer);
     S.cutWidenMediaTimer = null;
     S.cutEdit = null;
@@ -28,6 +95,9 @@
   function syncCutEditForRecord(rec) {
     const editKey = `${S.cutSelected}|${rec.start}|${rec.end}`;
     if (editKey === S.cutEditKey) return;
+    cutClearSlowHold();
+    cutKeyKDown = false;
+    cutStopShuttle({ confirmFrame: false });
     clearTimeout(S.cutWidenMediaTimer);
     S.cutWidenMediaTimer = null;
     S.cutEditKey = editKey;
@@ -51,6 +121,7 @@
   function cutLoadMedia() {
     clearTimeout(S.cutWidenMediaTimer);
     S.cutWidenMediaTimer = null;
+    if (S.cutPlayer === "preview") cutStopShuttle({ confirmFrame: false });
     const edit = S.cutEdit;
     const day = L.cutDayKey(el("cutDate").value);
     const token = ++S.cutMediaSeq;
@@ -108,26 +179,65 @@
   }
 
   function cutWireTimeline(rec) {
+    cutStopShuttle({ confirmFrame: false });
     const video = el("cutVideo");
     S.cutPlayer = rec.output && !S.cutEdit?.rough ? "product" : "preview";
     if (rec.output) video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
     if (L.cutShouldReattachPreview({ player: S.cutPlayer, pv: S.cutPv, mediaSeq: S.cutMediaSeq })) cutUsePreview();
     video.addEventListener("timeupdate", () => {
-      if (S.cutPlayer !== "product" || !S.cutEdit || S.cutDrag) return;
-      S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.baseIn + Math.floor(video.currentTime / L.CUT_FRAME));
-      renderCutTimeline();
+      if (S.cutPlayer !== "product" || !S.cutEdit || S.cutDrag || S.cutShuttle.rate !== 0) return;
+      const prevZoom = S.cutEdit.zoom;
+      S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.baseIn + Math.max(0, Math.floor((video.currentTime + L.CUT_FRAME * 0.25) / L.CUT_FRAME)));
+      renderCutPlayhead(prevZoom);
     });
     video.addEventListener("play", () => {
-      el("cutPlayBtn").textContent = "❚❚";
+      if (!(S.cutShuttle.rate > 0)) {
+        S.cutShuttle = { rate: video.playbackRate || 1, mode: "shuttle" };
+      }
+      S.cutShuttleBuffering = false;
+      renderCutShuttleUi();
       cutFollowPlayback(video);
     });
     video.addEventListener("pause", () => {
-      S.cutStopAtOut = false;
-      el("cutPlayBtn").textContent = "▶";
+      if (S.cutShuttle.rate > 0) {
+        cutFollowSeq += 1;
+        S.cutShuttle = L.cutShuttleInitial();
+        S.cutShuttleBuffering = false;
+        S.cutStopAtOut = false;
+        video.playbackRate = 1;
+        video.muted = false;
+        renderCutShuttleUi();
+      }
     });
-    const toggle = () => (video.paused ? cutPlay(video) : video.pause());
+    video.addEventListener("ended", () => {
+      cutStopShuttle({ confirmFrame: false });
+    });
+    video.addEventListener("waiting", () => {
+      if (S.cutShuttle.rate > 0) {
+        S.cutShuttleBuffering = true;
+        renderCutShuttleUi();
+      }
+    });
+    video.addEventListener("playing", () => {
+      if (S.cutShuttleBuffering) {
+        S.cutShuttleBuffering = false;
+        renderCutShuttleUi();
+      }
+    });
+    const toggle = () => cutShuttleCommand("toggle");
     video.addEventListener("click", toggle);
-    el("cutPlayBtn").addEventListener("click", toggle);
+    el("cutPlayBtn").addEventListener("click", () => {
+      toggle();
+      el("cutTl")?.focus({ preventScroll: true });
+    });
+    el("cutRevBtn")?.addEventListener("click", () => {
+      cutShuttleCommand("rev");
+      el("cutTl")?.focus({ preventScroll: true });
+    });
+    el("cutFwdBtn")?.addEventListener("click", () => {
+      cutShuttleCommand("fwd");
+      el("cutTl")?.focus({ preventScroll: true });
+    });
     el("cutShowProductBtn").addEventListener("click", () => cutUseProduct(rec));
     el("cutShowPreviewBtn").addEventListener("click", () => {
       if (L.cutShouldRetryPreview({ pv: S.cutPv, edit: S.cutEdit })) {
@@ -155,6 +265,7 @@
         el("cutActionNote").textContent = "⚠ 時間格式看不懂，請輸入 13:22:16";
         return;
       }
+      cutStopShuttle({ confirmFrame: false });
       el("cutActionNote").textContent = "";
       S.cutEdit = L.cutEditMoveTo(S.cutEdit, t);
       S.cutPlayer = "preview";
@@ -172,7 +283,7 @@
     el("cutIo").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-cut-jump]");
       if (!btn || !S.cutEdit) return;
-      S.cutStopAtOut = false;
+      cutStopShuttle({ confirmFrame: false });
       const target = btn.dataset.cutJump === "in" ? S.cutEdit.inF : S.cutEdit.outF;
       S.cutEdit = L.cutSetHead(S.cutEdit, target);
       cutShowHead();
@@ -260,12 +371,240 @@
     renderCutTimeline();
   }
 
-  function cutPlay(video) {
-    S.cutStopAtOut = L.cutShouldStopAtOut(S.cutEdit, S.cutPlayer);
-    video.play().catch((err) => {
-      S.cutStopAtOut = false;
-      el("cutActionNote").textContent = `⚠ 播不了：${err}`;
-    });
+  function cutApplyShuttle(nextState) {
+    const video = el("cutVideo");
+    if (!video || !S.cutEdit) {
+      cutStopShuttle({ confirmFrame: false });
+      return;
+    }
+    if (!nextState || !nextState.rate) {
+      cutStopShuttle({ confirmFrame: true });
+      return;
+    }
+    if (S.cutPlayer === "preview" && !S.cutPv?.ready) {
+      cutStopShuttle({ confirmFrame: false });
+      return;
+    }
+    if (S.cutPlayer === "product" && !video.src) {
+      cutStopShuttle({ confirmFrame: false });
+      return;
+    }
+
+    if (nextState.rate > 0) {
+      cutCancelReverse();
+      if (S.cutPlayer === "preview" && S.cutPv?.map && S.cutEdit.head >= S.cutPv.map.offset + S.cutPv.map.frames - 1) {
+        cutStopShuttle({ confirmFrame: false });
+        return;
+      }
+      const wasForward = !video.paused && S.cutShuttle.rate > 0;
+      if (!wasForward) {
+        S.cutStopAtOut = L.cutShouldStopAtOut(S.cutEdit, S.cutPlayer);
+      }
+      S.cutShuttle = nextState;
+      S.cutShuttleBuffering = video.readyState < 3;
+      video.playbackRate = nextState.rate;
+      video.muted = L.cutShuttleShouldMute(nextState.rate);
+      renderCutShuttleUi();
+      if (video.paused) {
+        const playSeq = ++cutShuttleSeq;
+        video.play().catch((err) => {
+          // 快速 L → K 或 L → J 切方向時，前一次 play() 會以 AbortError 中斷，屬正常取消。
+          if (err?.name === "AbortError" || playSeq !== cutShuttleSeq || !(S.cutShuttle.rate > 0)) return;
+          cutStopShuttle({ confirmFrame: false });
+          const note = el("cutActionNote");
+          if (note) note.textContent = `⚠ 播不了：${err}`;
+        });
+      } else {
+        cutFollowPlayback(video);
+      }
+      return;
+    }
+
+    // 倒轉播放（Chromium 不支援負數 playbackRate，採 seek-gated + stall-clamped 單調時鐘驅動）
+    const minTime = S.cutPlayer === "preview" && S.cutPv?.map ? (L.cutSeekTime(S.cutPv.map, S.cutPv.map.offset) ?? 0) : 0;
+    if (video.readyState >= 1 && video.currentTime <= minTime + L.CUT_FRAME * 0.1) {
+      cutStopShuttle({ confirmFrame: false });
+      return;
+    }
+    cutFollowSeq += 1;
+    S.cutShuttle = nextState;
+    S.cutStopAtOut = false;
+    video.muted = true;
+    video.playbackRate = 1;
+    if (!video.paused) video.pause();
+    renderCutShuttleUi();
+    if (!cutRevCleanup) cutStartReverseLoop(video);
+  }
+
+  function cutShuttleCommand(cmd) {
+    const next = L.cutShuttleNext(S.cutShuttle, cmd);
+    cutApplyShuttle(next);
+  }
+
+  function cutStartReverseLoop(video) {
+    cutCancelReverse();
+    const seq = ++cutShuttleSeq;
+    let rafId = 0;
+    let seekTimer = 0;
+    let seeking = false;
+    let seekedFn = null;
+    let lastWall = performance.now();
+    let carrySec = 0;
+
+    const cleanup = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (seekTimer) clearTimeout(seekTimer);
+      if (seekedFn) video.removeEventListener("seeked", seekedFn);
+      rafId = 0;
+      seekTimer = 0;
+      seekedFn = null;
+      seeking = false;
+    };
+    cutRevCleanup = cleanup;
+
+    const bounds = () => {
+      if (S.cutPlayer === "preview" && S.cutPv?.map) {
+        const map = S.cutPv.map;
+        const minT = L.cutSeekTime(map, map.offset);
+        return { minTime: minT === null ? 0 : minT, map };
+      }
+      return { minTime: 0, map: null };
+    };
+
+    const syncHeadFromVideo = (t, map) => {
+      if (!S.cutEdit) return;
+      const prevZoom = S.cutEdit.zoom;
+      if (map) {
+        const got = L.cutFrameOfMedia(map, t);
+        S.cutEdit = L.cutSetHead(S.cutEdit, got);
+        S.cutShownFrame = { want: S.cutEdit.head, got: S.cutEdit.head };
+      } else {
+        const got = S.cutEdit.baseIn + Math.max(0, Math.floor((t + L.CUT_FRAME * 0.25) / L.CUT_FRAME));
+        S.cutEdit = L.cutSetHead(S.cutEdit, got);
+      }
+      renderCutPlayhead(prevZoom);
+    };
+
+    const schedule = () => {
+      if (seq !== cutShuttleSeq || !(S.cutShuttle.rate < 0)) return;
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const tick = (now) => {
+      rafId = 0;
+      if (seq !== cutShuttleSeq || !(S.cutShuttle.rate < 0) || !S.cutEdit) return;
+      if (seeking) return;
+      if (S.cutDrag) {
+        lastWall = now;
+        carrySec = 0;
+        schedule();
+        return;
+      }
+      if (video.readyState < 2) {
+        if (!S.cutShuttleBuffering) {
+          S.cutShuttleBuffering = true;
+          renderCutShuttleUi();
+        }
+        lastWall = now;
+        schedule();
+        return;
+      }
+      if (S.cutShuttleBuffering) {
+        S.cutShuttleBuffering = false;
+        renderCutShuttleUi();
+      }
+      const elapsedSec = (now - lastWall) / 1000;
+      lastWall = now;
+      const { minTime, map } = bounds();
+      const curTime = map ? (L.cutSeekTime(map, S.cutEdit.head) ?? video.currentTime) : video.currentTime;
+      const step = L.cutReverseStep({
+        currentTime: curTime,
+        minTime,
+        rate: S.cutShuttle.rate,
+        elapsedSec,
+        carrySec,
+      });
+      carrySec = step.carrySec;
+      if (!step.shouldSeek) {
+        if (step.reachedStart) {
+          cutStopShuttle({ confirmFrame: true });
+          return;
+        }
+        schedule();
+        return;
+      }
+      let targetTime = step.targetTime;
+      if (map) {
+        const targetF = Math.min(Math.max(L.cutFrameOfMedia(map, targetTime), map.offset), map.offset + map.frames - 1);
+        const snapped = L.cutSeekTime(map, targetF);
+        if (snapped !== null) targetTime = snapped;
+      }
+      if (Math.abs(video.currentTime - targetTime) < 1e-4) {
+        syncHeadFromVideo(targetTime, map);
+        if (step.reachedStart) {
+          cutStopShuttle({ confirmFrame: true });
+          return;
+        }
+        schedule();
+        return;
+      }
+      seeking = true;
+      const finishSeek = () => {
+        if (seekTimer) {
+          clearTimeout(seekTimer);
+          seekTimer = 0;
+        }
+        if (seekedFn) {
+          video.removeEventListener("seeked", seekedFn);
+          seekedFn = null;
+        }
+        seeking = false;
+        if (seq !== cutShuttleSeq || !(S.cutShuttle.rate < 0)) return;
+        if (S.cutShuttleBuffering) {
+          S.cutShuttleBuffering = false;
+          renderCutShuttleUi();
+        }
+        syncHeadFromVideo(video.currentTime, map);
+        if (step.reachedStart) {
+          cutStopShuttle({ confirmFrame: true });
+          return;
+        }
+        schedule();
+      };
+      seekedFn = finishSeek;
+      video.addEventListener("seeked", finishSeek, { once: true });
+      seekTimer = setTimeout(() => {
+        seekTimer = 0;
+        if (seq !== cutShuttleSeq || !seeking) return;
+        if (video.seeking) {
+          S.cutShuttleBuffering = true;
+          renderCutShuttleUi();
+        } else {
+          finishSeek();
+        }
+      }, 350);
+      video.currentTime = targetTime;
+    };
+
+    schedule();
+  }
+
+  /** 按住 K 點按 J／L 時逐格微調（維持目前成品／ch04 來源，不強制切換）。 */
+  function cutStepSingleFrame(dir) {
+    cutStopShuttle({ confirmFrame: false });
+    const video = el("cutVideo");
+    if (!S.cutEdit || !video) return;
+    if (S.cutPlayer === "preview") {
+      S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.head + (dir < 0 ? -1 : 1));
+      cutSeekHead();
+      renderCutTimeline();
+      return;
+    }
+    const step = L.cutProductStepTime(video.currentTime, video.duration, dir);
+    if (!step) return;
+    video.currentTime = step.time;
+    S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.baseIn + step.index);
+    renderCutTimeline();
   }
 
   function cutJumpPoints() {
@@ -274,10 +613,15 @@
 
   function cutSyncDragPlayback(kind) {
     const video = el("cutVideo");
-    const playing = !!(video && !video.paused);
+    const playing = S.cutShuttle.rate !== 0 || !!(video && !video.paused);
     const st = L.cutDragPlaybackState(kind, S.cutEdit, { player: S.cutPlayer, playing });
-    if (st.pause && playing) video.pause();
-    S.cutStopAtOut = st.stopAtOut;
+    if (st.pause && playing) {
+      cutStopShuttle({ confirmFrame: false });
+    } else if (S.cutShuttle.rate > 0) {
+      S.cutStopAtOut = st.stopAtOut;
+    } else {
+      S.cutStopAtOut = false;
+    }
   }
 
   function cutDragTo(x) {
@@ -303,7 +647,7 @@
   function cutUseProduct(rec) {
     const video = el("cutVideo");
     if (!video || !rec.output) return;
-    S.cutStopAtOut = false;
+    cutStopShuttle({ confirmFrame: false });
     S.cutPlayer = "product";
     delete video.dataset.src;
     video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
@@ -311,7 +655,7 @@
   }
 
   function cutUsePreview() {
-    S.cutStopAtOut = false;
+    cutStopShuttle({ confirmFrame: false });
     S.cutPlayer = "preview";
     const video = el("cutVideo");
     if (!video || !S.cutPv?.url) {
@@ -371,6 +715,33 @@
       node.style.left = node.dataset.left;
       if (node.dataset.width) node.style.width = node.dataset.width;
     }
+  }
+
+  /** 播放中僅更新播放頭、時間碼與狀態字（若 zoom 捲動則退回完整 renderCutTimeline）。 */
+  function renderCutPlayhead(prevZoom) {
+    const edit = S.cutEdit;
+    if (!edit || !el("cutTl")) return;
+    const win = edit.zoom;
+    if (prevZoom && (prevZoom.a !== win.a || prevZoom.b !== win.b)) {
+      renderCutTimeline();
+      return;
+    }
+    const pos = (f) => L.cutPos(f, win) * 100;
+    const headEl = el("cutTlHead");
+    if (headEl) {
+      const headVisible = edit.head >= win.a && edit.head <= win.b;
+      headEl.classList.toggle("hidden", !headVisible);
+      if (headVisible) {
+        const hL = pos(edit.head);
+        const hR = Math.min(pos(edit.head + 1), 100);
+        headEl.style.left = `${hL.toFixed(4)}%`;
+        headEl.style.width = `${Math.max(hR - hL, 0).toFixed(4)}%`;
+      }
+    }
+    const tc = el("cutTc");
+    if (tc) tc.textContent = L.cutTimecode(L.cutTimeOf(edit, edit.head));
+    const note = el("cutFrameNote");
+    if (note) note.textContent = L.cutFrameNote({ player: S.cutPlayer, pv: S.cutPv, shownFrame: S.cutShownFrame });
   }
 
   function renderCutTimeline() {
@@ -454,13 +825,19 @@
     const inT = L.cutTimeOf(edit, edit.inF);
     el("cutTlLabel").textContent = `${S.cutSelected}　${(frames * L.CUT_FRAME).toFixed(2)}s`;
     el("cutTc").textContent = L.cutTimecode(L.cutTimeOf(edit, edit.head));
-    el("cutIo").classList.toggle("cut-edited", edited);
-    el("cutIo").innerHTML = `
+    const ioEl = el("cutIo");
+    const ioSig = `${edit.inF}|${edit.outF}|${edit.origin}|${edited ? 1 : 0}`;
+    if (ioEl.dataset.sig !== ioSig) {
+      ioEl.dataset.sig = ioSig;
+      ioEl.classList.toggle("cut-edited", edited);
+      ioEl.innerHTML = `
       <button type="button" class="cut-io-jump" data-cut-jump="in" title="跳到起點（第 1 格）"><small>IN</small>${L.cutTimecode(inT)}</button>
       <button type="button" class="cut-io-jump" data-cut-jump="out" title="跳到終點（最後 1 格）"><small>OUT</small>${L.cutTimecode(L.cutTimeOf(edit, edit.outF))}</button>
       <span><small>DUR</small>${(frames * L.CUT_FRAME).toFixed(2)}s · ${frames}f</span>
       ${edited ? `<span class="cut-io-flag">已改，按「重新輸出影片」才生效</span>` : ""}`;
+    }
     el("cutMonitorSrc").textContent = S.cutPlayer === "preview" ? "ch04 預覽" : "成品";
+    renderCutShuttleUi();
 
     const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now());
     const busy = req.kind === "waiting" || req.kind === "stale";
@@ -545,55 +922,123 @@
   }
 
   function cutFollowPlayback(video) {
-    if (S.cutPlayer !== "preview" || typeof video.requestVideoFrameCallback !== "function") return;
-    const step = (_now, meta) => {
-      if (S.cutPlayer !== "preview" || video.paused || !S.cutEdit || !S.cutPv?.map) return;
-      if (S.cutDrag || video.seeking) {
-        video.requestVideoFrameCallback(step);
-        return;
+    const seq = ++cutFollowSeq;
+    const update = (mediaTime) => {
+      if (seq !== cutFollowSeq || video.paused || !S.cutEdit || !(S.cutShuttle.rate > 0)) return false;
+      if (S.cutDrag || video.seeking) return true;
+      const prevZoom = S.cutEdit.zoom;
+      if (S.cutPlayer === "preview") {
+        if (!S.cutPv?.map) return false;
+        const got = L.cutFrameOfMedia(S.cutPv.map, mediaTime);
+        if (L.cutHitOutStop(S.cutEdit, got, S.cutStopAtOut)) {
+          cutStopShuttle({ confirmFrame: false });
+          S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.outF);
+          S.cutShownFrame = null;
+          cutSeekHead();
+          renderCutTimeline();
+          return false;
+        }
+        S.cutEdit = L.cutSetHead(S.cutEdit, got);
+        S.cutShownFrame = { want: S.cutEdit.head, got: S.cutEdit.head };
+        renderCutPlayhead(prevZoom);
+        return true;
       }
-      const got = L.cutFrameOfMedia(S.cutPv.map, meta.mediaTime);
-      if (L.cutHitOutStop(S.cutEdit, got, S.cutStopAtOut)) {
-        S.cutStopAtOut = false;
-        video.pause();
-        S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.outF);
-        S.cutShownFrame = null;
-        cutSeekHead();
-        renderCutTimeline();
-        return;
+      if (S.cutPlayer === "product") {
+        const got = S.cutEdit.baseIn + Math.max(0, Math.floor((mediaTime + L.CUT_FRAME * 0.25) / L.CUT_FRAME));
+        S.cutEdit = L.cutSetHead(S.cutEdit, got);
+        renderCutPlayhead(prevZoom);
+        return true;
       }
-      S.cutEdit = L.cutSetHead(S.cutEdit, got);
-      S.cutShownFrame = { want: S.cutEdit.head, got: S.cutEdit.head };
-      renderCutTimeline();
-      video.requestVideoFrameCallback(step);
+      return false;
     };
-    video.requestVideoFrameCallback(step);
+
+    if (typeof video.requestVideoFrameCallback === "function") {
+      const step = (_now, meta) => {
+        if (update(meta.mediaTime)) video.requestVideoFrameCallback(step);
+      };
+      video.requestVideoFrameCallback(step);
+    } else {
+      const step = () => {
+        if (update(video.currentTime)) requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    }
   }
 
   function initCutTimeline() {
+    const releaseSlowKeys = () => {
+      cutKeyKDown = false;
+      cutClearSlowHold();
+      if (S.cutShuttle?.mode === "slow") cutStopShuttle({ confirmFrame: true });
+    };
+    window.addEventListener("blur", releaseSlowKeys);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) releaseSlowKeys();
+    });
+
     document.addEventListener("keydown", (e) => {
       if (S.viewMode !== "cut" || !S.cutEdit || e.ctrlKey || e.altKey || e.metaKey) return;
       if (App.modalShown()) return;
       const a = document.activeElement;
       if (a && (a.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName))) return;
-      const r = L.cutKey(S.cutEdit, e.key, e.shiftKey, cutJumpPoints());
+      const r = L.cutKey(S.cutEdit, e.key, e.shiftKey, cutJumpPoints(), e.code);
       if (r.action === null) return;
       e.preventDefault();
       if (r.action === "play") {
-        const video = el("cutVideo");
-        if (video) {
-          if (video.paused) cutPlay(video);
-          else video.pause();
+        if (e.repeat) return;
+        cutClearSlowHold();
+        cutShuttleCommand("toggle");
+        return;
+      }
+      if (r.action === "shuttle_stop") {
+        cutKeyKDown = true;
+        cutClearSlowHold();
+        if (!e.repeat) cutShuttleCommand("stop");
+        return;
+      }
+      if (r.action === "shuttle_rev" || r.action === "shuttle_fwd") {
+        if (e.repeat) return;
+        const dir = r.action === "shuttle_rev" ? -1 : 1;
+        if (cutKeyKDown) {
+          cutClearSlowHold();
+          cutStepSingleFrame(dir);
+          cutSlowHoldDir = dir;
+          cutSlowHoldTimer = setTimeout(() => {
+            cutSlowHoldTimer = null;
+            if (!cutKeyKDown || cutSlowHoldDir !== dir || S.viewMode !== "cut" || !S.cutEdit) return;
+            cutShuttleCommand(dir < 0 ? "slow_rev" : "slow_fwd");
+          }, L.CUT_SHUTTLE_HOLD_MS);
+          return;
         }
+        cutShuttleCommand(dir < 0 ? "rev" : "fwd");
         return;
       }
       const moved = r.edit.head !== S.cutEdit.head;
       S.cutEdit = r.edit;
       if (moved) {
-        cutSyncDragPlayback("head");
+        if (S.cutShuttle.rate < 0 || S.cutShuttle.rate > 1 || S.cutShuttle.mode === "slow") {
+          cutStopShuttle({ confirmFrame: false });
+        } else {
+          cutSyncDragPlayback("head");
+        }
         cutShowHead();
       } else {
         renderCutTimeline();
+      }
+    });
+
+    document.addEventListener("keyup", (e) => {
+      const k = L.cutNormalizeKey(e.key, e.code);
+      if (k === "k") {
+        cutKeyKDown = false;
+        cutClearSlowHold();
+        if (S.cutShuttle?.mode === "slow") cutStopShuttle({ confirmFrame: true });
+      } else if (k === "j" && (cutSlowHoldDir === -1 || (S.cutShuttle?.mode === "slow" && S.cutShuttle.rate < 0))) {
+        cutClearSlowHold();
+        if (S.cutShuttle?.mode === "slow") cutStopShuttle({ confirmFrame: true });
+      } else if (k === "l" && (cutSlowHoldDir === 1 || (S.cutShuttle?.mode === "slow" && S.cutShuttle.rate > 0))) {
+        cutClearSlowHold();
+        if (S.cutShuttle?.mode === "slow") cutStopShuttle({ confirmFrame: true });
       }
     });
   }
@@ -602,6 +1047,7 @@
     resetCutTimeline,
     syncCutEditForRecord,
     cutWireTimeline,
+    cutStopShuttle,
     renderCutTimeline,
     renderCutRequestNote,
     cutLeaveOk,

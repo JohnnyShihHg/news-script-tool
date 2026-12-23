@@ -87,6 +87,8 @@
     cutDrag: null,
     cutStopAtOut: false,
     cutWidenMediaTimer: null,
+    cutShuttle: { rate: 0, mode: "idle" },
+    cutShuttleBuffering: false,
   });
 
   const el = (id) => document.getElementById(id);

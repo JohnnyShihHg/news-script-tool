@@ -3809,6 +3809,142 @@ test("cutDragPlaybackState：拖 IN／OUT 邊線主動暫停；播著拖播放�
   });
 });
 
+test("cutKey 與 cutNormalizeKey：支援 J／K／L 快捷鍵與中文輸入法下的 e.code 對應", () => {
+  const e = L.cutEditFor({ start: 36000, end: 36010 });
+  assert.equal(L.cutKey(e, "j", false).action, "shuttle_rev");
+  assert.equal(L.cutKey(e, "J", false).action, "shuttle_rev");
+  assert.equal(L.cutKey(e, "k", false).action, "shuttle_stop");
+  assert.equal(L.cutKey(e, "K", false).action, "shuttle_stop");
+  assert.equal(L.cutKey(e, "l", false).action, "shuttle_fwd");
+  assert.equal(L.cutKey(e, "L", false).action, "shuttle_fwd");
+  // 中文輸入法（注音）啟用時瀏覽器送 e.key="Process" 或注音符號，靠 e.code 仍能觸發
+  assert.equal(L.cutKey(e, "Process", false, [], "KeyJ").action, "shuttle_rev");
+  assert.equal(L.cutKey(e, "Process", false, [], "KeyK").action, "shuttle_stop");
+  assert.equal(L.cutKey(e, "Process", false, [], "KeyL").action, "shuttle_fwd");
+  assert.equal(L.cutKey(L.cutSetHead(e, 10), "Process", false, [], "KeyI").edit.inF, 10);
+  assert.equal(L.cutKey(L.cutSetHead(e, 200), "Process", false, [], "KeyO").edit.outF, 200);
+  assert.equal(L.cutKey(e, "x", false, [], "KeyX").action, null);
+});
+
+test("cutShuttleNext／cutShuttleShouldMute／cutShuttleBadge：J-K-L 2 的次方加速至 16x、K 暫停與慢動作微調", () => {
+  let st = L.cutShuttleInitial();
+  assert.deepEqual(st, { rate: 0, mode: "idle" });
+  assert.equal(L.cutShuttleBadge(st).visible, false);
+
+  // L 連按：1x → 2x → 4x → 8x → 16x，最高鎖定 16x
+  const fwdSeq = [];
+  for (let i = 0; i < 6; i++) {
+    st = L.cutShuttleNext(st, "fwd");
+    fwdSeq.push(st.rate);
+  }
+  assert.deepEqual(fwdSeq, [1, 2, 4, 8, 16, 16]);
+  assert.deepEqual(L.cutShuttleBadge(st), { visible: true, text: "16x", kind: "fwd", buffering: false });
+  assert.deepEqual(L.cutShuttleBadge(st, { buffering: true }), { visible: true, text: "16x …", kind: "fwd", buffering: true });
+
+  // 快轉中按 J → 立即切為 -1x，再連按 -2x → -4x → -8x → -16x（最高鎖定 -16x）
+  const revSeq = [];
+  for (let i = 0; i < 6; i++) {
+    st = L.cutShuttleNext(st, "rev");
+    revSeq.push(st.rate);
+  }
+  assert.deepEqual(revSeq, [-1, -2, -4, -8, -16, -16]);
+  assert.deepEqual(L.cutShuttleBadge(st), { visible: true, text: "-16x", kind: "rev", buffering: false });
+
+  // 倒轉中按 L → 立即切為 +1x；按 K → 無論快轉或倒轉立即停
+  assert.deepEqual(L.cutShuttleNext(st, "fwd"), { rate: 1, mode: "shuttle" });
+  assert.deepEqual(L.cutShuttleNext(st, "stop"), { rate: 0, mode: "idle" });
+
+  // K+J / K+L 慢動作微調（±0.25x）與從慢動作切回正常 J/L
+  const slowFwd = L.cutShuttleNext(L.cutShuttleInitial(), "slow_fwd");
+  const slowRev = L.cutShuttleNext(L.cutShuttleInitial(), "slow_rev");
+  assert.deepEqual(slowFwd, { rate: 0.25, mode: "slow" });
+  assert.deepEqual(slowRev, { rate: -0.25, mode: "slow" });
+  assert.deepEqual(L.cutShuttleBadge(slowFwd), { visible: true, text: "+0.25x", kind: "slow", buffering: false });
+  assert.deepEqual(L.cutShuttleBadge(slowRev), { visible: true, text: "-0.25x", kind: "slow", buffering: false });
+  assert.deepEqual(L.cutShuttleNext(slowFwd, "fwd"), { rate: 1, mode: "shuttle" });
+  assert.deepEqual(L.cutShuttleNext(slowRev, "rev"), { rate: -1, mode: "shuttle" });
+
+  // 空白鍵 toggle：任何播放狀態（含倒轉／慢動作）都直接暫停；暫停按一下回 +1x
+  assert.deepEqual(L.cutShuttleNext({ rate: -4, mode: "shuttle" }, "toggle"), { rate: 0, mode: "idle" });
+  assert.deepEqual(L.cutShuttleNext(slowRev, "toggle"), { rate: 0, mode: "idle" });
+  assert.deepEqual(L.cutShuttleNext({ rate: 0, mode: "idle" }, "toggle"), { rate: 1, mode: "shuttle" });
+
+  // 音訊靜音規則：1x／2x／4x 保有聲音；8x／16x／慢動作／倒轉靜音避免解碼卡頓
+  for (const r of [0, 1, 2, 4]) assert.equal(L.cutShuttleShouldMute(r), false, `rate=${r}`);
+  for (const r of [0.25, 8, 16, -0.25, -1, -2, -4, -8, -16]) assert.equal(L.cutShuttleShouldMute(r), true, `rate=${r}`);
+});
+
+test("cutReverseStep：正常倒轉精準維持倍速不漂移，載入卡頓時夾制單步防止暴衝跳格", () => {
+  const F = L.CUT_FRAME;
+
+  // -0.25x 慢動作：60Hz 每次 16.67ms 累積，滿 1 格（~133.5ms）才發 1 次 seek，不重複也不掉格
+  let cur = 10.0;
+  let carry = 0;
+  let seeks = 0;
+  for (let i = 0; i < 60; i++) {
+    const s = L.cutReverseStep({ currentTime: cur, minTime: 0, rate: -0.25, elapsedSec: 1 / 60, carrySec: carry });
+    carry = s.carrySec;
+    if (s.shouldSeek) {
+      seeks += 1;
+      assert.ok(Math.abs(cur - s.targetTime - F) < 1e-6, "慢動作每次只退剛好 1 格");
+      cur = s.targetTime;
+    }
+  }
+  assert.equal(seeks, 7, "1 秒內 -0.25x 約退 7 格（29.97 * 0.25 = 7.49 格）");
+  assert.ok(Math.abs(10.0 - cur - 7 * F) < 1e-6);
+
+  // -1x～-16x 正常解碼（單步 30ms）：1 秒實時推進接近精準倍速
+  for (const mult of [1, 2, 4, 8, 16]) {
+    let t = 100.0;
+    let c = 0;
+    const dt = 0.03;
+    const steps = 33; // 0.99 秒
+    for (let i = 0; i < steps; i++) {
+      const s = L.cutReverseStep({ currentTime: t, minTime: 0, rate: -mult, elapsedSec: dt, carrySec: c });
+      c = s.carrySec;
+      if (s.shouldSeek) t = s.targetTime;
+    }
+    const moved = 100.0 - t;
+    const expected = steps * dt * mult;
+    assert.ok(Math.abs(moved - expected) <= F + 1e-6, `-${mult}x 應退 ~${expected.toFixed(2)}s，實際 ${moved.toFixed(2)}s`);
+  }
+
+  // 載入／I/O 卡頓保護：單次停頓 800ms 在 -16x 下被夾在 CUT_REVERSE_MAX_WALL_DT (100ms)，不會一次暴衝 12.8 秒
+  const stalled = L.cutReverseStep({ currentTime: 50.0, minTime: 0, rate: -16, elapsedSec: 0.8, carrySec: 0 });
+  assert.equal(stalled.shouldSeek, true);
+  const jumped = 50.0 - stalled.targetTime;
+  assert.ok(jumped <= L.CUT_REVERSE_MAX_WALL_DT * 16 + 1e-6, `卡頓單步最多退 1.6s，實際 ${jumped.toFixed(3)}s`);
+  assert.ok(jumped >= 1.5, `仍正常前進約 1.6s，實際 ${jumped.toFixed(3)}s`);
+
+  // 碰到片頭邊界：接近 minTime 時對齊 minTime 並標記 reachedStart；已在片頭則不發 seek 直接停止
+  const nearStart = L.cutReverseStep({ currentTime: 0.05, minTime: 0, rate: -4, elapsedSec: 0.04, carrySec: 0 });
+  assert.deepEqual(nearStart, { targetTime: 0, carrySec: 0, shouldSeek: true, reachedStart: true });
+  const atStart = L.cutReverseStep({ currentTime: 0.001, minTime: 0, rate: -1, elapsedSec: 0.04, carrySec: 0 });
+  assert.deepEqual(atStart, { targetTime: 0, carrySec: 0, shouldSeek: false, reachedStart: true });
+
+  // 非負速或無效值：安全不動作
+  assert.equal(L.cutReverseStep({ currentTime: 10, minTime: 0, rate: 2, elapsedSec: 0.03 }).shouldSeek, false);
+  assert.equal(L.cutReverseStep({ currentTime: NaN, minTime: 0, rate: -1, elapsedSec: 0.03 }).shouldSeek, false);
+});
+
+test("cutProductStepTime：成品模式逐格微調與頭尾夾制", () => {
+  const F = L.CUT_FRAME;
+  const s1 = L.cutProductStepTime(0, 10, 1);
+  assert.equal(s1.index, 1);
+  assert.ok(Math.abs(s1.time - 1.5 * F) < 1e-6);
+
+  const back0 = L.cutProductStepTime(1.5 * F, 10, -1);
+  assert.deepEqual(back0, { index: 0, time: 0 });
+
+  const clamp0 = L.cutProductStepTime(0, 10, -1);
+  assert.deepEqual(clamp0, { index: 0, time: 0 });
+
+  const clampEnd = L.cutProductStepTime(10, 10, 1);
+  assert.ok(clampEnd.time < 10 && clampEnd.time > 9.9);
+  assert.equal(L.cutProductStepTime(0, 0, 1), null);
+});
+
+
 
 
 
