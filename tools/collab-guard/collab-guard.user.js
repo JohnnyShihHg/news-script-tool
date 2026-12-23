@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.1.2
+// @version      2.1.3
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -124,6 +124,8 @@
   };
   // 測試頁用：在載入腳本前設定 window.__collabGuardTestConfig 就能把秒數調短。
   if (window.__collabGuardTestConfig) Object.assign(CONFIG, window.__collabGuardTestConfig);
+  const ALLOW_UNTRUSTED_KEYS_FOR_TEST = Boolean(window.__collabGuardTestConfig?.allowUntrustedKeyboard);
+  const ALERT_TYPING_ACTIVE_MS = 3_000; // 紅框只認「當下正在該頁面鍵盤輸入」（3 秒內有實際編輯按鍵或中文組字中）
   // App 的協作視窗在載入腳本前設定（1.4.0）。
   if (window.__collabGuardConfig) Object.assign(CONFIG, window.__collabGuardConfig);
 
@@ -182,7 +184,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.1.2", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "2.1.3", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -234,8 +236,12 @@
     lastError: "",
     lastUserScrollAt: 0,
     lastUserInputAt: 0,
+    lastKeyboardEditAt: 0,
     lastPointerAt: 0,
     composing: false,
+    composingInEditor: false,
+    receiveStalled: false,
+    stuck: false,
     guardedScrollTop: null,
     stuckSince: 0,
     lastHighlightAt: 0,
@@ -623,9 +629,40 @@
   document.body.appendChild(hud);
 
   const alertFrame = document.createElement("div");
+  alertFrame.id = "collabGuardAlertFrame";
   alertFrame.style.cssText =
     "position:fixed;inset:0;z-index:2147483646;pointer-events:none;border:4px solid #dc2626;display:none";
   document.body.appendChild(alertFrame);
+
+  const EDIT_CTRL_KEYS = new Set(["v", "x", "z", "y"]);
+  const EDIT_SPECIAL_KEYS = new Set(["Enter", "Backspace", "Delete", "Process", "Dead", "Spacebar"]);
+  function isDocEditableTarget(node) {
+    const el = node instanceof Element ? node : node?.parentElement || document.activeElement;
+    if (!(el instanceof Element)) return false;
+    return Boolean(el.closest(".ql-editor") || el.id === "sideNoteInput" || el.closest("#sideNoteInput"));
+  }
+  function isKeyboardInputKey(e) {
+    if (!e || typeof e.key !== "string") return false;
+    if (e.altKey) return false;
+    if (e.ctrlKey || e.metaKey) return EDIT_CTRL_KEYS.has(e.key.toLowerCase());
+    if (e.isComposing || EDIT_SPECIAL_KEYS.has(e.key)) return true;
+    return e.key.length === 1;
+  }
+  function isTypingOnPageNow(now = Date.now()) {
+    if (document.hidden) return false;
+    if (!ALLOW_UNTRUSTED_KEYS_FOR_TEST && typeof document.hasFocus === "function" && !document.hasFocus()) {
+      return false;
+    }
+    if (state.composingInEditor) return true;
+    return state.lastKeyboardEditAt > 0 && now - state.lastKeyboardEditAt < ALERT_TYPING_ACTIVE_MS;
+  }
+  function syncAlertFrame() {
+    // 紅框預設不顯示；唯一例外是「收不到別人的內容、且當下正在該頁面編輯區進行鍵盤輸入」——
+    // 2.1.3 縮緊判定：只認前景聚焦頁面內的可信任編輯按鍵／中文組字，排除切視窗修飾鍵、
+    // 查詢快捷鍵、搜尋框與合成 input 事件，離開分頁或停手即熄滅。
+    const typingWhileStalled = state.receiveStalled && isTypingOnPageNow();
+    alertFrame.style.display = (state.stuck && CONFIG.showAlertFrame) || typingWhileStalled ? "block" : "none";
+  }
 
   const readPageStatus = findStatusText;
 
@@ -639,6 +676,8 @@
     const pageStatus = readPageStatus();
     const receiveStalled = checkReceiveStall(pageStatus);
     const stuck = receiveStalled || /待同步|正在載入共同文章|連線中|離線/.test(pageStatus);
+    state.receiveStalled = receiveStalled;
+    state.stuck = stuck;
     if (stuck) {
       if (!state.stuckSince) state.stuckSince = Date.now();
     } else {
@@ -652,10 +691,7 @@
     } else {
       state.pushStuckSince = 0;
     }
-    // 紅框預設不顯示；唯一例外是「收不到別人的內容、你卻正在打字」—— 這時打的字可能被
-    // 排到文件中間，要讓你知道（使用者 11/11 決定）。
-    const typingWhileStalled = receiveStalled && Date.now() - state.lastUserInputAt < 30_000;
-    alertFrame.style.display = (stuck && CONFIG.showAlertFrame) || typingWhileStalled ? "block" : "none";
+    syncAlertFrame();
     if (CONFIG.showHud) {
       hud.innerHTML =
         `<b>守門員</b>　${pageStatus || "（讀不到狀態）"}<br>` +
@@ -812,6 +848,10 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       if (!hiddenSince) hiddenSince = Date.now();
+      state.composing = false;
+      state.composingInEditor = false;
+      state.lastKeyboardEditAt = 0;
+      syncAlertFrame();
       return;
     }
     const awayMs = hiddenSince ? Date.now() - hiddenSince : 0;
@@ -1018,6 +1058,8 @@
     stale.since = 0;
     stale.gap = null;
     stale.gapConfirmed = false;
+    state.receiveStalled = false;
+    syncAlertFrame();
     logStaleEvent(wasCold ? "開頁補讀完成" : "背景補讀完成", { cursor: stale.cursor });
     // 「完成」只代表拿到了資料。等頁面套上去，量畫面有沒有變（1.7.0）。
     const before = backfill.shapeBefore;
@@ -1448,6 +1490,10 @@
     (e) => {
       state.lastPointerAt = Date.now();
       state.composing = false;
+      if (state.composingInEditor) {
+        state.composingInEditor = false;
+        syncAlertFrame();
+      }
       const onControl = e.target instanceof Element && e.target.closest(CONTROL_SELECTOR);
       if (onControl) allowProgrammaticScrollBriefly();
       else markUserScroll(); // 拖捲軸、點編輯區都算自己捲
@@ -1457,6 +1503,11 @@
   window.addEventListener(
     "keydown",
     (e) => {
+      const trusted = ALLOW_UNTRUSTED_KEYS_FOR_TEST || e.isTrusted;
+      if (trusted && isDocEditableTarget(e.target) && isKeyboardInputKey(e)) {
+        state.lastKeyboardEditAt = Date.now();
+        syncAlertFrame();
+      }
       if (SCROLL_INTENT_KEYS.includes(e.key)) {
         // 方向鍵、PageUp/Down、空白鍵是「我自己在捲」。這裡不能同時記成「正在打字」，
         // 否則打字豁免（400ms 內放行程式捲動）會把方向鍵捲動之後的跳動一起放過去。
@@ -1469,10 +1520,39 @@
     { capture: true },
   );
   window.addEventListener("input", () => { state.lastUserInputAt = Date.now(); }, { capture: true });
-  window.addEventListener("compositionstart", () => { state.composing = true; state.lastUserInputAt = Date.now(); }, { capture: true });
-  window.addEventListener("compositionupdate", () => { state.composing = true; state.lastUserInputAt = Date.now(); }, { capture: true });
-  window.addEventListener("compositionend", () => { state.composing = false; state.lastUserInputAt = Date.now(); }, { capture: true });
-  window.addEventListener("blur", () => { state.composing = false; });
+  window.addEventListener("compositionstart", (e) => {
+    state.composing = true;
+    state.lastUserInputAt = Date.now();
+    if ((ALLOW_UNTRUSTED_KEYS_FOR_TEST || e.isTrusted) && isDocEditableTarget(e.target)) {
+      state.composingInEditor = true;
+      state.lastKeyboardEditAt = Date.now();
+      syncAlertFrame();
+    }
+  }, { capture: true });
+  window.addEventListener("compositionupdate", (e) => {
+    state.composing = true;
+    state.lastUserInputAt = Date.now();
+    if ((ALLOW_UNTRUSTED_KEYS_FOR_TEST || e.isTrusted) && isDocEditableTarget(e.target)) {
+      state.composingInEditor = true;
+      state.lastKeyboardEditAt = Date.now();
+      syncAlertFrame();
+    }
+  }, { capture: true });
+  window.addEventListener("compositionend", (e) => {
+    state.composing = false;
+    state.composingInEditor = false;
+    state.lastUserInputAt = Date.now();
+    if ((ALLOW_UNTRUSTED_KEYS_FOR_TEST || e.isTrusted) && isDocEditableTarget(e.target)) {
+      state.lastKeyboardEditAt = Date.now();
+      syncAlertFrame();
+    }
+  }, { capture: true });
+  window.addEventListener("blur", () => {
+    state.composing = false;
+    state.composingInEditor = false;
+    state.lastKeyboardEditAt = 0;
+    syncAlertFrame();
+  });
 
   // 現在該不該擋：使用者剛剛自己捲過、而且不是正在打字（打字時跳到游標是正常行為）。
   function shouldBlockProgrammaticScroll(from, to) {

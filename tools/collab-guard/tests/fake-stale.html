@@ -22,11 +22,13 @@
      ?mode=reloadbypass 頁面有註冊 beforeunload（2.0.2）→ 手動觸發仍會攔截，但守門員主動重整時放行不跳彈窗
      ?mode=tabreturn 背景分頁停超過門檻後切回前景（1.9.0）→ 沒新更新也主動補讀一次
      ?mode=stalenopush 開頁補讀尚未完成時（1.9.0）→ 不主動觸發 pagehide 推送，避免舊快取污染伺服器
+     ?mode=alertguard 接收停擺時送合成 input／合成按鍵／修飾鍵／搜尋框打字（2.1.3）→ 紅框全程不亮
+     ?mode=alerttyping 接收停擺時（模擬可信任按鍵，2.1.3）→ 非編輯鍵／搜尋框／input 不亮、編輯區打字／組字即亮、blur 與停手逾時熄滅
      （cold、coldhidden、coldhang、stalenopush 以外的 mode 關掉開頁補讀，只測原本的偵測）
      加 &frame=1 測 showAlertFrame 打開。window.__reqs 是頁面發出的拉取網址。
      測試前在 console 清掉：localStorage.clear(); sessionStorage.clear(); window.name = "" -->
-<div id="bar"><span id="s">已同步</span></div>
-<div class="ql-editor"><p>測試</p></div>
+<div id="bar"><span id="s">已同步</span><input id="searchBox" type="text"></div>
+<div class="ql-editor" contenteditable="true"><p>測試</p></div>
 <script>
   const params = new URLSearchParams(location.search);
   const mode = params.get("mode") || "stale";
@@ -34,7 +36,9 @@
     staleSeconds: 4,
     staleMinUpdates: 3,
     backfillCooldownMinutes: 0.05,
-    backfillMaxPerHour: mode === "hard" || mode === "typing" ? 1 : 10,  // nochange 不設上限，看「補了沒用」本身會不會停
+    backfillMaxPerHour: mode === "alertguard" || mode === "alerttyping" ? 0 : mode === "hard" || mode === "typing" ? 1 : 10,  // nochange 不設上限，看「補了沒用」本身會不會停
+    staleReload: mode !== "alertguard" && mode !== "alerttyping",
+    allowUntrustedKeyboard: mode === "alerttyping",
     showAlertFrame: params.get("frame") === "1",
     coldBackfill: mode === "cold" || mode === "coldhidden" || mode === "coldhang" || mode === "stalenopush",
     backfillTimeoutSeconds: mode === "stalenopush" ? 30 : 2,
@@ -78,7 +82,7 @@
     }
     if (after === 0) {
       body = { updates: [{ cursor: serverCursor, update: "S".repeat(50_000) }], nextCursor: serverCursor, snapshotCursor: serverCursor, hasMore: false };
-    } else if (mode === "snapshotgap") {
+    } else if (mode === "snapshotgap" || mode === "alertguard" || mode === "alerttyping") {
       // 伺服器快照已到 150，本機還停在 100，且目前沒人打字（updates 是空的）。
       serverCursor = 150;
       body = { updates: [], nextCursor: 150, snapshotCursor: 150, hasMore: false };
@@ -145,6 +149,55 @@
   }
   if (mode === "typing") {
     setInterval(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" })), 2000);
+  }
+  const alertDiag = {};
+  if (mode === "alertguard") {
+    alertDiag.everShown = false;
+    setInterval(() => {
+      const f = document.getElementById("collabGuardAlertFrame");
+      if (f && f.style.display === "block") alertDiag.everShown = true;
+    }, 200);
+    setTimeout(() => {
+      const ed = document.querySelector(".ql-editor");
+      const box = document.getElementById("searchBox");
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Alt", altKey: true, bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Control", ctrlKey: true, bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true }));
+      box.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    }, 2500);
+  }
+  if (mode === "alerttyping") {
+    const frameShown = () => document.getElementById("collabGuardAlertFrame")?.style.display === "block";
+    setTimeout(() => {
+      const ed = document.querySelector(".ql-editor");
+      const box = document.getElementById("searchBox");
+      ed.dispatchEvent(new Event("input", { bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Alt", altKey: true, bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Control", ctrlKey: true, bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true, bubbles: true }));
+      box.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    }, 2500);
+    setTimeout(() => { alertDiag.phase1Hidden = !frameShown(); }, 3200);
+    setTimeout(() => {
+      document.querySelector(".ql-editor").dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    }, 3500);
+    setTimeout(() => { alertDiag.phase2Shown = frameShown(); }, 3700);
+    setTimeout(() => { window.dispatchEvent(new Event("blur")); }, 4000);
+    setTimeout(() => { alertDiag.phase3BlurHidden = !frameShown(); }, 4200);
+    setTimeout(() => {
+      document.querySelector(".ql-editor").dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    }, 4500);
+    setTimeout(() => { alertDiag.phase4ImeShown = frameShown(); }, 4700);
+    setTimeout(() => { alertDiag.phase4ImeStillShown = frameShown(); }, 8200);
+    setTimeout(() => {
+      document.querySelector(".ql-editor").dispatchEvent(new Event("compositionend", { bubbles: true }));
+    }, 8500);
+    setTimeout(() => { alertDiag.phase5TimeoutHidden = !frameShown(); }, 12500);
   }
 
   // 自動判定（AUDIT_REPORT #12）：載入後 JUDGE_MS 毫秒依上面每個 mode 的預期判 PASS/FAIL，
@@ -257,6 +310,18 @@
       stalenopush: () => [
         [g().coldBackfillDone === false, "開頁補讀還沒完成"],
         [window.__pagehides === 0, `開頁補讀未完成不觸發 pagehide 推送（實際 ${window.__pagehides}）`],
+      ],
+      alertguard: () => [
+        [events().includes("伺服器快照已超過本機進度"), "已進入接收停擺狀態"],
+        [alertDiag.everShown === false, "合成 input／不可信任按鍵／修飾鍵／搜尋框均不亮紅框"],
+      ],
+      alerttyping: () => [
+        [events().includes("伺服器快照已超過本機進度"), "已進入接收停擺狀態"],
+        [alertDiag.phase1Hidden === true, "非編輯鍵／Ctrl+C／搜尋框／合成 input 不亮紅框"],
+        [alertDiag.phase2Shown === true, "編輯區實際鍵盤輸入立即亮紅框"],
+        [alertDiag.phase3BlurHidden === true, "離開視窗（blur）後紅框立即熄滅"],
+        [alertDiag.phase4ImeShown === true && alertDiag.phase4ImeStillShown === true, "編輯區中文組字期間持續亮紅框"],
+        [alertDiag.phase5TimeoutHidden === true, "結束輸入超過 3 秒後紅框自動熄滅"],
       ],
     };
     const show = (text) => {
