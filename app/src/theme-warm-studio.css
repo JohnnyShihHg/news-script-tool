@@ -347,8 +347,9 @@
 }
 
 [data-theme="warm-studio"] .cut-editor .cut-video,
-[data-theme="warm-studio"] .cut-detail > .cut-video {
-  max-height: clamp(160px, calc(100vh - 445px), 600px);
+[data-theme="warm-studio"] .cut-detail > .cut-video,
+[data-theme="warm-studio"] .cut-novideo {
+  max-height: clamp(160px, calc(100vh - var(--top-h, 92px) - 415px), 58vh);
   object-fit: contain;
 }
 

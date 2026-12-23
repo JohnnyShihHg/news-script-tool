@@ -1064,8 +1064,14 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   min-height: 0;
   display: grid;
   grid-template-columns: clamp(300px, 26vw, 370px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 12px;
   padding: 12px 16px;
+}
+@media (min-width: 2200px) {
+  .cut-split {
+    grid-template-columns: clamp(370px, 18vw, 480px) minmax(0, 1fr);
+  }
 }
 .cut-list {
   min-height: 0;
@@ -1156,9 +1162,18 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 .cut-title { font-size: var(--fs-m); color: var(--text); line-height: 1.4; overflow-wrap: anywhere; }
 /* 四階段視覺進度條由獨立風格檔（theme-warm-studio.css）啟用，既有六套主題維持隱藏。 */
 .cut-stepper-card { display: none; }
-.cut-video { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: var(--radius-sm); display: block; }
+.cut-video {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: clamp(160px, calc(100vh - var(--top-h, 92px) - 430px), 58vh);
+  object-fit: contain;
+  background: #000;
+  border-radius: var(--radius-sm);
+  display: block;
+}
 .cut-novideo {
   aspect-ratio: 16 / 9;
+  max-height: clamp(160px, calc(100vh - var(--top-h, 92px) - 430px), 58vh);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1166,7 +1181,7 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   color: var(--muted);
   border-radius: var(--radius-sm);
 }
-.cut-actions { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
+.cut-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; }
 .cut-info { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px 14px; }
 .cut-kv { display: flex; flex-direction: column; min-width: 0; }
 .cut-kv small { color: var(--muted); font-size: var(--fs-s); }
