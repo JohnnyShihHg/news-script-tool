@@ -18,7 +18,7 @@ try:
 except ImportError:
     ort = None
 
-from .recording import DEFAULT_FFMPEG, FRAME, NO_WINDOW, Segment, open_range_args, segments_between
+from .recording import DEFAULT_FFMPEG, FRAME, NO_WINDOW, Segment, ffmpeg_timeout, open_range_args, segments_between
 
 SAMPLE_RATE = 16000
 WINDOW_SAMPLES = 512
@@ -89,7 +89,11 @@ def speech_segments(
                 "-vn", "-ar", str(SAMPLE_RATE), "-ac", "1",
                 "-f", "f32le", "-acodec", "pcm_f32le", "-",
             ]
-            proc = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
+            proc = subprocess.run(
+                cmd, capture_output=True,
+                timeout=ffmpeg_timeout(hi - actual_lo, minimum=60.0, factor=2.0, overhead=30.0, maximum=600.0),
+                creationflags=NO_WINDOW,
+            )
     except (OSError, subprocess.SubprocessError):
         return None
     if isinstance(proc.returncode, int) and proc.returncode != 0:

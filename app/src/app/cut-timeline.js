@@ -68,7 +68,7 @@
       video.playbackRate = 1;
       video.muted = false;
       if (confirmFrame && wasRate !== 0 && S.cutEdit && S.cutPlayer === "preview" && S.cutPv?.ready) {
-        const got = L.cutFrameOfMedia(S.cutPv.map, video.currentTime);
+        const got = L.cutFrameOfSeekTime(S.cutPv.map, video.currentTime);
         S.cutEdit = L.cutSetHead(S.cutEdit, got);
         S.cutShownFrame = null;
         cutSeekHead();
@@ -85,6 +85,7 @@
     S.cutWidenMediaTimer = null;
     S.cutEdit = null;
     S.cutEditKey = "";
+    S.cutSubmitted = null;
     S.cutMediaSeq += 1;
     S.cutPv = null;
     S.cutThumbs = null;
@@ -94,15 +95,24 @@
 
   function syncCutEditForRecord(rec) {
     const editKey = `${S.cutSelected}|${rec.start}|${rec.end}`;
-    if (editKey === S.cutEditKey) return;
+    if (L.cutShouldPreserveEdit({
+      edit: S.cutEdit,
+      editKey: S.cutEditKey,
+      slug: S.cutSelected,
+      nextKey: editKey,
+      submitted: S.cutSubmitted,
+    })) {
+      return;
+    }
     cutClearSlowHold();
     cutKeyKDown = false;
     cutStopShuttle({ confirmFrame: false });
     clearTimeout(S.cutWidenMediaTimer);
     S.cutWidenMediaTimer = null;
     S.cutEditKey = editKey;
+    S.cutSubmitted = null;
     S.cutEdit = L.cutEditForRecord(rec);
-    S.cutPlayer = rec.output ? "product" : "preview";
+    S.cutPlayer = rec.output && !S.cutEdit?.rough ? "product" : "preview";
     S.cutPv = null;
     S.cutThumbs = null;
     S.cutShownFrame = null;
@@ -181,8 +191,10 @@
   function cutWireTimeline(rec) {
     cutStopShuttle({ confirmFrame: false });
     const video = el("cutVideo");
-    S.cutPlayer = rec.output && !S.cutEdit?.rough ? "product" : "preview";
-    if (rec.output) video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+    if (!rec.output) S.cutPlayer = "preview";
+    if (S.cutPlayer === "product" && rec.output) {
+      video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+    }
     if (L.cutShouldReattachPreview({ player: S.cutPlayer, pv: S.cutPv, mediaSeq: S.cutMediaSeq })) cutUsePreview();
     video.addEventListener("timeupdate", () => {
       if (S.cutPlayer !== "product" || !S.cutEdit || S.cutDrag || S.cutShuttle.rate !== 0) return;
@@ -251,6 +263,7 @@
     el("cutRecutBtn").addEventListener("click", () => cutSubmitRecut());
     el("cutUndoBtn").addEventListener("click", () => {
       S.cutEdit = { ...S.cutEdit, inF: S.cutEdit.baseIn, outF: S.cutEdit.baseOut, sel: "" };
+      S.cutSubmitted = null;
       renderCutTimeline();
     });
     el("cutWidenBtn").addEventListener("click", () => {
@@ -475,7 +488,7 @@
       if (!S.cutEdit) return;
       const prevZoom = S.cutEdit.zoom;
       if (map) {
-        const got = L.cutFrameOfMedia(map, t);
+        const got = L.cutFrameOfSeekTime(map, t);
         S.cutEdit = L.cutSetHead(S.cutEdit, got);
         S.cutShownFrame = { want: S.cutEdit.head, got: S.cutEdit.head };
       } else {
@@ -535,7 +548,7 @@
       }
       let targetTime = step.targetTime;
       if (map) {
-        const targetF = Math.min(Math.max(L.cutFrameOfMedia(map, targetTime), map.offset), map.offset + map.frames - 1);
+        const targetF = L.cutFrameOfSeekTime(map, targetTime);
         const snapped = L.cutSeekTime(map, targetF);
         if (snapped !== null) targetTime = snapped;
       }
@@ -905,6 +918,7 @@
     const range = `${L.cutClockText(req.start)}–${L.cutClockText(req.end)}（${req.frames} 格）`;
     try {
       await invoke("cut_request", { day, slug, start: req.start, frames: req.frames });
+      S.cutSubmitted = { slug, start: req.start, frames: req.frames };
       await invoke("cut_save_review", { day, slug, verdict: "重剪" });
       logDecision(`[剪輯] 送出重剪：${slug}　${rec?.start_clock || "?"}–${rec?.end_clock || "?"} → ${range}`);
     } catch (err) {
@@ -917,19 +931,19 @@
   }
 
   function cutLeaveOk() {
-    if (!S.cutEdit || !L.cutEdited(S.cutEdit)) return true;
+    if (!S.cutEdit || !L.cutHasUnsubmittedEdit(S.cutEdit, S.cutSelected, S.cutSubmitted)) return true;
     return window.confirm(`「${S.cutSelected}」的起訖改了還沒按「重新輸出影片」，要放棄修改嗎？`);
   }
 
   function cutFollowPlayback(video) {
     const seq = ++cutFollowSeq;
-    const update = (mediaTime) => {
+    const update = (mediaTime, fromVideoFrame = true) => {
       if (seq !== cutFollowSeq || video.paused || !S.cutEdit || !(S.cutShuttle.rate > 0)) return false;
       if (S.cutDrag || video.seeking) return true;
       const prevZoom = S.cutEdit.zoom;
       if (S.cutPlayer === "preview") {
         if (!S.cutPv?.map) return false;
-        const got = L.cutFrameOfMedia(S.cutPv.map, mediaTime);
+        const got = fromVideoFrame ? L.cutFrameOfMedia(S.cutPv.map, mediaTime) : L.cutFrameOfSeekTime(S.cutPv.map, mediaTime);
         if (L.cutHitOutStop(S.cutEdit, got, S.cutStopAtOut)) {
           cutStopShuttle({ confirmFrame: false });
           S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.outF);
@@ -954,12 +968,12 @@
 
     if (typeof video.requestVideoFrameCallback === "function") {
       const step = (_now, meta) => {
-        if (update(meta.mediaTime)) video.requestVideoFrameCallback(step);
+        if (update(meta.mediaTime, true)) video.requestVideoFrameCallback(step);
       };
       video.requestVideoFrameCallback(step);
     } else {
       const step = () => {
-        if (update(video.currentTime)) requestAnimationFrame(step);
+        if (update(video.currentTime, false)) requestAnimationFrame(step);
       };
       requestAnimationFrame(step);
     }

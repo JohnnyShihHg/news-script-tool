@@ -47,7 +47,7 @@ def watch_status(root: Path) -> dict:
 def watch_since(prev: dict, started: datetime, watch_from: str, day0: date | None = None) -> str:
     """Start clock for watch: current show hour minus lookback (>= watch_from), or reuse crashed run's `since`."""
     day0 = day0 or started.date()
-    if prev.get("state") == "running" and prev.get("day") == day0.isoformat() and prev.get("since"):
+    if prev.get("state") in ("running", "crashed") and prev.get("day") == day0.isoformat() and prev.get("since"):
         return str(prev["since"])
     t = started.replace(minute=0, second=0, microsecond=0) - timedelta(minutes=WATCH_LOOKBACK_MINUTES)
     own = "00:00" if t < datetime.combine(day0, datetime.min.time()) else day_clock(t, day0)[:5]
@@ -75,11 +75,21 @@ def _other_watch_exists(status: dict) -> bool:
     """On the same PC check whether that PID is still alive (run_watch.cmd restarts within 10s before beat expires)."""
     if status.get("host") != os.environ.get("COMPUTERNAME", "") or os.name != "nt":
         return True
-    import ctypes
-    k = ctypes.windll.kernel32
-    h = k.OpenProcess(0x00100000, False, int(status.get("pid") or 0))   # SYNCHRONIZE
-    if not h:
+    pid = int(status.get("pid") or 0)
+    if pid <= 0:
         return False
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+    h = k.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
+    if not h:
+        return ctypes.get_last_error() == 5     # ERROR_ACCESS_DENIED: process exists under higher privilege
     try:
         return k.WaitForSingleObject(h, 0) == 0x102                    # WAIT_TIMEOUT = still running
     finally:
@@ -97,16 +107,19 @@ class _Status:
 
     def __init__(self, root: Path, base: dict):
         self.root, self.info, self._stop = root, dict(base), threading.Event()
+        self._lock = threading.Lock()
         self.write()
         self._t = threading.Thread(target=self._run, daemon=True)
         self._t.start()
 
     def write(self, **changes) -> None:
-        self.info.update(changes, beat=time.time())
-        try:
-            write_json(self.root / WATCH_STATUS, self.info, indent=None)
-        except OSError:
-            pass                         # page marks stopped after 60s; watch keeps running
+        with self._lock:
+            self.info.update(changes, beat=time.time())
+            snapshot = dict(self.info)
+            try:
+                write_json(self.root / WATCH_STATUS, snapshot, indent=None)
+            except OSError:
+                pass                         # page marks stopped after 60s; watch keeps running
 
     def _run(self) -> None:
         while not self._stop.wait(WATCH_BEAT_SECONDS):
@@ -114,6 +127,7 @@ class _Status:
 
     def close(self, **changes) -> None:
         self._stop.set()
+        self._t.join(timeout=5)
         self.write(**changes)
 
 
@@ -194,6 +208,8 @@ def watch() -> None:
         (root / "delivered" / "active.json").unlink()
     except OSError:
         pass
+    crashed = False
+    end_reason = ""
     try:
         while True:
             cfg = load_config(root)                # re-read every round for live parameter tuning
@@ -212,7 +228,14 @@ def watch() -> None:
                     cleanup(root, cfg["old_keep_days"], cfg["clip_keep_days"], log)
                 except OSError:
                     log(f"清理舊版失敗\n{traceback.format_exc()}")
-            for d in ((day0,) if cfg["watch_until"] else (sources.broadcast_day(now, day_start),)):
+            if not cfg["watch_until"]:
+                cur_day = sources.broadcast_day(now, day_start)
+                if cur_day != day0:
+                    day0 = cur_day
+                    since = cfg["watch_from"] or "00:00"
+                    previews.day0, previews.since = day0, since
+                    status.write(day=day0.isoformat(), since=since)
+            for d in (day0,):
                 try:
                     segs = day_segments(d, cfg["recording_root"])
                     done = (now - datetime.combine(d, datetime.min.time())).total_seconds()
@@ -243,9 +266,8 @@ def watch() -> None:
             if end and now >= end:
                 waiting = [r.slug for r in recs.values() if r.status == WAIT]
                 if not waiting or now >= end + timedelta(minutes=cfg["watch_grace_minutes"]):
-                    reason = f"同步模式結束（作業到 {cfg['watch_until']}）" + (f"，還在等待：{'、'.join(waiting)}" if waiting else "")
-                    log(reason)
-                    status.info["reason"] = reason
+                    end_reason = f"同步模式結束（作業到 {cfg['watch_until']}）" + (f"，還在等待：{'、'.join(waiting)}" if waiting else "")
+                    log(end_reason)
                     return
             wake_flag = root / "delivered" / ".wake"
             for _ in range(max(int(cfg["poll_seconds"]), 1)):
@@ -259,11 +281,12 @@ def watch() -> None:
                     break
                 time.sleep(1)
             if stop_flag.exists():
-                status.info["reason"] = "從剪輯頁停止"
+                end_reason = "從剪輯頁停止"
                 log("同步模式結束（從剪輯頁停止）")
                 return
     except BaseException as e:
-        status.info["reason"] = f"出錯停止：{e!r}"
+        crashed = True
+        end_reason = f"出錯停止：{e!r}"
         raise
     finally:
         previews.stop.set()
@@ -271,7 +294,11 @@ def watch() -> None:
             (root / "delivered" / "active.json").unlink()
         except OSError:
             pass
-        status.close(state="stopped", ended=f"{datetime.now():%Y-%m-%d %H:%M:%S}")
+        status.close(
+            state="crashed" if crashed else "stopped",
+            ended=f"{datetime.now():%Y-%m-%d %H:%M:%S}",
+            reason=end_reason,
+        )
         if stop_flag.exists():
             try:
                 stop_flag.unlink()

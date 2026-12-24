@@ -28,6 +28,7 @@ from .ocr import Ocr, RapidOcr, create_ocr
 from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, covering, ffprobe_keyframes, read_json_dict, write_json
 
 INDEX_VERSION = 9
+INDEX_DECODE_TIMEOUT = 300.0  # 10 分鐘檔平常 45–50 秒，忙時放寬到 5 分鐘
 KEYFRAME_SECONDS = 1.5015  # ch04 GOP: 45 frames at 29.97, but the encoder adds keyframes at some scene cuts
 _WEATHER_NOISE_RE = re.compile(
     r"\d+\D{0,2}/\D{0,2}\d+"
@@ -288,7 +289,7 @@ def index_segment(seg: Segment, cache: Path, ocr, ffmpeg: str = DEFAULT_FFMPEG, 
                      "-map", "[small]", "-fps_mode", "passthrough", "-q:v", "3", str(work / "s%05d.jpg"),
                      "-map", "[credit]", "-fps_mode", "passthrough", "-q:v", "2", str(work / "c%05d.jpg"),
                      "-map", "[top]", "-fps_mode", "passthrough", "-q:v", "2", str(work / "t%05d.jpg")],
-                    check=True, creationflags=NO_WINDOW)
+                    check=True, timeout=INDEX_DECODE_TIMEOUT, creationflags=NO_WINDOW)
             else:
                 subprocess.run(
                     [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-skip_frame", "nokey", "-i", str(seg.path),
@@ -299,7 +300,7 @@ def index_segment(seg: Segment, cache: Path, ocr, ffmpeg: str = DEFAULT_FFMPEG, 
                      "-map", "[credit]", "-fps_mode", "passthrough", "-q:v", "2", str(work / "c%05d.jpg"),
                      "-map", "[bar2]", "-fps_mode", "passthrough", "-q:v", "2", str(work / "w%05d.jpg"),
                      "-map", "[top]", "-fps_mode", "passthrough", "-q:v", "2", str(work / "t%05d.jpg")],
-                    check=True, creationflags=NO_WINDOW)
+                    check=True, timeout=INDEX_DECODE_TIMEOUT, creationflags=NO_WINDOW)
             with_sigs = handles_color and np is not None
             frame_nums = [int(bar_file.stem[1:]) for bar_file in sorted(work.glob("b*.jpg"))]
             prepped = list(ex.map(_prep_frame, [(work, n, with_sigs) for n in frame_nums]))
@@ -429,11 +430,13 @@ class Index:
         self.ocrs: list = []
         self.idle: queue.Queue = queue.Queue()
         self.lock = threading.Lock()
+        self._cond = threading.Condition(self.lock)
+        self._spawning = 0
         self._shared_ocr = None
         self._handles_color: bool | None = None
 
     def _ensure_ocr_mode(self) -> bool:
-        with self.lock:
+        with self._cond:
             if self._handles_color is None:
                 o = create_ocr(self.log)
                 hc = bool(getattr(o, "handles_color", False))
@@ -444,7 +447,34 @@ class Index:
                 else:
                     self.ocrs.append(o)
                     self.idle.put(o)
+                    self._cond.notify()
             return self._handles_color
+
+    def _acquire_worker(self, pool_cap: int):
+        while True:
+            with self._cond:
+                try:
+                    return self.idle.get_nowait()
+                except queue.Empty:
+                    pass
+                if len(self.ocrs) + self._spawning < pool_cap:
+                    self._spawning += 1
+                    spawn = True
+                else:
+                    spawn = False
+                    self._cond.wait()
+            if spawn:
+                try:
+                    o = RapidOcr() if self._handles_color else Ocr()
+                except Exception:
+                    with self._cond:
+                        self._spawning -= 1
+                        self._cond.notify_all()
+                    raise
+                with self._cond:
+                    self._spawning -= 1
+                    self.ocrs.append(o)
+                    return o
 
     def read(self, path) -> str:
         """OCR one picture on whichever RapidOcr or Windows Ocr worker is free."""
@@ -453,21 +483,17 @@ class Index:
         if self._shared_ocr is not None:
             return self._shared_ocr.read(path)
         pool_cap = min(self.ocr_workers, 6) if self._handles_color else self.ocr_workers
-        with self.lock:
-            if self.idle.empty() and len(self.ocrs) < pool_cap:
-                o = RapidOcr() if self._handles_color else Ocr()
-                self.ocrs.append(o)
-                self.idle.put(o)
-        o = self.idle.get()
+        o = self._acquire_worker(pool_cap)
         alive = True
         try:
             return o.read(path)
         except Exception:
-            # Remove crashed OCR worker from pool so next request spawns a fresh one.
+            # Remove crashed OCR worker from pool and wake waiters so they can respawn or fail fast.
             alive = False
-            with self.lock:
+            with self._cond:
                 if o in self.ocrs:
                     self.ocrs.remove(o)
+                self._cond.notify_all()
             try:
                 o.close()
             except Exception as close_err:
@@ -475,7 +501,10 @@ class Index:
             raise
         finally:
             if alive:
-                self.idle.put(o)
+                with self._cond:
+                    if o in self.ocrs:
+                        self.idle.put(o)
+                        self._cond.notify()
 
     def _one(self, seg: Segment, offset: float) -> None:
         cache_key = (seg.path, offset)
@@ -508,7 +537,7 @@ class Index:
         return sorted(out, key=lambda r: r.t)
 
     def close(self) -> None:
-        with self.lock:
+        with self._cond:
             if self._shared_ocr is not None:
                 self._shared_ocr.close()
                 self._shared_ocr = None
@@ -521,3 +550,4 @@ class Index:
                 o.close()
             self.ocrs.clear()
             self._handles_color = None
+            self._cond.notify_all()

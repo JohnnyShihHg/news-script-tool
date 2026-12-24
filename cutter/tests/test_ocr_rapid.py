@@ -634,6 +634,79 @@ class RapidOcrTests(unittest.TestCase):
                 pool.close()
                 self.assertTrue(pool.idle.empty())
 
+    def test_p1_12_all_ocr_workers_crash_does_not_deadlock_waiters(self) -> None:
+        import threading
+        import time
+
+        def run_case(workers: int, waiters: int, respawn: bool):
+            gate = threading.Event()
+            made: list[object] = []
+
+            class _FlakyOcr:
+                handles_color = False
+
+                def __init__(self, *_a):
+                    if len(made) >= workers and not respawn:
+                        raise RuntimeError("OCR worker failed to start")
+                    self.idx = len(made)
+                    made.append(self)
+
+                def read(self, p):
+                    if self.idx < workers:
+                        gate.wait(5)
+                        raise RuntimeError("OCR worker exited")
+                    return f"OK:{p}"
+
+                def close(self):
+                    pass
+
+            with tempfile.TemporaryDirectory() as td:
+                pool = Index(Path(td), "ffmpeg", 1, lambda _m: None, ocr_workers=workers)
+                got: dict[int, object] = {}
+
+                def work(i: int) -> None:
+                    try:
+                        got[i] = pool.read(f"img_{i}")
+                    except Exception as exc:  # noqa: BLE001
+                        got[i] = exc
+
+                with (
+                    mock.patch.object(index, "create_ocr", lambda _log=None: _FlakyOcr()),
+                    mock.patch.object(index, "Ocr", _FlakyOcr),
+                ):
+                    ts = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(workers + waiters)]
+                    for t in ts:
+                        t.start()
+                    time.sleep(0.15)
+                    gate.set()
+                    deadline = time.time() + 2.0
+                    for t in ts:
+                        t.join(max(deadline - time.time(), 0.0))
+                    self.assertEqual(len(got), len(ts), f"threads deadlocked: {len(ts) - len(got)} still waiting")
+                    if respawn:
+                        self.assertEqual(pool.read("after"), "OK:after")
+                    else:
+                        self.assertTrue(all(isinstance(v, Exception) for v in got.values()), got)
+                pool.close()
+
+        run_case(workers=1, waiters=3, respawn=True)
+        run_case(workers=2, waiters=2, respawn=False)
+
+    def test_p1_12_ocr_close_kills_process_on_wait_timeout(self) -> None:
+        import subprocess
+
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.wait.side_effect = [subprocess.TimeoutExpired(["powershell.exe"], 10), 1]
+
+        inst = ocr.Ocr.__new__(ocr.Ocr)
+        inst.proc = fake_proc
+        inst.close()
+
+        fake_proc.stdin.close.assert_called_once()
+        fake_proc.kill.assert_called_once()
+        self.assertEqual(fake_proc.wait.call_count, 2)
+
     @unittest.skipUnless(has_rapidocr(), "rapidocr_onnxruntime not installed")
     def test_real_rapidocr_smoke_unicode_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:

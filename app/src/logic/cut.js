@@ -775,6 +775,32 @@
     return { start: Math.round(cutTimeOf(edit, edit.inF) * 1e6) / 1e6, frames, end: cutTimeOf(edit, edit.inF + frames) };
   }
 
+  /** 剪輯詳情區內容簽章（忽略純輪詢時間戳 updated，保留 finished 以偵測新成品）。 */
+  function cutDetailSig(slug, rec, review) {
+    if (!rec) return "";
+    const { updated: _updated, ...stable } = rec;
+    return JSON.stringify([slug || "", stable, review || null]);
+  }
+
+  /** 使用者是否仍有尚未送出重剪的起訖修改。 */
+  function cutHasUnsubmittedEdit(edit, slug, submitted) {
+    if (!edit || !cutEdited(edit)) return false;
+    if (submitted && submitted.slug === slug) {
+      const req = cutRequestOf(edit);
+      if (Math.abs(req.start - submitted.start) < 1e-6 && req.frames === submitted.frames) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** 背景輪詢更新時，是否應保留現有時間軸編輯狀態（不覆蓋未送出的起訖）。 */
+  function cutShouldPreserveEdit({ edit, editKey, slug, nextKey, submitted } = {}) {
+    if (!edit || !editKey) return false;
+    if (editKey === nextKey) return true;
+    return editKey.startsWith(`${slug}|`) && cutHasUnsubmittedEdit(edit, slug, submitted);
+  }
+
   function cutPreviewMap(edit, pv) {
     return { offset: Math.round((pv.start - edit.origin) / CUT_FRAME), frames: pv.frames, firstPts: pv.firstPts || 0 };
   }
@@ -787,6 +813,15 @@
 
   function cutFrameOfMedia(map, mediaTime) {
     return Math.round((mediaTime - map.firstPts) / CUT_FRAME) + map.offset;
+  }
+
+  /**
+   * 將 video.currentTime 或 cutSeekTime() 產生的影格中點時間轉回格號（不影響 requestVideoFrameCallback 用的 cutFrameOfMedia）。
+   */
+  function cutFrameOfSeekTime(map, currentTime) {
+    const idx = Math.floor((currentTime - map.firstPts) / CUT_FRAME + 1e-4);
+    const clamped = Math.min(Math.max(idx, 0), Math.max((map.frames || 1) - 1, 0));
+    return clamped + map.offset;
   }
 
   function cutRequestState(slug, pending, results, nowMs) {
@@ -1015,9 +1050,13 @@
     cutTimeOf,
     cutEdited,
     cutRequestOf,
+    cutDetailSig,
+    cutHasUnsubmittedEdit,
+    cutShouldPreserveEdit,
     cutPreviewMap,
     cutSeekTime,
     cutFrameOfMedia,
+    cutFrameOfSeekTime,
     cutRequestState,
     cutWatchView,
     cutRuntimeStep,

@@ -26,7 +26,8 @@ from .evening_anchor import (AD_MIN_NO_BAR_ROWS, ANCHOR_MIN_LEAD, ANCHOR_SEARCH_
                              _is_signoff_or_weather, _is_soft_blue, _matches_other_story, find_anchor_start)
 from .evening_thumb import (clip_offset_in_rendered, generate_evening_thumbnail, load_gemini_settings,
                             parse_gemini_frame_pick, pick_best_frame_gemini, pick_headline_clip)
-from .recording import DEFAULT_FFMPEG, FRAME, Segment, format_clock, open_range_args, parse_clock, write_json
+from .recording import (DEFAULT_FFMPEG, FRAME, Segment, ffmpeg_timeout, format_clock, open_range_args,
+                        parse_clock, recording_ready, write_json)
 from .render import (CUDA_DEINT_FILTER, OUTPUT_FPS, bar_overlay_filter, cuda_input_args, resolve_accel,
                      run_with_cuda_fallback, safe_name, video_codec_args)
 from .rundown import story_bars
@@ -245,10 +246,12 @@ def render_spans(segs: list[Segment], spans: list[RenderSpan], bar_png: str, out
         raise ValueError("沒有可輸出的影片區段")
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="evrender_"))
+    dur = sum(max(sp.end - sp.start, 0.0) for sp in spans)
+    timeout = ffmpeg_timeout(dur, minimum=120.0, factor=1.5, overhead=60.0)
     try:
         run_with_cuda_fallback(
             lambda un, uc: _build_render_spans_cmd(segs, spans, bar_png, out, work, ffmpeg, audio_track, un, uc),
-            ffmpeg, nvenc=nvenc, cuda=cuda, run_fn=subprocess.run,
+            ffmpeg, nvenc=nvenc, cuda=cuda, run_fn=subprocess.run, timeout=timeout,
         )
         return out
     finally:
@@ -282,6 +285,28 @@ def default_output_root(config_path: Path | None = None) -> Path:
     return Path(cut_root) if cut_root else Path(DEFAULTS["output_root"])
 
 
+def _story_not_finished_reason(
+    segs: list[Segment],
+    start_sec: float,
+    end_sec: float,
+    day: date,
+    now: datetime,
+    settle: float,
+) -> str:
+    """Return a user-facing '還沒錄完' reason when `[start_sec, end_sec]` falls in an unsettled/unlisted ch04 segment."""
+    if recording_ready(segs, start_sec, end_sec, day, now, settle):
+        return ""
+    midnight = datetime.combine(day, datetime.min.time())
+    chosen = covering(segs, start_sec, end_sec)
+    unsettled = [s for s in chosen if now < midnight + timedelta(seconds=s.start + 600 + settle)]
+    if unsettled:
+        ready_at = midnight + timedelta(seconds=max(s.start for s in unsettled) + 600 + settle)
+        return f"ch04 還沒錄完（預計 {ready_at:%H:%M} 封檔後再剪）"
+    if now < midnight + timedelta(seconds=end_sec + 600 + settle):
+        return "ch04 還沒錄完（最新錄影檔尚未封檔，請稍後再剪）"
+    return ""
+
+
 def run_evening(day: date | None = None, do_render: bool = True, do_thumb: bool = True,
                 evening_path: Path | None = None, forced_groups: int | None = None,
                 only_group: int | None = None, root: Path | None = None,
@@ -297,13 +322,17 @@ def run_evening(day: date | None = None, do_render: bool = True, do_thumb: bool 
 
     groups = split_groups(kept, forced_groups)
     segs = day_segments(ev_day, cfg["recording_root"])
+    now = datetime.now()
+    midnight = datetime.combine(ev_day, datetime.min.time())
+    settle = float(cfg.get("recording_settle_seconds", 20))
+    ready_segs = [s for s in segs if now >= midnight + timedelta(seconds=s.start + 600 + settle)]
     win_lo = parse_clock(rules["window_start"]) - 600.0
     win_hi = parse_clock(rules["window_end"]) + 600.0
-    cov = covering(segs, win_lo, win_hi)
+    cov = covering(ready_segs, win_lo, win_hi)
     pool = Index(root / "cache", cfg["ffmpeg"], cfg["index_threads"], log, cfg["ocr_workers"])
     try:
         pool.ensure(cov)
-        rows = pool.rows_between(segs, win_lo, win_hi)
+        rows = pool.rows_between(ready_segs, win_lo, win_hi)
     finally:
         pool.close()
 
@@ -335,13 +364,14 @@ def run_evening(day: date | None = None, do_render: bool = True, do_thumb: bool 
 
     for g_idx, g_items in enumerate(groups, start=1):
         g_clips: list[EveningClip] = []
+        g_still: list[dict] = []
         for item in g_items:
             slug = str(item["slug"]).strip()
             title = str(item.get("title") or "").strip()
             style = str(item.get("style") or "").strip()
             air_time = str(item.get("time") or "").strip()
             hint = parse_clock(air_time)
-            when_dt = datetime.combine(ev_day, datetime.min.time()) + timedelta(seconds=hint)
+            when_dt = midnight + timedelta(seconds=hint)
 
             clip = EveningClip(slug=slug, title=title, style=style, air_time=air_time, group_index=g_idx)
             r, r_notes = find_story(rundowns, slug, ev_day, hint)
@@ -364,15 +394,31 @@ def run_evening(day: date | None = None, do_render: bool = True, do_thumb: bool 
                 g_clips.append(clip)
                 continue
 
+            tape_len = max(float(tp.seconds or 0.0), 60.0)
+            not_ready = _story_not_finished_reason(segs, hint, hint + tape_len, ev_day, now, settle)
+            if not_ready:
+                clip.reason = not_ready
+                g_still.append({"slug": slug, "group": g_idx, "time": air_time, "reason": not_ready})
+                log(f"  [G{g_idx}] {slug} ({air_time}) -> {not_ready}")
+                g_clips.append(clip)
+                continue
+
             hint_a = max(win_lo, hint - 420.0)
             hint_b = min(win_hi, hint + 420.0)
             others = [t for s_other, t in all_texts if s_other != slug]
             sub_rows = [row for row in rows if hint_a - 60 <= row.t <= hint_b + 360]
 
-            cut_points(rec, sub_rows, segs, texts, others, hint_a, hint_b, claimed, cfg, tape=tp)
+            cut_points(rec, sub_rows, ready_segs, texts, others, hint_a, hint_b, claimed, cfg, tape=tp)
             if rec.start is not None and rec.end is not None:
-                skip_dissolve_head(rec, segs, cfg)
-                check_tail(rec, segs, tp, cfg)
+                not_ready_cut = _story_not_finished_reason(segs, rec.start, rec.end, ev_day, now, settle)
+                if not_ready_cut:
+                    clip.reason = not_ready_cut
+                    g_still.append({"slug": slug, "group": g_idx, "time": air_time, "reason": not_ready_cut})
+                    log(f"  [G{g_idx}] {slug} ({air_time}) -> {not_ready_cut}")
+                    g_clips.append(clip)
+                    continue
+                skip_dissolve_head(rec, ready_segs, cfg)
+                check_tail(rec, ready_segs, tp, cfg)
                 clip.sot_start = rec.start
                 clip.sot_end = rec.end
                 clip.sot_start_clock = format_clock(rec.start)
@@ -381,7 +427,7 @@ def run_evening(day: date | None = None, do_render: bool = True, do_thumb: bool 
                 clip.notes += rec.notes
 
                 anchor_t, barrier_desc, a_notes = find_anchor_start(
-                    rec.start, rows, segs, texts, others, cfg, prev_sot_end=prev_sot_end
+                    rec.start, rows, ready_segs, texts, others, cfg, prev_sot_end=prev_sot_end
                 )
                 clip.anchor_start = anchor_t
                 clip.anchor_clock = format_clock(anchor_t)
@@ -396,9 +442,15 @@ def run_evening(day: date | None = None, do_render: bool = True, do_thumb: bool 
                     f"(導讀 {clip.lead_seconds:.1f}s, 全長 {clip.total_seconds:.1f}s, {clip.check or '未檢'})"
                 )
             else:
-                clip.reason = rec.reason or "找不到 SOT 切點"
-                clip.notes += rec.notes
-                log(f"  [G{g_idx}] {slug} ({air_time}) -> 失敗：{clip.reason}")
+                not_ready_late = _story_not_finished_reason(segs, hint, hint + tape_len + 120.0, ev_day, now, settle)
+                if not_ready_late:
+                    clip.reason = not_ready_late
+                    g_still.append({"slug": slug, "group": g_idx, "time": air_time, "reason": not_ready_late})
+                    log(f"  [G{g_idx}] {slug} ({air_time}) -> {not_ready_late}")
+                else:
+                    clip.reason = rec.reason or "找不到 SOT 切點"
+                    clip.notes += rec.notes
+                    log(f"  [G{g_idx}] {slug} ({air_time}) -> 失敗：{clip.reason}")
             g_clips.append(clip)
 
         spans = merge_spans(g_clips)
@@ -407,13 +459,15 @@ def run_evening(day: date | None = None, do_render: bool = True, do_thumb: bool 
         group_reports.append({
             "group": g_idx, "output": str(out_path), "rendered": False, "thumbnail": None,
             "story_count": len(g_clips), "located_count": sum(1 for c in g_clips if c.anchor_start is not None),
+            "still_recording": g_still,
             "total_seconds": round(sum(sp.end - sp.start for sp in spans), 2),
             "spans": [asdict(sp) for sp in spans], "clips": [asdict(c) for c in g_clips],
             "_job": (g_idx, spans, g_clips, out_path, thumb_path),
         })
 
     jobs = [rep for rep in group_reports
-            if do_render and (only_group is None or only_group == rep["group"]) and rep["_job"][1]]
+            if do_render and (only_group is None or only_group == rep["group"])
+            and rep["_job"][1] and not rep["still_recording"]]
     if jobs:
         resolve_accel(cfg["ffmpeg"])
         api_key, gemini_model = load_gemini_settings() if do_thumb else ("", "")
@@ -421,7 +475,7 @@ def run_evening(day: date | None = None, do_render: bool = True, do_thumb: bool 
         def _run_group(rep: dict) -> None:
             g_idx, spans, g_clips, out_path, thumb_path = rep["_job"]
             log(f"[晚報] 開始輸出第 {g_idx} 支（{len(spans)} 段連續區間，共 {sum(sp.end - sp.start for sp in spans):.0f} 秒）→ {out_path.name}")
-            render_spans(segs, spans, cfg["bar_png"], out_path, cfg["ffmpeg"])
+            render_spans(ready_segs, spans, cfg["bar_png"], out_path, cfg["ffmpeg"])
             rep["rendered"] = True
             log(f"[晚報] 完成輸出：{out_path}")
             if do_thumb:
@@ -440,8 +494,20 @@ def run_evening(day: date | None = None, do_render: bool = True, do_thumb: bool 
 
     for rep in group_reports:
         rep.pop("_job", None)
+    target_groups = [rep for rep in group_reports if only_group is None or only_group == rep["group"]]
+    all_still = [item for rep in target_groups for item in rep.get("still_recording", [])]
+    warning = ""
+    if all_still:
+        slugs_txt = "、".join(item["slug"] for item in all_still)
+        first_reason = all_still[0]["reason"]
+        blocked_groups = sorted({item["group"] for item in all_still})
+        g_label = "、".join(f"第 {g} 支" for g in blocked_groups)
+        warning = f"{g_label}有稿件{first_reason}（{slugs_txt}），為避免漏則尚未輸出該支影片，請稍後再剪"
+        log(f"[晚報] ⚠ {warning}")
     report = {
         "date": ev_day.isoformat(), "anchor": anchor, "output_dir": str(out_dir), "kept_count": len(kept),
+        "still_recording": all_still,
+        "warning": warning,
         "dropped": [{"slug": d.get("slug"), "style": d.get("style"), "time": d.get("time"),
                      "reason": d.get("drop_reason")} for d in dropped],
         "groups": group_reports,

@@ -24,7 +24,7 @@ except ImportError:
     np = None
 
 from .index import Row
-from .recording import NO_WINDOW, Segment, open_range_args
+from .recording import NO_WINDOW, Segment, ffmpeg_timeout, open_range_args
 
 W, H = 32, 18
 # The middle of the picture only: ch04 adds the 天標 and logo at the top, the location tag, bar and ticker at
@@ -71,12 +71,12 @@ def corr(a: bytes, b: bytes) -> float:
     return sxy / math.sqrt(sxx * syy)
 
 
-def decode_gray(args: list[str], ffmpeg: str) -> list[bytes]:
+def decode_gray(args: list[str], ffmpeg: str, timeout: float = 120.0) -> list[bytes]:
     """Decode ffmpeg input `args` to 32x18 gray frames."""
     raw = subprocess.run(
         [ffmpeg, "-hide_banner", "-loglevel", "error", *args, "-map", "0:v:0", "-an",
          "-fps_mode", "passthrough", "-vf", f"scale={W}:{H}:flags=area,format=gray", "-f", "rawvideo", "-"],
-        capture_output=True, creationflags=NO_WINDOW,
+        capture_output=True, timeout=timeout, creationflags=NO_WINDOW,
     ).stdout
     size = W * H
     return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
@@ -84,7 +84,8 @@ def decode_gray(args: list[str], ffmpeg: str) -> list[bytes]:
 
 def decode(segs: list[Segment], a: float, b: float, work: Path, ffmpeg: str) -> list[tuple[float, bytes]]:
     """Every frame of ch04 in [a, b] as 32x18 gray, scaled the same way the scan scales the tape."""
-    frames = decode_gray(open_range_args(segs, a, b, work, skip_ahead=True, ffmpeg=ffmpeg), ffmpeg)
+    timeout = ffmpeg_timeout(b - a, minimum=60.0, factor=2.0, overhead=30.0, maximum=600.0)
+    frames = decode_gray(open_range_args(segs, a, b, work, skip_ahead=True, ffmpeg=ffmpeg), ffmpeg, timeout=timeout)
     return [(a + i / CH04_FPS, f) for i, f in enumerate(frames)]
 
 

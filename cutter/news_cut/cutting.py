@@ -20,7 +20,7 @@ from .cut_config import DRAFT, Record
 from .headmatch import choose, corr, decode, earlier_repeat, find_head, tail_head_places
 from .index import Row
 from .locate import END_BEFORE_DISSOLVE, scene_peaks
-from .recording import NO_WINDOW, Segment, format_clock, open_range_args
+from .recording import NO_WINDOW, Segment, ffmpeg_timeout, format_clock, open_range_args
 from .rundown import bar_score
 
 CHANGE_W, CHANGE_H = 160, 72    # upper 800 lines of the picture: no bars, no ticker
@@ -46,7 +46,11 @@ def _changes(segments: list[Segment], a: float, b: float, work: Path, ffmpeg: st
     args = [ffmpeg, "-hide_banner", "-loglevel", "error", *open_range_args(segments, a, b, work, skip_ahead=True, ffmpeg=ffmpeg), "-map", "0:v:0", "-an",
             "-vf", f"bwdif=mode=send_frame:parity=tff,crop=1920:800:0:0,fps={CHANGE_FPS},scale={CHANGE_W}:{CHANGE_H},format=gray",
             "-f", "rawvideo", "-"]
-    raw = subprocess.run(args, capture_output=True, creationflags=NO_WINDOW).stdout
+    raw = subprocess.run(
+        args, capture_output=True,
+        timeout=ffmpeg_timeout(b - a, minimum=60.0, factor=2.0, overhead=30.0, maximum=1800.0),
+        creationflags=NO_WINDOW,
+    ).stdout
     size = CHANGE_W * CHANGE_H
     n_frames = len(raw) // size
     if n_frames < 2:
@@ -297,7 +301,11 @@ def _decode_head_frames(
         "-vf", f"bwdif=mode=send_frame:parity=tff,scale={HEAD_CLEAN_W}:{HEAD_CLEAN_H}:flags=area,format=gray",
         "-f", "rawvideo", "-",
     ]
-    raw = subprocess.run(args, capture_output=True, creationflags=NO_WINDOW).stdout
+    raw = subprocess.run(
+        args, capture_output=True,
+        timeout=ffmpeg_timeout(b - a, minimum=60.0, factor=4.0, overhead=30.0, maximum=600.0),
+        creationflags=NO_WINDOW,
+    ).stdout
     size = HEAD_CLEAN_W * HEAD_CLEAN_H
     frames = [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
     return [(a + i / fps, f) for i, f in enumerate(frames)]

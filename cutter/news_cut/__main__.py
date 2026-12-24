@@ -155,7 +155,7 @@ def main() -> int:
         try:
             emit({"ok": True, **review.preview_marks(Path(a.clip), cfg["ffmpeg"])})
             return 0
-        except (OSError, subprocess.CalledProcessError) as e:
+        except (OSError, subprocess.SubprocessError) as e:
             emit({"ok": False, "error": f"鏡頭切點／波形沒做出來：{e}"})
             return 1
     if a.cmd in ("preview", "thumbs"):
@@ -195,7 +195,7 @@ def main() -> int:
                 if not a.no_marks:
                     try:
                         marks = review.preview_marks(out, cfg["ffmpeg"])
-                    except (OSError, subprocess.CalledProcessError) as e:  # the clip is fine without them
+                    except (OSError, subprocess.SubprocessError) as e:  # the clip is fine without them
                         marks = {"cuts": [], "wave": "", "marks_error": str(e)}
                 # the page counts frames from here (spec §4.4.1): frame i of the clip is start + i × FRAME
                 emit({"ok": True, "out": str(out), "start": pv_start,
@@ -220,11 +220,20 @@ def main() -> int:
                 forced_groups=a.groups or None,
                 only_group=a.group or None,
             )
+            groups_out = [{"group": g["group"], "output": g["output"], "rendered": g["rendered"],
+                           "thumb": (g.get("thumbnail") or {}).get("output", ""),
+                           "located": g["located_count"], "total": g["story_count"],
+                           "seconds": g["total_seconds"],
+                           "still_recording": g.get("still_recording", [])} for g in rep["groups"]]
+            still = rep.get("still_recording", [])
+            warning = rep.get("warning", "")
+            if still and not a.no_render and not any(g["rendered"] for g in rep["groups"]):
+                emit({"ok": False, "error": warning or "ch04 錄影還沒錄完，請稍後再剪",
+                      "date": rep["date"], "output_dir": rep["output_dir"],
+                      "still_recording": still, "groups": groups_out})
+                return 1
             emit({"ok": True, "date": rep["date"], "output_dir": rep["output_dir"],
-                  "groups": [{"group": g["group"], "output": g["output"], "rendered": g["rendered"],
-                              "thumb": (g.get("thumbnail") or {}).get("output", ""),
-                              "located": g["located_count"], "total": g["story_count"],
-                              "seconds": g["total_seconds"]} for g in rep["groups"]]})
+                  "still_recording": still, "warning": warning, "groups": groups_out})
             return 0
         except Exception as e:  # noqa: BLE001 — the evening page shows it
             emit({"ok": False, "error": str(e)})

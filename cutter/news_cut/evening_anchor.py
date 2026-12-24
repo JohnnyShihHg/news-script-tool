@@ -89,7 +89,7 @@ def _advance_past_package_tail(
              *open_range_args(segs, anchor_t, hi, work, skip_ahead=True, ffmpeg=ffmpeg),
              "-vf", "bwdif=mode=send_frame:parity=tff,scale=480:270",
              "-fps_mode", "passthrough", "-q:v", "3", str(work / "f%04d.jpg")],
-            check=True, creationflags=NO_WINDOW,
+            check=True, timeout=60.0, creationflags=NO_WINDOW,
         )
         ratios: list[float] = []
         for f in sorted(work.glob("f*.jpg")):

@@ -324,9 +324,10 @@
     const box = el("cutDetail");
     const rec = S.cutDay.state[S.cutSelected];
     const review = S.cutDay.reviews[S.cutSelected];
-    const sig = rec ? JSON.stringify([S.cutSelected, rec, review || null]) : "";
+    const sig = L.cutDetailSig(S.cutSelected, rec, review);
     if (sig === cutShownSig) return;
     cutShownSig = sig;
+    S.cutDrag = null;
     App.cutStopShuttle?.({ confirmFrame: false });
     if (!rec) {
       box.innerHTML = `<div class="empty-state">左邊點一則來看成品。</div>`;

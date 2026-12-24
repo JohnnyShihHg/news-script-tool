@@ -738,6 +738,191 @@ class P34PrevDayDraftExclusionTests(unittest.TestCase):
                 self.assertNotIn(slug_miss, recs2)
                 self.assertNotIn(slug_done, recs2)
 
+    def test_p1_18_skip_and_wait_recheck_preserves_updated_and_finished(self) -> None:
+        """連續兩輪重判內容未變的 SKIP（類型「BS」）與 WAIT 稿，updated 與 finished 皆須保留原值。"""
+        day = date(2026, 12, 24)
+        at = datetime(2026, 12, 24, 10, 10, 0)
+        evs = [
+            sources.WriteEvent(at, "合成乾稿1000", False),
+            sources.WriteEvent(at, "合成等帶1000", False),
+        ]
+        stories = [
+            RundownStory(slug="合成乾稿1000", style="BS", tape_seconds=60, bars=["合成標題"], show="1000"),
+            RundownStory(slug="合成等帶1000", style="SOT", tape_seconds=60, bars=["合成標題"], show="1000"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            cfg["always_cut_prefixes"] = []
+            cfg["always_cut_terms"] = []
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sources, "write_events", side_effect=lambda d: evs if d == day else []))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[(at, "1000")]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value={day: {"1000": stories}}))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=[]))
+
+                t1 = datetime(2026, 12, 24, 10, 10, 20)
+                t2 = datetime(2026, 12, 24, 10, 10, 40)
+                t3 = datetime(2026, 12, 24, 10, 12, 0)
+                t4 = datetime(2026, 12, 24, 10, 13, 0)
+
+                def run_at(moment: datetime) -> dict:
+                    class _Clock(datetime):
+                        @classmethod
+                        def now(cls, tz=None):
+                            return moment
+                    with mock.patch.object(auto, "datetime", _Clock):
+                        auto.process_day(day, cfg, _DummyIndex(), lambda _m: None, moment)
+                    return auto.load_state(root, day)
+
+                st1 = run_at(t1)
+                st2 = run_at(t2)
+                st3 = run_at(t3)
+                st4 = run_at(t4)
+
+            self.assertEqual(st1["合成乾稿1000"]["status"], auto.SKIP)
+            self.assertEqual(st2["合成乾稿1000"]["updated"], st1["合成乾稿1000"]["updated"])
+            self.assertEqual(st2["合成乾稿1000"]["finished"], st1["合成乾稿1000"]["finished"])
+            self.assertEqual(st4["合成乾稿1000"]["updated"], st1["合成乾稿1000"]["updated"])
+            self.assertEqual(st4["合成乾稿1000"]["finished"], st1["合成乾稿1000"]["finished"])
+
+            # WAIT 內容沒變（10:10:20 → 10:10:40）時 updated 不變
+            self.assertEqual(st1["合成等帶1000"]["status"], auto.WAIT)
+            self.assertEqual(st2["合成等帶1000"]["updated"], st1["合成等帶1000"]["updated"])
+            self.assertEqual(st2["合成等帶1000"]["finished"], st1["合成等帶1000"]["finished"])
+            # 滿 2 分鐘（10:12:00）改用 iNEWS 帶長、reason/notes 實質變動時 updated 應更新，下一輪（10:13:00）沒變再維持
+            self.assertNotEqual(st3["合成等帶1000"]["reason"], st2["合成等帶1000"]["reason"])
+            self.assertEqual(st3["合成等帶1000"]["updated"], "2026-12-24 10:12:00")
+            self.assertEqual(st4["合成等帶1000"]["updated"], st3["合成等帶1000"]["updated"])
+
+
+class P114WatchTests(unittest.TestCase):
+    def test_p1_14_crashed_watch_writes_crashed_state_and_resumes_since(self) -> None:
+        day = date(2026, 12, 24)
+        self.assertEqual(
+            watch.watch_since({"state": "crashed", "day": "2026-12-24", "since": "09:50"},
+                              datetime(2026, 12, 24, 13, 5), "", day0=day),
+            "09:50",
+        )
+        self.assertEqual(
+            watch.watch_since({"state": "stopped", "day": "2026-12-24", "since": "09:50"},
+                              datetime(2026, 12, 24, 13, 5), "", day0=day),
+            "12:50",
+        )
+        self.assertEqual(
+            watch.watch_since({"state": "crashed", "day": "2026-12-24", "since": "09:50"},
+                              datetime(2026, 12, 25, 13, 5), "", day0=date(2026, 12, 25)),
+            "12:50",
+        )
+
+        # 真跑 watch.watch() 在例外崩潰時應寫 state="crashed"，重啟後接回原 since
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = dict(auto.DEFAULTS, output_root=str(root), watch_from="", watch_until="", poll_seconds=1)
+            from news_cut import proxy
+
+            def run_watch(hh: int, mm: int, crash: bool) -> list[str]:
+                now = datetime(2026, 12, 24, hh, mm)
+
+                class _Clock(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return cls(*now.timetuple()[:6])
+
+                calls = iter([cfg]) if crash else None
+                seen_since: list[str] = []
+
+                def load(_r):
+                    if crash:
+                        c = next(calls, None)
+                        if c is None:
+                            raise RuntimeError("boom")
+                        return dict(c)
+                    return dict(cfg)
+
+                with contextlib.ExitStack() as st:
+                    for p in (
+                        mock.patch.dict(watch.DEFAULTS, output_root=str(root)),
+                        mock.patch.object(watch, "datetime", _Clock),
+                        mock.patch.object(watch, "load_config", load),
+                        mock.patch.object(watch, "Index"),
+                        mock.patch.object(watch, "Logger", lambda _r: (lambda _m: None)),
+                        mock.patch.object(watch, "day_segments", return_value=[]),
+                        mock.patch.object(watch, "maintain_day_post_process"),
+                        mock.patch.object(watch.time, "sleep", lambda *_: (root / watch.WATCH_STOP).write_text("")),
+                        mock.patch.object(proxy, "Worker"),
+                        mock.patch("signal.signal"),
+                        mock.patch.object(sources, "day_start", return_value="02:00"),
+                        mock.patch.object(auto, "process_day", lambda *_a, since="", **_k: seen_since.append(since) or {}),
+                    ):
+                        st.enter_context(p)
+                    if crash:
+                        with self.assertRaises(RuntimeError):
+                            watch.watch()
+                    else:
+                        watch.watch()
+                return seen_since
+
+            run_watch(10, 5, crash=True)
+            st_after_crash = watch.watch_status(root)
+            self.assertEqual(st_after_crash.get("state"), "crashed")
+            self.assertEqual(st_after_crash.get("since"), "09:50")
+
+            seen = run_watch(13, 5, crash=False)
+            self.assertEqual(seen, ["09:50"])
+            self.assertEqual(watch.watch_status(root).get("state"), "stopped")
+
+    def test_p1_14_status_lock_and_close_joins_heartbeat_thread(self) -> None:
+        import threading
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            entered = threading.Event()
+            release = threading.Event()
+            orig_write = watch.write_json
+
+            def slow_write(path, obj, indent=1):
+                if obj.get("state") == "running" and not entered.is_set() and threading.current_thread().name != "MainThread":
+                    entered.set()
+                    release.wait(2)
+                orig_write(path, obj, indent=indent)
+
+            with (
+                mock.patch.object(watch, "WATCH_BEAT_SECONDS", 0.01),
+                mock.patch.object(watch, "write_json", side_effect=slow_write),
+            ):
+                st = watch._Status(root, {"state": "running", "since": "09:50"})
+                self.assertTrue(entered.wait(2), "heartbeat thread did not start")
+                closer = threading.Thread(target=lambda: st.close(state="stopped", reason="done"))
+                closer.start()
+                closer.join(timeout=0.05)
+                # close() 必須等心跳執行緒結束，不可在心跳寫檔途中提早返回
+                self.assertTrue(closer.is_alive(), "close() returned before heartbeat thread finished")
+                release.set()
+                closer.join(timeout=3)
+                self.assertFalse(closer.is_alive(), "close() deadlocked")
+                self.assertFalse(st._t.is_alive(), "heartbeat thread not joined by close()")
+            final = watch.watch_status(root)
+            self.assertEqual(final.get("state"), "stopped")
+            self.assertEqual(final.get("reason"), "done")
+
+    def test_p1_14_other_watch_exists_uses_windll_access_denied(self) -> None:
+        import os
+        if os.name != "nt":
+            self.skipTest("Windows only")
+        host = os.environ.get("COMPUTERNAME", "")
+        # System process (PID 4) returns ERROR_ACCESS_DENIED (5) under standard privileges
+        self.assertTrue(watch._other_watch_exists({"host": host, "pid": 4}))
+        self.assertFalse(watch._other_watch_exists({"host": host, "pid": 0}))
+
 
 if __name__ == "__main__":
     unittest.main()

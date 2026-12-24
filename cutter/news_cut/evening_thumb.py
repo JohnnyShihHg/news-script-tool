@@ -175,7 +175,7 @@ def generate_evening_thumbnail(
             subprocess.run(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{t:.3f}",
                  "-i", str(mp4_path), "-frames:v", "1", "-q:v", "2", str(jpg)],
-                check=True, creationflags=NO_WINDOW,
+                check=True, timeout=30.0, creationflags=NO_WINDOW,
             )
             frames.append(jpg)
             im = Image.open(jpg).resize((w, h))

@@ -675,6 +675,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
 
     with ThreadPoolExecutor(max(1, cfg["render_threads"])) as ex:
         list(ex.map(output, jobs))
+    rendered_keys = {key_of_rec.get(id(rec), rec.slug) for rec, _ in jobs}
     for k, r in list(recs.items()):
         if r.status == NOCLIP and k in prev_done:
             old_out_p = prev_done[k].get("output") or ""
@@ -685,6 +686,19 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 continue
         if r.status in (SKIP, NOCLIP) and not r.finished:
             r.finished = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+        if k in on_file and k not in rendered_keys:
+            try:
+                prev_rec = Record(**on_file[k])
+            except TypeError:
+                prev_rec = None
+            if prev_rec is not None:
+                cur_cmp = {f: v for f, v in asdict(r).items() if f not in ("updated", "finished")}
+                prev_cmp = {f: v for f, v in asdict(prev_rec).items() if f not in ("updated", "finished")}
+                if cur_cmp == prev_cmp:
+                    if prev_rec.updated:
+                        r.updated = prev_rec.updated
+                    if prev_rec.finished:
+                        r.finished = prev_rec.finished
     if only:
         for r in recs.values():
             log(f"[測試] {r.slug} {r.status} {r.start_clock}-{r.end_clock} {r.reason} {'；'.join(r.notes)}")

@@ -328,7 +328,8 @@
       const res = await invoke("cut_evening", { date });
       evCutOutDir = res.output_dir || "";
       const msg = L.formatEveningCutSummary(res);
-      evStatus(msg);
+      const hasWarn = Boolean(res.warning || (Array.isArray(res.still_recording) && res.still_recording.length > 0));
+      evStatus(msg, hasWarn);
       logDecision(`[晚報剪輯] ${msg}`);
     } catch (err) {
       const msg = `⚠ 晚報剪輯失敗：${err}`;

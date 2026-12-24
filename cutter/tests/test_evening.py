@@ -169,6 +169,108 @@ class EveningLogicTests(unittest.TestCase):
         self.assertEqual(len(spans), 1)
         self.assertEqual((spans[0].start, spans[0].end), (100.0, 300.0))
 
+    def test_p1_16_unsettled_segment_skips_indexing_and_reports_still_recording(self) -> None:
+        from datetime import datetime
+        from unittest import mock
+        import subprocess
+        from news_cut import evening, sources
+        from news_cut.recording import Segment
+
+        ev_day = date(2026, 12, 24)
+        now = datetime(2026, 12, 24, 19, 35, 0)
+        live_start = 19 * 3600 + 31 * 60  # 19:31:00 (unsettled until 19:41:20)
+
+        class _Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now
+
+        def run_case(air_times: list[str]):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                items = [
+                    {"slug": f"合成晚報{i}", "title": f"合成標題{i}", "style": "SOT", "time": t, "included": True}
+                    for i, t in enumerate(air_times)
+                ]
+                ev_json = root / "evening.json"
+                ev_json.write_text(json.dumps({"date": ev_day.isoformat(), "items": items}, ensure_ascii=False), encoding="utf-8")
+                segs = [Segment(root / f"seg_{m}.mp4", live_start - 600 * k) for k, m in enumerate(range(8))]
+                segs.sort(key=lambda s: s.start)
+                for s in segs:
+                    s.path.write_bytes(b"x")
+                rendered: list[list[str]] = []
+
+                class _FakeIndex:
+                    def __init__(self, *_a, **_k):
+                        pass
+
+                    def ensure(self, need):
+                        if any(s.start == live_start for s in need):
+                            raise subprocess.CalledProcessError(1, ["ffmpeg"], stderr="moov atom not found")
+
+                    def rows_between(self, *_a):
+                        return []
+
+                    def close(self):
+                        pass
+
+                def fake_cut(rec, *_a, **_k):
+                    t = evening.parse_clock(rec.written)
+                    if t + 60 > live_start:
+                        rec.reason = "找不到 SOT 切點"
+                    else:
+                        rec.start, rec.end = t, t + 60
+
+                rules = {
+                    "blocked_styles": [],
+                    "excluded_terms": [],
+                    "inews_show": "1800",
+                    "exclusive_prefix": "",
+                    "latest_prefix": "",
+                    "window_start": "18:30",
+                    "window_end": "19:35",
+                }
+                cfg = dict(DEFAULTS, output_root=str(root), bar_png="bar.png", recording_settle_seconds=20)
+                with (
+                    mock.patch.object(evening, "datetime", _Clock),
+                    mock.patch.object(evening, "Index", _FakeIndex),
+                    mock.patch.object(evening, "cut_points", fake_cut),
+                    mock.patch.object(evening, "load_config", lambda _r: dict(cfg)),
+                    mock.patch.object(evening, "load_evening_rules", lambda *_: rules),
+                    mock.patch.object(evening, "day_segments", lambda *_: segs),
+                    mock.patch.object(evening, "load_rundowns", lambda _d: {}),
+                    mock.patch.object(evening, "load_tops", lambda *_: {}),
+                    mock.patch.object(evening, "skip_dissolve_head", lambda *_: None),
+                    mock.patch.object(evening, "check_tail", lambda *_: None),
+                    mock.patch.object(evening, "resolve_accel", lambda *_a, **_k: (False, False)),
+                    mock.patch.object(evening, "find_anchor_start", lambda t, *_a, **_k: (t - 5, "", [])),
+                    mock.patch.object(
+                        evening,
+                        "render_spans",
+                        lambda _s, spans, _b, out, *_a, **_k: rendered.append([x for sp in spans for x in sp.slugs]) or out,
+                    ),
+                    mock.patch.object(sources, "load_tapes", return_value={}),
+                    mock.patch.object(sources, "tape_for", side_effect=lambda _t, s, w: sources.Tape(s, 60.0, w)),
+                ):
+                    rep = evening.run_evening(ev_day, do_render=True, do_thumb=False, evening_path=ev_json, root=root, log=lambda _m: None)
+                return rep, rendered
+
+        # 1) 稿落在未封的 19:31 段：不得索引未封檔、不得輸出少一則的成品、必須回報「還沒錄完」
+        rep1, ren1 = run_case(["18:45:00", "19:32:00"])
+        self.assertEqual(ren1, [])
+        self.assertIn("還沒錄完", rep1.get("warning", ""))
+        self.assertTrue(rep1.get("still_recording"))
+
+        # 2) 稿跨進未封的 19:31 段（19:30:40 + 60s）
+        rep2, ren2 = run_case(["18:45:00", "19:30:40"])
+        self.assertEqual(ren2, [])
+        self.assertIn("還沒錄完", rep2.get("warning", ""))
+
+        # 3) 兩則都已錄完、只有未用到的 19:31 還在錄：不索引未封檔且正常輸出兩則
+        rep3, ren3 = run_case(["18:35:00", "18:45:00"])
+        self.assertEqual(ren3, [["合成晚報0", "合成晚報1"]])
+        self.assertEqual(rep3.get("still_recording", []), [])
+
 
 if __name__ == "__main__":
     unittest.main()

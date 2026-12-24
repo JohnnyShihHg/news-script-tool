@@ -4312,6 +4312,154 @@ test("P1-11: hold release marks item for follow-up compare and survives immediat
   }
 });
 
+test("P1-17: cutFrameOfSeekTime round-trips every frame and reverse shuttle -0.25x..-16x steps backward", () => {
+  const map = { offset: -240, frames: 1200, firstPts: 0.021333 };
+  assert.equal(typeof L.cutFrameOfSeekTime, "function", "cutFrameOfSeekTime must be exported");
+
+  // 每一格經過 cutSeekTime 再換算回來都必須等於原格號
+  for (let f = map.offset; f < map.offset + map.frames; f++) {
+    const t = L.cutSeekTime(map, f);
+    assert.equal(L.cutFrameOfSeekTime(map, t), f, `round-trip failed at frame ${f}`);
+  }
+
+  // cutFrameOfMedia 維持給 requestVideoFrameCallback 的 PTS 換算（含 ±1ms 誤差）
+  for (let i = 0; i < 60; i++) {
+    for (const jitter of [-0.001, 0, 0.001]) {
+      assert.equal(L.cutFrameOfMedia(map, map.firstPts + i * L.CUT_FRAME + jitter), map.offset + i);
+    }
+  }
+
+  // 模擬 ch04 預覽從第 300 格倒轉 1 秒（-0.25x, -1x, -2x, -4x, -8x, -16x）
+  const minTime = L.cutSeekTime(map, map.offset);
+  for (const rate of [-0.25, -1, -2, -4, -8, -16]) {
+    let head = 300;
+    let carrySec = 0;
+    const tickSec = 1 / 60;
+    for (let tick = 0; tick < 60; tick++) {
+      const curTime = L.cutSeekTime(map, head);
+      const step = L.cutReverseStep({
+        currentTime: curTime,
+        minTime,
+        rate,
+        elapsedSec: tickSec,
+        carrySec,
+      });
+      carrySec = step.carrySec;
+      if (step.shouldSeek) {
+        head = L.cutFrameOfSeekTime(map, step.targetTime);
+      }
+      if (step.reachedStart) break;
+    }
+    const expected = Math.max(map.offset, Math.round(300 + rate * (1 / L.CUT_FRAME)));
+    assert.ok(
+      Math.abs(head - expected) <= 2,
+      `rate ${rate}x: expected ~${expected}, got ${head}`,
+    );
+  }
+});
+
+test("P1-18: cutDetailSig ignores updated while tracking finished, and cutShouldPreserveEdit guards unsubmitted edits", () => {
+  assert.equal(typeof L.cutDetailSig, "function", "cutDetailSig must be exported");
+  assert.equal(typeof L.cutShouldPreserveEdit, "function", "cutShouldPreserveEdit must be exported");
+
+  const baseRec = {
+    slug: "合成稿1000",
+    status: "已剪輯",
+    start: 36000,
+    end: 36020,
+    output: "out.mp4",
+    updated: "2026-12-24 10:05:00",
+    finished: "2026-12-24 10:05:00",
+    notes: [],
+  };
+  // updated 變動不可造成簽章改變
+  assert.equal(
+    L.cutDetailSig("合成稿1000", baseRec, null),
+    L.cutDetailSig("合成稿1000", { ...baseRec, updated: "2026-12-24 10:09:00" }, null),
+  );
+  // finished 變動（新片輸出）或備註變動必須觸發簽章改變
+  assert.notEqual(
+    L.cutDetailSig("合成稿1000", baseRec, null),
+    L.cutDetailSig("合成稿1000", { ...baseRec, finished: "2026-12-24 10:30:00" }, null),
+  );
+  assert.notEqual(
+    L.cutDetailSig("合成稿1000", baseRec, null),
+    L.cutDetailSig("合成稿1000", { ...baseRec, notes: ["抓新"] }, null),
+  );
+
+  // 未修改起訖時，背景更新新 start/end 應切換到新起訖
+  const edit = L.cutEditFor(baseRec);
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit,
+      editKey: "合成稿1000|36000|36020",
+      slug: "合成稿1000",
+      nextKey: "合成稿1000|36005|36025",
+      submitted: null,
+    }),
+    false,
+  );
+
+  // 使用者改了起訖尚未送出時，背景更新新 start/end 不可蓋掉
+  const edited = L.cutSetEdge(edit, "in", 90);
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: edited,
+      editKey: "合成稿1000|36000|36020",
+      slug: "合成稿1000",
+      nextKey: "合成稿1000|36005|36025",
+      submitted: null,
+    }),
+    true,
+  );
+
+  // 已送出該組起訖後，新片完成（start/end 變動）應切換到新片
+  const req = L.cutRequestOf(edited);
+  const submitted = { slug: "合成稿1000", start: req.start, frames: req.frames };
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: edited,
+      editKey: "合成稿1000|36000|36020",
+      slug: "合成稿1000",
+      nextKey: "合成稿1000|36003.003|36020",
+      submitted,
+    }),
+    false,
+  );
+
+  // 切換到別則稿一律不保留舊稿的編輯
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: edited,
+      editKey: "合成稿1000|36000|36020",
+      slug: "別則稿1000",
+      nextKey: "別則稿1000|36100|36120",
+      submitted: null,
+    }),
+    false,
+  );
+});
+
+test("P1-16: formatEveningCutSummary surfaces 還沒錄完 warning on evening page", () => {
+  const normal = L.formatEveningCutSummary({
+    output_dir: "E:\\cut\\1224\\晚報",
+    groups: [{ group: 1, located: 2, total: 2, seconds: 120, rendered: true, thumb: "" }],
+  });
+  assert.match(normal, /^✅ 晚報剪輯完成/);
+
+  const partial = L.formatEveningCutSummary({
+    output_dir: "E:\\cut\\1224\\晚報",
+    warning: "第 2 支 ch04 錄影還沒錄完（合成晚報2）",
+    still_recording: [{ slug: "合成晚報2", group: 2, reason: "ch04 還沒錄完" }],
+    groups: [
+      { group: 1, located: 2, total: 2, seconds: 120, rendered: true, thumb: "" },
+      { group: 2, located: 1, total: 2, seconds: 60, rendered: false, thumb: "" },
+    ],
+  });
+  assert.match(partial, /還沒錄完/);
+  assert.match(partial, /⚠/);
+});
+
 
 
 

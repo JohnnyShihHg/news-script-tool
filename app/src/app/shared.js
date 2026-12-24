@@ -80,6 +80,7 @@
     cutSelected: "",
     cutEdit: null,
     cutEditKey: "",
+    cutSubmitted: null,
     cutPlayer: "product",
     cutPv: null,
     cutThumbs: null,

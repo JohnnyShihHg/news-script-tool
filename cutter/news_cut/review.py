@@ -14,12 +14,14 @@ import shutil
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .recording import (FRAME, HALF_FRAME, NO_WINDOW, archive_old_clip, concat_list, covering, ffprobe_keyframes,
-                        format_clock, frame_time, open_range_args, read_json_dict, segments_between, write_json)
+from .recording import (FRAME, HALF_FRAME, NO_WINDOW, archive_old_clip, concat_list, covering, ffmpeg_timeout,
+                        ffprobe_keyframes, format_clock, frame_time, open_range_args, read_json_dict,
+                        segments_between, write_json)
 from .render import has_nvenc, render, render_atomic, safe_name
 
 HUMAN = "人工"                 # Record.check of a clip cut by hand: never recomputed
@@ -298,6 +300,7 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
     video = (["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28"] if has_nvenc(ffmpeg)
              else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26"])
+    timeout = ffmpeg_timeout(b - a, minimum=90.0, factor=1.5, overhead=60.0)
     try:
         subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *open_range_args(segs, a, b, work, skip_ahead=True, ffmpeg=ffmpeg),
                         "-map", "0:v:0", "-map", "0:a:0",
@@ -305,7 +308,13 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
                         "-fps_mode", "passthrough", "-af", "asetpts=PTS-STARTPTS",
                         "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(out)],
                        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       creationflags=NO_WINDOW)
+                       timeout=timeout, creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        raise RuntimeError("ch04 預覽製作逾時，請稍後重試") from None
     except subprocess.CalledProcessError as e:
         raise RuntimeError(_ffmpeg_error_message(e)) from None
     finally:
@@ -319,8 +328,8 @@ def first_video_pts(path: Path, ffmpeg: str = "") -> float:
     cmd = [probe, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+0.2",
            "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(path)]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, creationflags=NO_WINDOW)
-    except OSError:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30.0, creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
         return 0.0
     for raw in r.stdout.split():
         try:
@@ -338,7 +347,7 @@ def _proxy_keyframe_before(path: Path, target_t: float, ffmpeg: str) -> float | 
         try:
             keys = [p for p in ffprobe_keyframes(path, ffmpeg, f"{lo:.3f}%{target_t + HALF_FRAME:.3f}")
                     if p <= target_t + HALF_FRAME]
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return None
         if keys:
             return max(keys)
@@ -376,6 +385,7 @@ def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> dict
     actual_start = chosen[0].start + k_first * FRAME
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
+    timeout = ffmpeg_timeout(b - a, minimum=60.0, factor=0.5, overhead=45.0, maximum=600.0)
     try:
         listing = work / "copy.ffconcat"
         listing.write_text(concat_list(chosen, inpoint), encoding="utf-8")
@@ -383,14 +393,30 @@ def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> dict
                         "-i", str(listing), "-map", "0:v:0", "-map", "0:a:0", "-frames:v", str(actual_frames),
                         "-t", f"{actual_frames * FRAME + HALF_FRAME:.6f}", "-c", "copy",
                         "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(out)],
-                       check=True, creationflags=NO_WINDOW)
+                       check=True, timeout=timeout, creationflags=NO_WINDOW)
+    except Exception:
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
     first_pts = first_video_pts(out, ffmpeg)
     return {"out": out, "start": round(actual_start, 6), "frames": actual_frames, "first_pts": round(first_pts, 6)}
 
 
-def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3) -> dict:
+def _communicate_with_timeout(proc: subprocess.Popen, timeout: float):
+    try:
+        return proc.communicate(timeout=timeout)
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        raise
+
+
+def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3, timeout: float = 180.0) -> dict:
     """Shot changes and the sound's waveform of a preview clip, for the page's timeline.
 
     - `cuts`: frame numbers (of the clip) where the picture changes shot; ↑↓ on the page jump between them.
@@ -414,10 +440,32 @@ def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3) -> dict:
         p_scene.kill()
         p_scene.wait()
         raise
-    _, scene_err = p_scene.communicate()
-    _, wave_err = p_wave.communicate()
-    if p_wave.returncode != 0:
-        raise subprocess.CalledProcessError(p_wave.returncode, p_wave.args, stderr=wave_err)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_scene = ex.submit(_communicate_with_timeout, p_scene, timeout)
+            f_wave = ex.submit(_communicate_with_timeout, p_wave, timeout)
+            err_scene = err_wave = None
+            scene_err = wave_err = ""
+            try:
+                _, scene_err = f_scene.result()
+            except BaseException as exc:
+                err_scene = exc
+            try:
+                _, wave_err = f_wave.result()
+            except BaseException as exc:
+                err_wave = exc
+            if err_scene is not None:
+                raise err_scene
+            if err_wave is not None:
+                raise err_wave
+        if p_wave.returncode != 0:
+            raise subprocess.CalledProcessError(p_wave.returncode, p_wave.args, stderr=wave_err)
+    except BaseException:
+        try:
+            wave.unlink()
+        except OSError:
+            pass
+        raise
     first_pts = first_video_pts(clip, ffmpeg)
     cuts = sorted({max(round((float(m) - first_pts) / FRAME), 0)
                    for m in re.findall(r"pts_time:([0-9.]+)", scene_err)})
@@ -434,13 +482,16 @@ def thumbs(segs, a: float, b: float, count: int, out_dir: Path, ffmpeg: str) -> 
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
     first = frame_time(segs, a)
     k = max(round(max(round((b - a) / FRAME), 1) / count), 1)
+    timeout = ffmpeg_timeout(b - a, minimum=60.0, factor=1.0, overhead=45.0, maximum=900.0)
     try:
         subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *open_range_args(segs, a, b, work, skip_ahead=True, ffmpeg=ffmpeg),
                         "-map", "0:v:0", "-vf", f"select='not(mod(n\\,{k}))',scale=192:108",
                         "-fps_mode", "passthrough", "-frames:v", str(count), "-q:v", "5",
                         str(out_dir / "%04d.jpg")],
                        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       creationflags=NO_WINDOW)
+                       timeout=timeout, creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("ch04 縮圖製作逾時，請稍後重試") from None
     except subprocess.CalledProcessError as e:
         raise RuntimeError(_ffmpeg_error_message(e)) from None
     finally:

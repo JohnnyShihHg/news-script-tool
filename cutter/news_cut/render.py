@@ -9,7 +9,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, archive_old_clip, open_range_args
+from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, archive_old_clip, ffmpeg_timeout, open_range_args
+
+PROBE_TIMEOUT = 30.0
 
 ILLEGAL = re.compile(r'[\\/:*?"<>|]')
 OUTPUT_FPS = "30000/1001"   # 12/08: same as ch04, frame for frame (30 added a repeated frame every ~33 s)
@@ -27,27 +29,33 @@ def safe_name(title: str) -> str:
 
 @functools.lru_cache(maxsize=8)
 def has_nvenc(ffmpeg: str) -> bool:
-    probe = subprocess.run(
-        [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=1920x1080:d=0.1",
-         "-c:v", "h264_nvenc", "-f", "null", "-"],
-        capture_output=True, creationflags=NO_WINDOW)
-    return probe.returncode == 0
+    try:
+        probe = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=1920x1080:d=0.1",
+             "-c:v", "h264_nvenc", "-f", "null", "-"],
+            capture_output=True, timeout=PROBE_TIMEOUT, creationflags=NO_WINDOW)
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 @functools.lru_cache(maxsize=8)
 def has_cuda_pipeline(ffmpeg: str) -> bool:
     """True when this ffmpeg + GPU driver supports full zero-copy CUDA decode/deinterlace/overlay + NVENC p3."""
-    probe = subprocess.run(
-        [ffmpeg, "-hide_banner", "-loglevel", "error",
-         "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
-         "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
-         "-filter_complex",
-         f"[0:v]format=nv12,hwupload_cuda,{CUDA_DEINT_FILTER}[v];"
-         "[1:v]format=yuva420p,hwupload_cuda[b];"
-         "[v][b]overlay_cuda=eof_action=repeat[o]",
-         "-map", "[o]", "-c:v", "h264_nvenc", "-preset", NVENC_PRESET, "-frames:v", "1", "-f", "null", "-"],
-        capture_output=True, creationflags=NO_WINDOW)
-    return probe.returncode == 0
+    try:
+        probe = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error",
+             "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
+             "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
+             "-filter_complex",
+             f"[0:v]format=nv12,hwupload_cuda,{CUDA_DEINT_FILTER}[v];"
+             "[1:v]format=yuva420p,hwupload_cuda[b];"
+             "[v][b]overlay_cuda=eof_action=repeat[o]",
+             "-map", "[o]", "-c:v", "h264_nvenc", "-preset", NVENC_PRESET, "-frames:v", "1", "-f", "null", "-"],
+            capture_output=True, timeout=PROBE_TIMEOUT, creationflags=NO_WINDOW)
+        return probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def cuda_input_args() -> list[str]:
@@ -93,18 +101,19 @@ def run_with_cuda_fallback(
     nvenc: bool | None = None,
     cuda: bool | None = None,
     run_fn=None,
+    timeout: float = 300.0,
 ) -> None:
-    """Run `build_cmd(use_nvenc, use_cuda)` and automatically fall back to CPU filters if CUDA fails."""
+    """Run `build_cmd(use_nvenc, use_cuda)` and automatically fall back to CPU filters if CUDA fails or hangs."""
     runner = run_fn or subprocess.run
     use_nvenc, use_cuda = resolve_accel(ffmpeg, nvenc=nvenc, cuda=cuda)
     cmd = build_cmd(use_nvenc, use_cuda)
     try:
-        runner(cmd, check=True, creationflags=NO_WINDOW)
-    except subprocess.CalledProcessError:
+        runner(cmd, check=True, timeout=timeout, creationflags=NO_WINDOW)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         if not use_cuda or cuda is True:
             raise
         fallback_nvenc, _ = resolve_accel(ffmpeg, nvenc=nvenc, cuda=False)
-        runner(build_cmd(fallback_nvenc, False), check=True, creationflags=NO_WINDOW)
+        runner(build_cmd(fallback_nvenc, False), check=True, timeout=timeout, creationflags=NO_WINDOW)
 
 
 def _build_render_cmd(
@@ -144,10 +153,11 @@ def render(segments: list[Segment], start: float, end: float, bar_png: str, out:
            nvenc: bool | None = None, cuda: bool | None = None) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
+    timeout = ffmpeg_timeout(end - start, minimum=90.0, factor=1.5, overhead=60.0)
     try:
         run_with_cuda_fallback(
             lambda un, uc: _build_render_cmd(segments, start, end, bar_png, out, work, ffmpeg, audio_track, un, uc),
-            ffmpeg, nvenc=nvenc, cuda=cuda, run_fn=subprocess.run,
+            ffmpeg, nvenc=nvenc, cuda=cuda, run_fn=subprocess.run, timeout=timeout,
         )
         return out
     finally:

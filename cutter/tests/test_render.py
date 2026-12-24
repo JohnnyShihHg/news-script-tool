@@ -143,5 +143,156 @@ class RenderPipelineTests(unittest.TestCase):
         self.assertLess(graph.index("scale_cuda=format=yuv420p"), graph.index("bwdif_cuda="))
 
 
+class FfmpegTimeoutTests(unittest.TestCase):
+    def setUp(self) -> None:
+        render.has_nvenc.cache_clear()
+        render.has_cuda_pipeline.cache_clear()
+
+    def tearDown(self) -> None:
+        render.has_nvenc.cache_clear()
+        render.has_cuda_pipeline.cache_clear()
+
+    def _make_fake_popen(self, behave):
+        procs = []
+
+        class _FakePopen:
+            def __init__(self, args, **kw):
+                self.args = [str(a) for a in args]
+                self.mode = behave(self.args)
+                self.killed = False
+                self.reaped = False
+                self.timeouts: list[float] = []
+                self.returncode = None if self.mode == "hang" else self.mode
+                if self.returncode == 0 and self.args[-1].endswith(".mp4"):
+                    Path(self.args[-1]).write_bytes(b"OK")
+                procs.append(self)
+
+            def _wait_or_timeout(self, timeout):
+                if self.returncode is None:
+                    if timeout is None:
+                        self.kill()
+                        raise AssertionError(f"missing timeout for {self.args[:4]}")
+                    self.timeouts.append(timeout)
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                self.reaped = True
+
+            def communicate(self, input=None, timeout=None):
+                self._wait_or_timeout(timeout)
+                return ("", "")
+
+            def wait(self, timeout=None):
+                self._wait_or_timeout(timeout)
+                return self.returncode
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                if self.returncode is None:
+                    self.killed = True
+                    self.returncode = 1
+
+            terminate = kill
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                if self.returncode is None:
+                    self.kill()
+                self.reaped = True
+
+        return _FakePopen, procs
+
+    def test_p1_13_render_timeout_scales_with_duration_and_cleans_up_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            segs = [
+                Segment(root / "a.mp4", 36000.0),
+                Segment(root / "b.mp4", 36600.0),
+                Segment(root / "c.mp4", 37200.0),
+            ]
+            for s in segs:
+                s.path.write_bytes(b"x")
+
+            def measure(sec: float) -> float:
+                fake_popen, procs = self._make_fake_popen(lambda cmd: 1 if "lavfi" in cmd else "hang")
+                with mock.patch("subprocess.Popen", fake_popen), mock.patch.object(tempfile, "tempdir", str(tmp_dir)):
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        render.render(segs, 36010.0, 36010.0 + sec, "bar.png", root / "out.mp4", ffmpeg="ff_scale/ffmpeg.exe")
+                hung = [p for p in procs if p.mode == "hang"]
+                self.assertTrue(hung)
+                for p in hung:
+                    self.assertTrue(p.killed and p.reaped)
+                self.assertEqual(list(tmp_dir.iterdir()), [])
+                return max(hung[-1].timeouts)
+
+            t30 = measure(30.0)
+            t900 = measure(900.0)
+            self.assertGreaterEqual(t30, 60.0)
+            self.assertGreaterEqual(t900, 300.0)
+            self.assertGreater(t900, t30)
+
+    def test_p1_13_cuda_timeout_falls_back_to_cpu(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            segs = [Segment(root / "a.mp4", 36000.0)]
+            segs[0].path.write_bytes(b"x")
+            fake_popen, procs = self._make_fake_popen(
+                lambda cmd: 0 if "lavfi" in cmd else ("hang" if "cuda" in cmd else 0)
+            )
+            with mock.patch("subprocess.Popen", fake_popen):
+                out = render.render(segs, 36010.0, 36040.0, "bar.png", root / "out.mp4", ffmpeg="ff_cuda/ffmpeg.exe")
+            self.assertEqual(out.read_bytes(), b"OK")
+            hung = [p for p in procs if p.mode == "hang"]
+            self.assertEqual(len(hung), 1)
+            self.assertTrue(hung[0].killed and hung[0].reaped)
+
+    def test_p1_13_preview_marks_timeout_kills_both_children_and_cleans_wave(self) -> None:
+        from news_cut import review
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clip = root / "pv.mp4"
+            clip.write_bytes(b"x")
+            wave = root / "pv.wave.png"
+            wave.write_bytes(b"partial")
+            fake_popen, procs = self._make_fake_popen(lambda _cmd: "hang")
+            with mock.patch("subprocess.Popen", fake_popen):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    review.preview_marks(clip, "ffmpeg")
+            self.assertEqual(len(procs), 2)
+            for p in procs:
+                self.assertTrue(p.killed and p.reaped)
+                self.assertTrue(p.timeouts and max(p.timeouts) <= 7200)
+            self.assertFalse(wave.exists())
+
+    def test_p1_13_index_and_proxy_timeouts_have_sufficient_floor_and_clean_up(self) -> None:
+        from news_cut import index, proxy
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            seg = Segment(root / "ch04---2026_12_24---10_00_00---.mp4", 36000.0)
+            seg.path.write_bytes(b"x")
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            fake_popen, procs = self._make_fake_popen(lambda _cmd: "hang")
+            with mock.patch("subprocess.Popen", fake_popen), mock.patch.object(tempfile, "tempdir", str(tmp_dir)):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    index.index_segment(seg, root / "cache", lambda _p: "", "ff_idx/ffmpeg.exe")
+            self.assertEqual(list(tmp_dir.iterdir()), [])
+            self.assertEqual(list((root / "cache").glob("*.json")) if (root / "cache").exists() else [], [])
+            idx_ff = [p for p in procs if "10_00_00" in " ".join(p.args) and "ffmpeg" in p.args[0]]
+            self.assertTrue(idx_ff and max(idx_ff[0].timeouts) >= 120)
+
+            fake_popen2, procs2 = self._make_fake_popen(lambda cmd: 1 if "lavfi" in cmd else "hang")
+            with mock.patch("subprocess.Popen", fake_popen2):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    proxy.make(seg, root / "p.mp4", "ff_px/ffmpeg.exe")
+            px_ff = [p for p in procs2 if p.mode == "hang"]
+            self.assertTrue(px_ff and max(px_ff[0].timeouts) >= 180)
+            self.assertFalse((root / "p.part.mp4").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

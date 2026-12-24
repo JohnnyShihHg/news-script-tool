@@ -181,9 +181,18 @@
       const mm = String(Math.floor(sec / 60)).padStart(2, "0");
       const ss = String(sec % 60).padStart(2, "0");
       const thumb = g?.thumb ? "＋封面" : "";
-      return `第 ${g.group} 支（${g.located}/${g.total} 則，${mm}:${ss}${thumb}）`;
+      const unrendered = g?.rendered === false && (Array.isArray(g?.still_recording) && g.still_recording.length > 0);
+      return unrendered
+        ? `第 ${g.group} 支（還沒錄完，未輸出）`
+        : `第 ${g.group} 支（${g.located}/${g.total} 則，${mm}:${ss}${thumb}）`;
     });
     const dir = res?.output_dir ? `，輸出：${res.output_dir}` : "";
+    const warn = String(res?.warning || "").trim();
+    const still = Array.isArray(res?.still_recording) ? res.still_recording : [];
+    if (warn || still.length > 0) {
+      const note = warn || `ch04 錄影還沒錄完（${still.map((s) => s.slug).filter(Boolean).join("、")}），請稍後再剪`;
+      return `⚠ 晚報剪輯未全數完成：${note}｜${parts.join("、")}${dir}`;
+    }
     return `✅ 晚報剪輯完成：${parts.join("、")}${dir}`;
   }
 

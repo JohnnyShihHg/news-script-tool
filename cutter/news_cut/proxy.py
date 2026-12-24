@@ -31,6 +31,7 @@ ALIVE_SECONDS = 90          # App 每 30 秒寫一次；超過這麼久沒寫＝
 KEEP_HOURS = 20             # 「保留一天」：07:00–01:00 是 18 小時
 MIN_FREE_GB = 20            # 磁碟剩不到這麼多就不轉（-g 15 cq 32 約每 10 分鐘 130 MB，整天約 12–14 GB）
 SEGMENT_SECONDS = 600
+PROXY_MAKE_TIMEOUT = 600.0  # 轉一個 10 分鐘預覽檔的逾時（足夠 CPU/GPU 負載）
 PROXY_GOP = 15              # 每 0.5 秒一個關鍵格，無 B-frame：兼顧體積、-c copy 預覽與逐格微調
 VIDEO_FILTER = "bwdif=mode=send_frame:parity=tff,scale=960:540"
 CUDA_VIDEO_FILTER = f"{CUDA_DEINT_FILTER},scale_cuda=960:540"
@@ -109,6 +110,7 @@ def make(
             nvenc=nvenc,
             cuda=cuda,
             run_fn=subprocess.run,
+            timeout=PROXY_MAKE_TIMEOUT,
         )
         os.replace(part, out)
     except Exception:

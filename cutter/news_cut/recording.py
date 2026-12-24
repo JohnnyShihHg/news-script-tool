@@ -19,6 +19,20 @@ NO_WINDOW = subprocess.CREATE_NO_WINDOW
 FRAME = 1001 / 30000          # ch04 is constant 29.97 (12/08: every frame exactly this far apart)
 HALF_FRAME = FRAME / 2
 SEEK_LEAD = 3.0               # joined reads start this far before the cut; more than one keyframe gap
+FFMPEG_MAX_TIMEOUT = 7200.0   # 上限 2 小時，避免任何外部程式永久卡住
+FFPROBE_TIMEOUT = 180.0
+
+
+def ffmpeg_timeout(
+    duration: float,
+    *,
+    minimum: float = 60.0,
+    factor: float = 1.5,
+    overhead: float = 45.0,
+    maximum: float = FFMPEG_MAX_TIMEOUT,
+) -> float:
+    """Compute a bounded subprocess timeout (seconds) scaled to footage duration."""
+    return min(max(minimum, max(duration, 0.0) * factor + overhead), maximum)
 
 
 @dataclass(frozen=True)
@@ -138,7 +152,14 @@ def concat_list(segments: list[Segment], lead: float = 0.0) -> str:
     return "".join(lines)
 
 
-def ffprobe_keyframes(path: Path, ffmpeg: str = "", read_intervals: str = "", *, check: bool = False) -> list[float]:
+def ffprobe_keyframes(
+    path: Path,
+    ffmpeg: str = "",
+    read_intervals: str = "",
+    *,
+    check: bool = False,
+    timeout: float = FFPROBE_TIMEOUT,
+) -> list[float]:
     """Return keyframe pts_time values for `path` using the sibling ffprobe binary."""
     # read at call time: auto.load_config fills it from config.json when the tool did not pass one
     ff = ffmpeg or os.environ.get("NEWS_CUT_FFMPEG", "") or DEFAULT_FFMPEG
@@ -147,7 +168,7 @@ def ffprobe_keyframes(path: Path, ffmpeg: str = "", read_intervals: str = "", *,
     if read_intervals:
         cmd += ["-read_intervals", read_intervals]
     cmd += ["-show_entries", "frame=pts_time", "-of", "csv=p=0", str(path)]
-    r = subprocess.run(cmd, capture_output=True, text=True, check=check, creationflags=NO_WINDOW)
+    r = subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=timeout, creationflags=NO_WINDOW)
     return [float(x) for raw in r.stdout.split() if (x := raw.strip(",")).replace(".", "", 1).isdigit()]
 
 
@@ -160,7 +181,7 @@ def keyframe_before(path: Path, t: float, ffmpeg: str = "") -> float:
         return 0.0
     try:
         keys = [p for p in ffprobe_keyframes(path, ffmpeg, f"{max(t - 10, 0):.3f}%{t + 0.001:.3f}") if p <= t]
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return 0.0
     return max(keys) if keys else 0.0
 

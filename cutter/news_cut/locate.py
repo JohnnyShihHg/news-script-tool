@@ -23,7 +23,7 @@ except ImportError:
     _fuzz = None
 
 from .index import Row
-from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, open_range_args
+from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, ffmpeg_timeout, open_range_args
 
 LIVE_STYLES = {"live", "slive", "sl", "4g", "sng", "推播", "推稿標", "連線", "旋風", "閃電", "海神", "dl", "dlive", "直進", "tel", "電連", "電聯", "d"}
 TITLE_HIT = 0.6            # bigram overlap for a confident match (same as the 關鍵 tool)
@@ -155,8 +155,11 @@ def scene_peaks(segments: list[Segment], a: float, b: float, crop: str, threshol
     """(time, score) of picture changes in [a, b], at full frame rate."""
     args = [ffmpeg, "-hide_banner", "-nostats", *open_range_args(segments, a, b, work, skip_ahead=True, ffmpeg=ffmpeg), "-map", "0:v:0", "-an",
             "-vf", f"bwdif,{crop},scale=320:-2,select='gt(scene,{threshold})',metadata=print:file=-", "-f", "null", "-"]
-    out = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace",
-                         creationflags=NO_WINDOW).stdout
+    out = subprocess.run(
+        args, capture_output=True, encoding="utf-8", errors="replace",
+        timeout=ffmpeg_timeout(b - a, minimum=60.0, factor=2.0, overhead=30.0, maximum=1800.0),
+        creationflags=NO_WINDOW,
+    ).stdout
     times = re.findall(r"pts_time:([\d.]+)", out)
     scores = re.findall(r"scene_score=([\d.]+)", out)
     return [(a + float(t), float(s)) for t, s in zip(times, scores)]
