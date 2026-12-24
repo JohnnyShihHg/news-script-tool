@@ -279,3 +279,80 @@ fn stable_rounds_of_one_writes_at_once() {
     let s = g.step("1200", &rows(&normal(), "12:44:20"), t("12:44:20"), &cfg);
     assert!(s.holds.is_empty());
 }
+
+#[test]
+fn suspect_keeps_suspect_status_across_key_change_without_triggering_cooldown() {
+    let mut g = Guard::default();
+    warm(&mut g);
+    // 12:45:20 搬稿異常：M1～M3 標為可疑並進入冷卻（quiet = 0）。
+    let s = g.step("1200", &rows(&moved(), "12:45:20"), t("12:45:20"), &CFG);
+    assert_eq!(s.holds.get("M1"), Some(&Hold::Suspect));
+    assert!(s.cooling);
+
+    // 12:46:20（第 1 輪平靜）：M1 重存換 key 成 M1-v2，slug 仍是 M1。
+    // 要沿用可疑狀態，且不能算新異常或重置冷卻計數。
+    let mut r1 = rows(&moved(), "12:46:20");
+    r1.iter_mut().find(|r| r.key == "M1").unwrap().key = "M1-v2".into();
+    let s = g.step("1200", &r1, t("12:46:20"), &CFG);
+    assert!(s.anomaly.is_none(), "換 key 不應重觸異常：{:?}", s.anomaly);
+    assert!(s.new_suspects.is_empty(), "不應重複記為新可疑：{:?}", s.new_suspects);
+    assert_eq!(s.holds.get("M1-v2"), Some(&Hold::Suspect));
+    assert!(s.cooling);
+
+    // 12:47:20（第 2 輪）、12:48:20（第 3 輪）：若 12:46:20 沒被重置，第 3 輪就應解除冷卻。
+    let mut r2 = rows(&moved(), "12:47:20");
+    r2.iter_mut().find(|r| r.key == "M1").unwrap().key = "M1-v2".into();
+    assert!(g.step("1200", &r2, t("12:47:20"), &CFG).cooling);
+
+    let mut r3 = rows(&moved(), "12:48:20");
+    r3.iter_mut().find(|r| r.key == "M1").unwrap().key = "M1-v2".into();
+    let s = g.step("1200", &r3, t("12:48:20"), &CFG);
+    assert!(!s.cooling, "12:46:20 換 key 不得延長冷卻");
+    assert_eq!(s.holds.get("M1-v2"), Some(&Hold::Suspect));
+
+    // 冷卻結束後 12:49:20：M1 再換 key 成 M1-v3，仍須保持可疑，且不啟動新冷卻。
+    let mut r4 = rows(&moved(), "12:49:20");
+    r4.iter_mut().find(|r| r.key == "M1").unwrap().key = "M1-v3".into();
+    let s = g.step("1200", &r4, t("12:49:20"), &CFG);
+    assert!(s.anomaly.is_none() && !s.cooling);
+    assert_eq!(s.holds.get("M1-v3"), Some(&Hold::Suspect));
+
+    // 12:53:00 製作人重設硬時間、M1-v3 真的播到（12:52:00）：解除可疑。
+    let mut r5 = rows(&normal(), "12:53:00");
+    r5.iter_mut().find(|r| r.key == "M1").unwrap().key = "M1-v3".into();
+    let s = g.step("1200", &r5, t("12:53:00"), &CFG);
+    assert!(!g.is_suspect("M1-v3"));
+    assert_ne!(s.holds.get("M1-v3"), Some(&Hold::Suspect));
+}
+
+#[test]
+fn zero_length_structure_row_like_cm3_stays_exempt_but_real_story_triggers_suspect() {
+    let row = |k: &str, slug: &str, c: &str, aired: bool| RowObs {
+        key: k.into(),
+        slug: slug.into(),
+        cume: t(c),
+        aired,
+    };
+    let (before, _) = swap_rounds();
+
+    // 0:00 的 =====CM3===== 結構列維持豁免，不觸發異常與可疑。
+    let mut with_cm = before.clone();
+    with_cm.insert(3, row("CM-ins", "=====CM3=====", "15:09:52", true));
+    let mut g = Guard::default();
+    g.step("1500", &before, t("15:21:31"), &CFG);
+    g.step("1500", &before, t("15:22:31"), &CFG);
+    let s = g.step("1500", &with_cm, t("15:23:32"), &CFG);
+    assert!(s.anomaly.is_none(), "{:?}", s.anomaly);
+    assert!(!s.cooling && s.new_suspects.is_empty());
+
+    // 0:00 的實體新聞稿（如 LIVE／直進／氣象／SOT）插進已播出範圍前，必須觸發異常並標可疑。
+    let mut with_story = before.clone();
+    with_story.insert(3, row("LIVE-ins", "合成直進1500", "15:09:52", true));
+    let mut g2 = Guard::default();
+    g2.step("1500", &before, t("15:21:31"), &CFG);
+    g2.step("1500", &before, t("15:22:31"), &CFG);
+    let s = g2.step("1500", &with_story, t("15:23:32"), &CFG);
+    assert!(s.anomaly.is_some());
+    assert!(s.cooling);
+    assert_eq!(s.holds.get("LIVE-ins"), Some(&Hold::Suspect));
+}

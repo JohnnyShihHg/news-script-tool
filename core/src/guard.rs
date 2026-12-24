@@ -98,6 +98,13 @@ pub struct Step {
     pub new_suspects: Vec<String>,
 }
 
+/// 空白列或 `=` 開頭的結構列（如 `=====CM3=====`）才適用 0:00 豁免；
+/// 實體新聞稿（LIVE／直進／氣象／SOT 等）即使長度 0:00 也不豁免。
+fn is_structure_slug(slug: &str) -> bool {
+    let s = slug.trim();
+    s.is_empty() || s.starts_with(['=', '＝'])
+}
+
 #[derive(Debug, Default)]
 pub struct Guard {
     show: Option<String>,
@@ -130,7 +137,7 @@ impl Guard {
             return true;
         }
         let slug = slug.trim();
-        !slug.is_empty() && self.suspects.values().any(|s| s.show == show && s.slug == slug)
+        !slug.is_empty() && self.suspects.values().any(|s| s.show == show && s.slug.trim() == slug)
     }
 
     /// 目前所有可疑稿，依節次、時間排序（App 顯示用）。
@@ -155,27 +162,67 @@ impl Guard {
         let th = cfg.threshold;
         let aired: Vec<&RowObs> = rows.iter().filter(|r| r.aired).collect();
         let frontier = aired.iter().map(|r| r.cume).max();
-        // 豁免不屬「往過去插播」的新列：同位置換新 ID（換稿）或與下一列同時間的 0 長度空白列。
+        let by_key: HashMap<&str, &RowObs> = rows.iter().map(|r| (r.key.as_str(), r)).collect();
+
+        // 0. 同一節次內的可疑稿重存換 key：沿用原可疑狀態與 frontier，
+        //    不視為新插播、不重觸或延長異常冷卻。
+        let mut missing_suspects: Vec<(i64, String)> = self
+            .suspects
+            .iter()
+            .filter(|(k, s)| s.show == show && !by_key.contains_key(k.as_str()) && !s.slug.trim().is_empty())
+            .map(|(k, s)| (s.cume, k.clone()))
+            .collect();
+        missing_suspects.sort();
+        let mut migrated_suspects: HashSet<String> = HashSet::new();
+        let mut migrated_old_keys: HashSet<String> = HashSet::new();
+        for (_, old_key) in missing_suspects {
+            let Some(s) = self.suspects.get(&old_key) else { continue };
+            let target_slug = s.slug.trim();
+            let target_cume = s.cume;
+            let cand_key = aired
+                .iter()
+                .filter(|r| {
+                    r.slug.trim() == target_slug
+                        && !self.suspects.contains_key(&r.key)
+                        && !matches!(self.prev.get(&r.key), Some((_, true)))
+                        && !self.known.contains(&r.key)
+                })
+                .min_by_key(|r| (r.cume - target_cume).abs())
+                .map(|r| r.key.clone());
+            if let Some(new_key) = cand_key {
+                if let Some(s) = self.suspects.remove(&old_key) {
+                    self.suspects.insert(new_key.clone(), s);
+                    migrated_suspects.insert(new_key);
+                    migrated_old_keys.insert(old_key);
+                }
+            }
+        }
+
+        // 豁免不屬「往過去插播」的新列：同位置換新 ID（換稿）或與下一列同時間的 0 長度結構列（空白／`=` 開頭）。
         let present: HashSet<&str> = aired.iter().map(|r| r.key.as_str()).collect();
         let vanished: Vec<(&str, i64)> = self
             .prev
             .iter()
-            .filter(|(k, (_, a))| *a && !present.contains(k.as_str()))
-            .filter_map(|(k, (c, _))| self.prev_slug.get(k).filter(|s| !s.is_empty()).map(|s| (s.as_str(), *c)))
+            .filter(|(k, (_, a))| *a && !present.contains(k.as_str()) && !migrated_old_keys.contains(k.as_str()))
+            .filter_map(|(k, (c, _))| self.prev_slug.get(k).filter(|s| !s.trim().is_empty()).map(|s| (s.as_str(), *c)))
             .collect();
         let benign: HashSet<&str> = rows
             .iter()
             .enumerate()
             .filter(|(_, r)| r.aired && !matches!(self.prev.get(&r.key), Some((_, true))))
             .filter(|(i, r)| {
-                let zero_len = rows.get(i + 1).is_some_and(|next| next.cume == r.cume);
-                let replaced = !r.slug.is_empty() && vanished.iter().any(|(s, c)| *s == r.slug && (r.cume - c).abs() <= th);
+                let zero_len = is_structure_slug(&r.slug) && rows.get(i + 1).is_some_and(|next| next.cume == r.cume);
+                let replaced = !r.slug.trim().is_empty()
+                    && vanished.iter().any(|(s, c)| s.trim() == r.slug.trim() && (r.cume - c).abs() <= th);
                 zero_len || replaced
             })
             .map(|(_, r)| r.key.as_str())
             .collect();
         let was_aired = |key: &str| {
-            matches!(self.prev.get(key), Some((_, true))) || self.known.contains(key) || benign.contains(key)
+            matches!(self.prev.get(key), Some((_, true)))
+                || self.known.contains(key)
+                || benign.contains(key)
+                || migrated_suspects.contains(key)
         };
 
         // 1. 異常偵測（要有上一輪才比）。
@@ -217,7 +264,6 @@ impl Guard {
             }
         }
         // 時間推進到邊界之後、或不再是已播出（製作人改回去了）：不再可疑。
-        let by_key: HashMap<&str, &RowObs> = rows.iter().map(|r| (r.key.as_str(), r)).collect();
         self.suspects.retain(|key, s| {
             if s.show != show {
                 return true;
@@ -326,7 +372,7 @@ impl Guard {
         let old_key = self
             .suspects
             .iter()
-            .find(|(_, s)| s.show == show && s.slug == slug)
+            .find(|(_, s)| s.show == show && s.slug.trim() == slug)
             .map(|(k, _)| k.clone());
         let Some(old_key) = old_key else {
             return false;

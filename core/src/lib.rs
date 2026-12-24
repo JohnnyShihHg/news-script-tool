@@ -20,14 +20,19 @@ pub const NO_BODY_PASS_NOTE: &str = "，沒有稿頭內文也寫入";
 
 fn needs_manual(mut entry: NewsEntry, force: bool, cfg: &Config) -> Outcome {
     let class = clean::classify_style(&entry.style, &cfg.filter);
-    // 氣象稿無稿頭內文也寫入（先留待補稿加記號等 App 補氣象署概況後由 pass_weather_without_body 移入通過）；BS 照樣濾除、force 優先。
-    if let Some(term) = clean::no_body_pass_term(&entry.slug, &cfg.filter) {
-        match class {
-            StyleClass::Blocked if !force => return Outcome::FilteredByStyle(entry),
-            StyleClass::Unknown if !force => {}
-            _ => entry.warnings.push(format!("slug 含「{term}」{NO_BODY_PASS_NOTE}")),
+    // 有標題但沒稿頭內文的氣象稿也自動寫入（先留待補稿加記號，等 App 補氣象署概況後由
+    // pass_weather_without_body 移入通過）；沒標題或已有內文的不加記號，留人工審查。
+    // BS 照樣濾除、force 優先。
+    let eligible_no_body_pass = !entry.title.trim().is_empty() && entry.body.trim().is_empty();
+    if eligible_no_body_pass {
+        if let Some(term) = clean::no_body_pass_term(&entry.slug, &cfg.filter) {
+            match class {
+                StyleClass::Blocked if !force => return Outcome::FilteredByStyle(entry),
+                StyleClass::Unknown if !force => {}
+                _ => entry.warnings.push(format!("slug 含「{term}」{NO_BODY_PASS_NOTE}")),
+            }
+            return Outcome::NeedsManualContent(entry);
         }
-        return Outcome::NeedsManualContent(entry);
     }
     match class {
         StyleClass::Blocked if !force => Outcome::FilteredByStyle(entry),
@@ -35,12 +40,15 @@ fn needs_manual(mut entry: NewsEntry, force: bool, cfg: &Config) -> Outcome {
     }
 }
 
-/// 待補稿裡標記為 `NO_BODY_PASS_NOTE` 的氣象稿移到通過；須在 App 補完氣象署內文後呼叫。
+/// 待補稿裡標記為 `NO_BODY_PASS_NOTE` 且有標題的氣象稿移到通過；須在 App 補完氣象署內文後呼叫。
 pub fn pass_weather_without_body(summary: &mut ImportSummary) {
     let manual = std::mem::take(&mut summary.needs_manual);
     for o in manual {
         match o {
-            Outcome::NeedsManualContent(mut e) if e.warnings.iter().any(|w| w.ends_with(NO_BODY_PASS_NOTE)) => {
+            Outcome::NeedsManualContent(mut e)
+                if !e.title.trim().is_empty()
+                    && e.warnings.iter().any(|w| w.ends_with(NO_BODY_PASS_NOTE)) =>
+            {
                 let filled = !e.body.trim().is_empty();
                 e.warnings.retain(|w| !w.contains("需人工補") && !(filled && w.ends_with(NO_BODY_PASS_NOTE)));
                 summary.passed.push(e);

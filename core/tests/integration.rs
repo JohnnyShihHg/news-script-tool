@@ -863,3 +863,38 @@ fn a_zhijin_story_passes_with_the_latest_prefix() {
     let e = passed(outcome_of("蔣萬安直進", "直進", ""));
     assert_eq!(e.title, "最新》合成標題文字");
 }
+
+#[test]
+fn weather_without_title_stays_in_manual_review_even_after_pass_weather_without_body() {
+    let cfg = Config::default();
+
+    // 情境 1：沒標題、沒內文（有製作區字卡但找不到標題）→ 留在人工審查，不自動通過。
+    let no_title_no_body = "新聞名稱(標題): 淑麗報氣象0822\n樣式: LIVE\n累積時間: 08:22:00\n\
+        _______________________________________________________________\n\
+        [<\n[主播_淑麗]\n>]\n";
+    let mut s1 = import_files(&[("w1.txt".into(), no_title_no_body.into())], &cfg);
+    pass_weather_without_body(&mut s1);
+    assert_eq!((s1.passed.len(), s1.needs_manual.len()), (0, 1), "沒標題沒內文應留人工審查");
+
+    // 情境 2：沒標題（T2 空白）、但有稿頭內文 → 保留原內文並留在人工審查，不自動通過。
+    let no_title_with_body = "新聞名稱(標題): 淑麗報氣象0822\n樣式: LIVE\n累積時間: 08:22:00\n\
+        _______________________________________________________________\n\
+        [<\n[BAR_最新大]\nT2   \n>]\n記者原稿頭天氣內文。\n";
+    let mut s2 = import_files(&[("w2.txt".into(), no_title_with_body.into())], &cfg);
+    pass_weather_without_body(&mut s2);
+    assert_eq!((s2.passed.len(), s2.needs_manual.len()), (0, 1), "沒標題有內文應留人工審查");
+    let Outcome::NeedsManualContent(e2) = &s2.needs_manual[0] else {
+        panic!("expected NeedsManualContent");
+    };
+    assert_eq!(e2.title, "");
+    assert_eq!(e2.body, "記者原稿頭天氣內文。");
+
+    // 情境 3：有標題、沒內文 → 維持自動寫入（移入通過）。
+    let with_title_no_body = "新聞名稱(標題): 淑麗報氣象0822\n樣式: LIVE\n累積時間: 08:22:00\n\
+        _______________________________________________________________\n\
+        [<\n[BAR]\nT2合成氣象標題\n>]\n";
+    let mut s3 = import_files(&[("w3.txt".into(), with_title_no_body.into())], &cfg);
+    pass_weather_without_body(&mut s3);
+    assert_eq!((s3.passed.len(), s3.needs_manual.len()), (1, 0), "有標題沒內文維持自動寫入");
+    assert_eq!(s3.passed[0].title, "最新》合成氣象標題");
+}

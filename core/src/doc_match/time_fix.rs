@@ -167,6 +167,9 @@ pub fn plan_time_corrections(
         let mut untimed = false;
         for &(n, text, in_prelist) in &lines {
             let folded: Vec<char> = text.chars().map(fold_char).collect();
+            if folded.iter().find(|c| !c.is_whitespace()) == Some(&'#') {
+                continue;
+            }
             let Some(end) = slug_end(&folded, &needle) else { continue };
             let start = end - needle.len();
             let prefix: String = folded[..start].iter().collect();

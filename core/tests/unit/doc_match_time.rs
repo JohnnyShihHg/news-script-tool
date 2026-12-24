@@ -206,3 +206,36 @@ fn fullwidth_digits_stay_fullwidth() {
     let p = fix("合成全形1800 SOT １８：０５：５２", &[row("合成全形1800", "18:01:51")]);
     assert_eq!(changes(&p), vec![("１８：０５：５２".into(), "１８：０１：５１".into())]);
 }
+
+#[test]
+fn hashtag_keyword_line_does_not_trigger_untimed_skip() {
+    for kw_line in ["#合成甲1800 #台北", "  ＃合成甲1800 #台北"] {
+        let body = format!("合成甲1800 SOT 18:05:52\n標題\n{kw_line}");
+        let p = fix(&body, &[row("合成甲1800", "18:01:51")]);
+        assert_eq!(changes(&p), vec![("18:05:52".into(), "18:01:51".into())], "{kw_line}");
+        assert!(p.skips.is_empty(), "{kw_line}: {:?}", p.skips);
+    }
+}
+
+#[test]
+fn slug_immediately_followed_by_style_or_bracket_is_still_corrected() {
+    let p = fix("合成甲1800(獨) 18:05:52", &[row("合成甲1800", "18:01:51")]);
+    assert_eq!(changes(&p), vec![("18:05:52".into(), "18:01:51".into())]);
+    for line in [
+        "合成甲1800短sot 18:05:52",
+        "合成甲1800SOT 18:05:52",
+        "合成甲1800-1 SOT 18:05:52",
+        "合成甲18002 SOT 18:05:52",
+    ] {
+        let p = fix(line, &[row("合成甲1800", "18:01:51")]);
+        assert!(p.corrections.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn shorter_slug_does_not_correct_longer_slug_with_cjk_or_ascii_suffix() {
+    let p = fix("合成大火延燒1800 SOT 18:04:00", &[row("合成大火", "18:06:00")]);
+    assert!(p.corrections.is_empty(), "中文接續不應改到較長 slug");
+    let p = fix("合成大火Live1800 SOT 18:04:00", &[row("合成大火", "18:06:00")]);
+    assert!(p.corrections.is_empty(), "英文接續不應改到較長 slug");
+}

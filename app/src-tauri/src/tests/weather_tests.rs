@@ -152,3 +152,47 @@ fn first_rank_wins_and_equal_rank_is_ambiguous() {
     let both = vec![make("淑麗報氣象0722"), make("淑麗報氣象0822"), make("代班報氣象0722")];
     assert_eq!(select_targets(&both), vec![Ok(0), Ok(1)]);
 }
+
+#[test]
+fn weather_with_body_or_without_title_is_not_overwritten_and_stays_for_review() {
+    let outlook = Ok(Outlook {
+        date: "2026-09-21".into(),
+        body: "今、明兩天氣象署概況。".into(),
+    });
+    let cfg = news_script_core::config::Config::default();
+
+    // 1. 有內文但沒標題（T2 空白）：不選進補稿、不覆蓋原內文、留在人工審查。
+    let with_body_no_title = "新聞名稱(標題): 淑麗報氣象0822\n樣式: LIVE\n修改時間: 2026/9/21 08:10:31\n\
+        _______________________________________________________________\n\
+        [<\n[BAR]\nT2   \n>]\n主播手寫氣象內文。\n";
+    let mut s1 = news_script_core::import_files(&[("w1.txt".into(), with_body_no_title.into())], &cfg);
+    assert!(select_targets(&s1.needs_manual).is_empty(), "已有內文且無標題不應選為補稿對象");
+    if let Outcome::NeedsManualContent(entry) = &mut s1.needs_manual[0] {
+        apply_outlook(entry, &outlook, "2026-09-21");
+        assert_eq!(entry.body, "主播手寫氣象內文。", "有內文不可被氣象署概況覆蓋");
+    }
+    news_script_core::pass_weather_without_body(&mut s1);
+    assert_eq!((s1.passed.len(), s1.needs_manual.len()), (0, 1));
+
+    // 2. 沒標題也沒內文：不選進補稿、留在人工審查。
+    let no_title_no_body = "新聞名稱(標題): 淑麗報氣象0822\n樣式: LIVE\n修改時間: 2026/9/21 08:10:31\n\
+        _______________________________________________________________\n\
+        [<\n[主播_淑麗]\n>]\n";
+    let mut s2 = news_script_core::import_files(&[("w2.txt".into(), no_title_no_body.into())], &cfg);
+    assert!(select_targets(&s2.needs_manual).is_empty(), "沒標題不應選為補稿對象");
+    news_script_core::pass_weather_without_body(&mut s2);
+    assert_eq!((s2.passed.len(), s2.needs_manual.len()), (0, 1));
+
+    // 3. 有標題沒內文：補入氣象署內文並移入通過（自動寫入）。
+    let title_no_body = "新聞名稱(標題): 淑麗報氣象0822\n樣式: LIVE\n修改時間: 2026/9/21 08:10:31\n\
+        _______________________________________________________________\n\
+        [<\n[BAR]\nT2合成氣象標題\n>]\n";
+    let mut s3 = news_script_core::import_files(&[("w3.txt".into(), title_no_body.into())], &cfg);
+    assert_eq!(select_targets(&s3.needs_manual), vec![Ok(0)]);
+    if let Outcome::NeedsManualContent(entry) = &mut s3.needs_manual[0] {
+        apply_outlook(entry, &outlook, "2026-09-21");
+    }
+    news_script_core::pass_weather_without_body(&mut s3);
+    assert_eq!((s3.passed.len(), s3.needs_manual.len()), (1, 0));
+    assert_eq!(s3.passed[0].body, "今、明兩天氣象署概況。");
+}

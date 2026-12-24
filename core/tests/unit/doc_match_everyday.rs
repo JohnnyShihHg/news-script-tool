@@ -300,3 +300,48 @@ fn date_and_time_divider_lines_never_falsely_match_a_real_slug() {
     // keyword), so it resolves to Removed rather than crashing or panicking.
     assert_eq!(r.status, MatchStatus::Removed);
 }
+
+#[test]
+fn numbered_or_hyphenated_sibling_slug_does_not_match_shorter_slug() {
+    for line in [
+        "某案1800-1 SOT 18:05:00",
+        "某案1800－1 SOT 18:05:00",
+        "某案18001 SOT 18:05:00",
+    ] {
+        let r = match_slug("某案1800", line, &refresh());
+        assert_eq!(r.status, MatchStatus::ToCut, "{line}");
+        assert_eq!(r.matched_line, None, "{line}");
+    }
+    // 同案兄弟稿寫在下面，不能蓋掉上面真正的這則。
+    let doc = "某案1800 SOT 18:00:00\n03 某案1800-1 SOT 18:05:00\n";
+    let r = match_slug("某案1800", doc, &refresh());
+    assert_eq!(r.status, MatchStatus::InDoc);
+    assert_eq!(r.matched_line.as_deref(), Some("某案1800 SOT 18:00:00"));
+}
+
+#[test]
+fn style_or_bracket_directly_after_slug_still_matches() {
+    for line in [
+        "某案1800短sot 18:05:00",
+        "某案1800SOT 18:05:00",
+        "某案1800(重) SOT 18:05:00",
+        "某案1800（獨） SOT 18:05:00",
+    ] {
+        let r = match_slug("某案1800", line, &refresh());
+        assert_eq!(r.status, MatchStatus::InDoc, "{line}");
+    }
+}
+
+#[test]
+fn hashtag_keyword_line_is_ignored_and_does_not_override_grab_new() {
+    let doc = "別的稿1800 SOT 18:05:00\n標題\n#某案1800 #台北\n";
+    assert_eq!(match_slug("某案1800", doc, &refresh()).status, MatchStatus::ToCut);
+
+    let fullwidth = "別的稿1800 SOT 18:05:00\n標題\n  ＃某案1800 #台北\n";
+    assert_eq!(match_slug("某案1800", fullwidth, &refresh()).status, MatchStatus::ToCut);
+
+    let grab_doc = "(抓新)某案1800 SOT 18:00:00\n標題\n#某案1800 #台北\n";
+    let r = match_entry("某案1800", "18:30:00", grab_doc, &refresh());
+    assert_eq!(r.status, MatchStatus::KeepRefresh);
+    assert_eq!(r.matched_line.as_deref(), Some("(抓新)某案1800 SOT 18:00:00"));
+}

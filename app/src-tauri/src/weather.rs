@@ -160,6 +160,18 @@ fn modified_date(entry: &NewsEntry) -> Option<String> {
 }
 
 fn apply_outlook(entry: &mut NewsEntry, response: &Result<Outlook, String>, today: &str) {
+    if !entry.body.trim().is_empty() {
+        entry
+            .warnings
+            .push("未補入氣象署內文：稿件已有內文，不覆蓋".to_string());
+        return;
+    }
+    if entry.title.trim().is_empty() {
+        entry
+            .warnings
+            .push("未補入氣象署內文：稿件沒有標題，留待人工審查".to_string());
+        return;
+    }
     match response {
         Ok(outlook) if outlook.date != today => entry.warnings.push(format!(
             "未補入氣象署內文：網站發布日期 {} 不是台灣今天 {today}",
@@ -200,6 +212,9 @@ fn select_target(manual: &[Outcome], slot: &str) -> Result<Option<usize>, Vec<us
         .enumerate()
         .filter_map(|(i, o)| {
             if let Outcome::NeedsManualContent(e) = o {
+                if !e.body.trim().is_empty() || e.title.trim().is_empty() {
+                    return None;
+                }
                 weather_rank(&e.slug).filter(|(s, _)| *s == slot).map(|(_, rank)| (i, rank))
             } else {
                 None

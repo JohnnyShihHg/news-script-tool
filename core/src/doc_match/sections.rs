@@ -123,7 +123,7 @@ pub(super) fn is_prelisted(slug: &str, matched_line: Option<&str>, today_section
     }
     let hay = fold_whitespace(line);
     let needle = fold_whitespace(slug);
-    let Some(idx) = hay.find(&needle) else { return false };
+    let Some(idx) = super::find_slug_in_folded(&hay, &needle) else { return false };
     if !strip_tel_marker(&hay[..idx]).eq_ignore_ascii_case("(x)") {
         return false;
     }

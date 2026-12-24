@@ -161,6 +161,23 @@ pub(super) fn is_claim_prefix(prefix: &str) -> bool {
     !matches!(s.to_ascii_lowercase().as_str(), "x" | "xx" | "no" | "ng" | "del" | "skip")
 }
 
+/// slug 結尾之後的字元是否屬於邊界：只擋緊接 ASCII 數字或 `-`（例 `某案1800-1`、`某案18001`），
+/// 放行緊接樣式或括號（`某案1800短sot`、`某案1800SOT`、`某案1800(…)`），避免漏認重複寫入。
+fn is_slug_end_boundary(next: Option<char>) -> bool {
+    !next.is_some_and(|c| c.is_ascii_digit() || c == '-')
+}
+
+/// 在已折半形的 `hay` 找第一個通過結尾邊界檢查的 `needle` 起始 byte index。
+pub(super) fn find_slug_in_folded(hay: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    hay.match_indices(needle).find_map(|(idx, _)| {
+        let next = hay[idx + needle.len()..].chars().next();
+        is_slug_end_boundary(next).then_some(idx)
+    })
+}
+
 /// `HH:MM:SS` → 秒。
 pub(super) fn clock_secs(s: &str) -> Option<i64> {
     let p: Vec<i64> = s.trim().split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;

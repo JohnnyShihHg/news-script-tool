@@ -1,7 +1,7 @@
 use super::sections::{is_prelisted, normalize_title, show_divider_key, DaySections};
 use super::{
-    broadcast_minute, clock_secs, is_claim_prefix, is_refresh_prefix, refresh_marker_minute,
-    strip_tel_marker, MatchResult, MatchStatus, ShowRange,
+    broadcast_minute, clock_secs, find_slug_in_folded, is_claim_prefix, is_refresh_prefix,
+    refresh_marker_minute, strip_tel_marker, MatchResult, MatchStatus, ShowRange,
 };
 use crate::text_fold::fold_whitespace;
 use once_cell::sync::Lazy;
@@ -139,7 +139,10 @@ fn show_minute(show: &str) -> Option<i64> {
 /// the slug is not on it.
 fn line_status(line: &str, ctx: &LineCtx<'_>) -> Option<MatchResult> {
     let hay = fold_whitespace(line);
-    let idx = hay.find(ctx.needle)?;
+    if hay.starts_with('#') {
+        return None;
+    }
+    let idx = find_slug_in_folded(&hay, ctx.needle)?;
     let prefix = strip_tel_marker(&hay[..idx]);
     let prefix = prefix.as_str();
     let line_time = time_after(&hay[idx + ctx.needle.len()..]);
