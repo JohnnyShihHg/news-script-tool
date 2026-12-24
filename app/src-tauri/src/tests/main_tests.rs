@@ -89,7 +89,10 @@ mod idle_reply_tests {
 }
 
 mod append_error_tests {
-    use crate::collab_bridge::{append_error_for_frontend, COLLAB_EVAL_TIMEOUT};
+    use crate::collab_bridge::{
+        append_error_for_frontend, compare_error_for_frontend,
+        pre_write_scrape_error_for_frontend, COLLAB_EVAL_TIMEOUT,
+    };
 
     #[test]
     fn a_write_reply_timeout_is_not_a_failure_that_stops_auto_refresh() {
@@ -98,6 +101,25 @@ mod append_error_tests {
         assert!(msg.starts_with("[未就緒]"), "{msg}");
         // 其他錯誤（例如沒有 Quill）照舊原樣回傳，前端照舊停掉自動刷新。
         assert_eq!(append_error_for_frontend("找不到編輯器"), "找不到編輯器");
+    }
+
+    #[test]
+    fn compare_timeout_is_tagged_for_retry_while_window_closed_stays_fatal() {
+        let msg = compare_error_for_frontend(COLLAB_EVAL_TIMEOUT);
+        assert!(msg.starts_with("[比對逾時]"), "{msg}");
+        assert!(msg.contains("10 秒"), "{msg}");
+        let not_open = "還沒開啟協作工具視窗，請先點「開啟協作工具」。";
+        assert_eq!(compare_error_for_frontend(not_open), not_open);
+    }
+
+    #[test]
+    fn pre_write_scrape_timeout_retries_without_claiming_maybe_written() {
+        let msg = pre_write_scrape_error_for_frontend(COLLAB_EVAL_TIMEOUT);
+        assert!(msg.starts_with("[比對逾時]"), "{msg}");
+        assert!(msg.contains("尚未送出寫入"), "{msg}");
+        assert!(!msg.contains("可能已經寫進文件"), "{msg}");
+        let not_open = "還沒開啟協作工具視窗，請先點「開啟協作工具」。";
+        assert_eq!(pre_write_scrape_error_for_frontend(not_open), not_open);
     }
 }
 

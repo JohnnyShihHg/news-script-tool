@@ -4,8 +4,9 @@ use crate::aired_events::{
     normalize_aired, record_aired_events_now, AiredEventInput, AiredEventSource,
 };
 use crate::collab_bridge::{
-    append_error_for_frontend, collab_turn, eval_in_collab_and_wait, eval_in_collab_locked,
-    scrape_collab_text, COLLAB_EVAL_TIMEOUT,
+    append_error_for_frontend, collab_turn, compare_error_for_frontend, eval_in_collab_and_wait,
+    eval_in_collab_locked, pre_write_scrape_error_for_frontend, scrape_collab_text,
+    COLLAB_EVAL_TIMEOUT,
 };
 use crate::collab_scripts::{build_append_script, build_correct_script, SCRAPE_SCRIPT};
 use crate::storage::{app_subdir, atomic_write, log_decision};
@@ -303,7 +304,9 @@ pub async fn append_to_collab_doc_checked(
         inews::broadcast_days(inews::taipei_now(), &cfg.inews.broadcast_day_start);
 
     let _turn = collab_turn(&state).await?;
-    let doc_text = eval_in_collab_locked(&app, &state, SCRAPE_SCRIPT).await?;
+    let doc_text = eval_in_collab_locked(&app, &state, SCRAPE_SCRIPT)
+        .await
+        .map_err(|e| pre_write_scrape_error_for_frontend(&e))?;
     if let Some(left) = bulk_check(&state, &doc_text, &today, &cfg) {
         return Err(format!(
             "[未就緒] 協作文件剛有大量變動（有人整段貼上或刪除），等 {left} 秒文件穩定再寫入。"
@@ -606,7 +609,9 @@ pub async fn compare_with_collab_doc(
         day_sections, match_in_days, normalize_title, previous_day_lines, EntryQuery, MatchStatus,
     };
     require_main_window(&window)?;
-    let doc_text = scrape_collab_text(&app, &state).await?;
+    let doc_text = scrape_collab_text(&app, &state)
+        .await
+        .map_err(|e| compare_error_for_frontend(&e))?;
 
     let cfg = lock_or_recover(&state.config).clone();
     let now_tp = inews::taipei_now();

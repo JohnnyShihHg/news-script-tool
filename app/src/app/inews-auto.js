@@ -48,7 +48,7 @@
       mode: currentRefreshMode(),
       show: S.inewsShow,
       credError: S.cutObserveCredError,
-      compareError: S.observeCompareError,
+      compareError: S.observeCompareError || (S.compareTimeoutStreak > 0 ? "協作視窗比對逾時" : ""),
     });
   }
 
@@ -56,12 +56,13 @@
     const mode = currentRefreshMode();
     const cutDriven = isCutDrivenObserve();
     if (mode === "off") {
-      if (S.cutObserveActive || S.cutObserveCredError || S.observeCompareError) {
+      if (S.cutObserveActive || S.cutObserveCredError || S.observeCompareError || S.compareTimeoutStreak) {
         const wasActive = S.cutObserveActive;
         S.cutObserveActive = false;
         S.cutObserveCollabOpened = false;
         S.observeCompareError = "";
         S.cutObserveCredError = "";
+        S.compareTimeoutStreak = 0;
         clearTimeout(S.inewsTimer);
         S.inewsTimer = null;
         S.nextRoundAt = null;
@@ -118,6 +119,7 @@
         S.collabDocReady = false;
         S.collabWaitLogged = false;
         S.guardWaitLogged = false;
+        S.compareTimeoutStreak = 0;
         if (!S.cutObserveCollabOpened) {
           S.cutObserveCollabOpened = true;
           App.openCollab(el("inewsStatus"));
@@ -203,13 +205,16 @@
       observe: mode === "observe",
       cutObserve: cutDriven,
       observeError: cutDriven ? S.cutObserveCredError : "",
+      compareTimeoutStreak: S.compareTimeoutStreak,
       show: S.inewsShow,
       nextRoundAt: S.nextRoundAt,
       lastWrite: S.lastWriteShown,
     });
-    el("sbClock").textContent = v.clock;
+    const isTimeoutWarn = S.compareTimeoutStreak > 0 && mode !== "off";
     el("sbTally").textContent = v.tally;
-    el("sbTally").classList.toggle("live", v.live);
+    el("sbTally").classList.toggle("live", v.live && !isTimeoutWarn);
+    el("sbTally").classList.toggle("warn", isTimeoutWarn);
+    el("sbClock").textContent = v.clock;
     el("sbNext").textContent = v.next;
     el("sbLastWrite").textContent = v.lastWrite;
   }
@@ -274,6 +279,7 @@
         S.closedShows.clear();
         S.programDividers.clear();
         S.collabDocReady = false;
+        S.compareTimeoutStreak = 0;
         App.resetOtherWrittenLog();
         S.unconfirmedWrites = [];
         S.refreshArmed.clear();
@@ -333,7 +339,7 @@
         return;
       }
 
-      if (!isObserveMode() && S.inewsCfg.correct_time !== false && S.collabDocReady) {
+      if (!isObserveMode() && S.inewsCfg.correct_time !== false && S.collabDocReady && S.compareTimeoutStreak === 0) {
         await correctCollabTimes(meta.time_rows ?? []);
       }
 
@@ -358,6 +364,7 @@
           vanishCount: S.vanishStreaks.size,
           unconfirmedCount: S.unconfirmedWrites.length,
           hasComparableItems,
+          compareTimeoutStreak: S.compareTimeoutStreak,
         })
       ) {
         await runInewsPipeline();
@@ -427,6 +434,7 @@
   function stopInewsAuto(message) {
     el("inewsAutoToggle").checked = false;
     S.cutObserveActive = false;
+    S.compareTimeoutStreak = 0;
     clearTimeout(S.inewsTimer);
     S.inewsTimer = null;
     S.nextRoundAt = null;
@@ -442,13 +450,26 @@
     const observe = isObserveMode();
     try {
       await App.compareWithCollabDoc({ silent: false, skipUnknownReview: observe });
+      const res = L.resolveCompareOutcome(S.compareTimeoutStreak, { ok: true, observe });
+      S.compareTimeoutStreak = res.streak;
+      if (res.logLine) logDecision(res.logLine);
       if (S.observeCompareError) {
         S.observeCompareError = "";
         noteOnce("observe-compare-err", "");
         App.renderCutWatch?.();
       }
+      renderStatusBar();
     } catch (err) {
-      if (L.isCollabNotReady(err)) {
+      const res = L.resolveCompareOutcome(S.compareTimeoutStreak, { ok: false, error: err, observe });
+      S.compareTimeoutStreak = res.streak;
+      if (res.logLine) logDecision(res.logLine);
+      if (res.action === "retry_timeout") {
+        inewsStatus(res.bannerText, res.bannerKind);
+        renderStatusBar();
+        App.renderCutWatch?.();
+        return;
+      }
+      if (res.action === "wait_not_ready") {
         const msg = String(err).replace(L.COLLAB_NOT_READY, "").trim();
         const longWait = msg.includes("請在協作視窗按 F5");
         inewsStatus(`${longWait ? "⚠" : "⏳"} ${msg}`, longWait ? "error" : "warn");
@@ -458,13 +479,14 @@
         }
         return;
       }
-      if (observe) {
+      if (res.action === "retry_observe") {
         S.observeCompareError = String(err);
         inewsStatus(
           `⚠ 僅比對模式無法比對協作文件（下一輪會自動重試，請確認協作工具視窗已開啟並登入）：${err}`,
           "error",
         );
         noteOnce("observe-compare-err", `[僅比對] 無法比對協作文件（下一輪重試）：${err}`);
+        renderStatusBar();
         App.renderCutWatch?.();
         return;
       }
@@ -764,8 +786,18 @@
       App.renderFunnel();
       App.render();
     } catch (err) {
-      if (L.isCollabNotReady(err)) {
-        setBanner("compareStatus", `⏳ ${String(err).replace(L.COLLAB_NOT_READY, "").trim()}`);
+      const res = L.resolveWriteError(S.compareTimeoutStreak, err);
+      S.compareTimeoutStreak = res.streak;
+      if (res.logLine) logDecision(res.logLine);
+      if (res.action === "retry_timeout") {
+        setBanner("compareStatus", res.compareBanner, "warn");
+        inewsStatus(res.bannerText, res.bannerKind);
+        renderStatusBar();
+        App.renderCutWatch?.();
+        return;
+      }
+      if (res.action === "wait_not_ready") {
+        setBanner("compareStatus", res.compareBanner);
         return;
       }
       stopInewsAuto(`⚠ 寫入協作文件失敗，自動刷新已停止：${err}\n請確認協作工具視窗已開啟並登入。`);
@@ -852,6 +884,7 @@
     S.collabDocReady = false;
     S.collabWaitLogged = false;
     S.guardWaitLogged = false;
+    S.compareTimeoutStreak = 0;
     inewsStatus(
       `自動刷新已開啟，每 ${S.inewsCfg.poll_seconds} 秒讀一次 iNEWS。` +
         (S.inewsCfg.observe_only

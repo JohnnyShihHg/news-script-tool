@@ -286,6 +286,8 @@ button.ghost { background: transparent; color: var(--muted); }
 .tally::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--bar-line); }
 .tally.live { background: var(--onair); border-color: var(--onair); color: #fff; }
 .tally.live::before { background: #fff; box-shadow: 0 0 6px #fff; }
+.tally.warn { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
+.tally.warn::before { background: var(--warn); }
 
 .sb-clock { font-size: var(--fs-xl); font-weight: 600; color: var(--bar-fg); }
 .sb-kv { display: flex; flex-direction: column; line-height: 1.25; white-space: nowrap; }

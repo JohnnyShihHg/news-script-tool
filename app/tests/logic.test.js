@@ -3944,6 +3944,115 @@ test("cutProductStepTime：成品模式逐格微調與頭尾夾制", () => {
   assert.equal(L.cutProductStepTime(0, 0, 1), null);
 });
 
+test("compare timeout (1B): single timeout enters timeout state without stopping auto-refresh", () => {
+  const now = new Date(2026, 11, 24, 18, 5, 0);
+  const timeoutErr = "[比對逾時] 協作視窗 10 秒內沒有回應（頁面可能正在載入或忙碌），本輪略過比對與寫入，下一輪會自動重試。";
+  assert.equal(L.isCollabCompareTimeout(timeoutErr), true);
+  assert.equal(L.isCollabCompareTimeout("逾時（10 秒）。請按「診斷協作連線」查看實際原因。"), true);
+
+  const r1 = L.resolveCompareOutcome(0, { ok: false, error: timeoutErr, observe: false });
+  assert.equal(r1.action, "retry_timeout");
+  assert.equal(r1.stopAuto, false);
+  assert.equal(r1.streak, 1);
+  assert.ok(r1.logLine.includes("[比對逾時]"), `首次進入逾時應記開始紀錄，實際：${r1.logLine}`);
+  assert.equal(r1.bannerKind, "warn");
+  assert.equal(L.shouldCompareInRound({ mode: "full", collabDocReady: true, compareTimeoutStreak: 1 }), true);
+
+  const sb = L.statusBarView({
+    now,
+    auto: true,
+    show: "1800",
+    nextRoundAt: now.getTime() + 10_000,
+    lastWrite: null,
+    compareTimeoutStreak: 1,
+  });
+  assert.ok(sb.tally.includes("⚠") && sb.tally.includes("逾時"), `狀態列應顯示逾時警告，實際：${sb.tally}`);
+});
+
+test("compare timeout (1B): consecutive timeouts keep auto-refresh alive without spamming decision log", () => {
+  const now = new Date(2026, 11, 24, 18, 6, 0);
+  const timeoutErr = "[比對逾時] 協作視窗 10 秒內沒有回應";
+  let streak = 0;
+  const logs = [];
+  for (let round = 1; round <= 10; round++) {
+    const r = L.resolveCompareOutcome(streak, { ok: false, error: timeoutErr, observe: false });
+    assert.equal(r.action, "retry_timeout");
+    assert.equal(r.stopAuto, false, `第 ${round} 次連續逾時仍不可關閉自動刷新`);
+    assert.equal(r.streak, round);
+    if (r.logLine) logs.push(r.logLine);
+    streak = r.streak;
+  }
+  assert.equal(logs.length, 1, "連續逾時只在首次進入時記一行，不重複洗版");
+  const sb = L.statusBarView({
+    now,
+    auto: true,
+    show: "1800",
+    nextRoundAt: now.getTime() + 10_000,
+    lastWrite: null,
+    compareTimeoutStreak: streak,
+  });
+  assert.ok(sb.tally.includes("10"), `狀態列應顯示連續逾時次數，實際：${sb.tally}`);
+});
+
+test("compare timeout (1B): recovery clears warning and logs one recovery line; window-not-open still stops auto-refresh", () => {
+  const now = new Date(2026, 11, 24, 18, 8, 0);
+  const rec = L.resolveCompareOutcome(3, { ok: true, observe: false });
+  assert.equal(rec.action, "ok");
+  assert.equal(rec.streak, 0);
+  assert.equal(rec.stopAuto, false);
+  assert.ok(rec.logLine.includes("[比對逾時]") && rec.logLine.includes("3"), `恢復時應記一行恢復紀錄，實際：${rec.logLine}`);
+
+  const normalNext = L.resolveCompareOutcome(0, { ok: true, observe: false });
+  assert.equal(normalNext.logLine, "", "恢復後的正常輪次不重複記恢復紀錄");
+
+  const sbRecovered = L.statusBarView({
+    now,
+    auto: true,
+    show: "1800",
+    nextRoundAt: now.getTime() + 10_000,
+    lastWrite: null,
+    compareTimeoutStreak: 0,
+  });
+  assert.equal(sbRecovered.tally, "ON AIR 1800");
+
+  const notOpen = "還沒開啟協作工具視窗，請先點「開啟協作工具」。";
+  assert.equal(L.isCollabCompareTimeout(notOpen), false);
+  const stopped = L.resolveCompareOutcome(2, { ok: false, error: notOpen, observe: false });
+  assert.equal(stopped.action, "stop");
+  assert.equal(stopped.stopAuto, true);
+  assert.equal(stopped.streak, 0);
+});
+
+test("pre-write scrape timeout (1B): retries without stopping auto-refresh and never treats as maybe-written", () => {
+  const preWriteErr = "[比對逾時] 寫入前重讀協作文件 10 秒逾時（尚未送出寫入），下一輪會自動重試。";
+  const r1 = L.resolveWriteError(0, preWriteErr);
+  assert.equal(r1.action, "retry_timeout");
+  assert.equal(r1.stopAuto, false);
+  assert.equal(r1.maybeWritten, false);
+  assert.equal(r1.streak, 1);
+  assert.ok(r1.logLine.includes("[比對逾時]"));
+  assert.ok(r1.compareBanner.includes("尚未送出寫入") && !r1.compareBanner.includes("可能已經寫進文件"));
+
+  // 連續重讀逾時同樣不停自動刷新且不重複洗版
+  const r2 = L.resolveWriteError(r1.streak, preWriteErr);
+  assert.equal(r2.action, "retry_timeout");
+  assert.equal(r2.stopAuto, false);
+  assert.equal(r2.maybeWritten, false);
+  assert.equal(r2.streak, 2);
+  assert.equal(r2.logLine, "");
+
+  // [未就緒] 維持原等待行為；視窗沒開仍停止自動刷新
+  const wait = L.resolveWriteError(0, "[未就緒] 協作文件剛有大量變動，等 60 秒");
+  assert.equal(wait.action, "wait_not_ready");
+  assert.equal(wait.stopAuto, false);
+  assert.equal(wait.maybeWritten, false);
+
+  const fatal = L.resolveWriteError(1, "還沒開啟協作工具視窗，請先點「開啟協作工具」。");
+  assert.equal(fatal.action, "stop");
+  assert.equal(fatal.stopAuto, true);
+  assert.equal(fatal.maybeWritten, false);
+});
+
 
 
 

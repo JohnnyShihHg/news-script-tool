@@ -17,6 +17,7 @@ pub(crate) const COLLAB_URL: &str =
 pub(crate) const DEFAULT_COLLAB_ROOM: &str = "helper4-blank-room-20260724";
 pub(crate) const COLLAB_EVAL_TIMEOUT: &str =
     "逾時（10 秒）。請按「診斷協作連線」查看實際原因。";
+pub(crate) const COLLAB_COMPARE_TIMEOUT_PREFIX: &str = "[比對逾時]";
 
 /// 正規化小幫手房間名稱（空白轉 `-`，僅保留英數字／底線／`-`／中文）。
 pub(crate) fn normalize_collab_room(raw: &str) -> String {
@@ -309,6 +310,30 @@ pub(crate) async fn scrape_collab_text(
 pub(crate) fn append_error_for_frontend(e: &str) -> String {
     if e == COLLAB_EVAL_TIMEOUT {
         "[未就緒] 寫入腳本已送出，但 10 秒內沒收到協作視窗的回覆，稿子可能已經寫進文件。下一輪會重新讀文件確認，不會重複寫。".to_string()
+    } else {
+        e.to_string()
+    }
+}
+
+/// 比對讀頁 10 秒逾時轉為 `[比對逾時]`（不中斷自動刷新，由前端下一輪重試並顯示警告）；
+/// 「協作視窗沒開」等需要人工介入的錯誤維持原樣回傳。
+pub(crate) fn compare_error_for_frontend(e: &str) -> String {
+    if e == COLLAB_EVAL_TIMEOUT {
+        format!(
+            "{COLLAB_COMPARE_TIMEOUT_PREFIX} 協作視窗 10 秒內沒有回應（頁面可能正在載入或忙碌），本輪略過比對與寫入，下一輪會自動重試。"
+        )
+    } else {
+        e.to_string()
+    }
+}
+
+/// 寫入前重讀文件 10 秒逾時轉為 `[比對逾時]`（此時尚未送出寫入腳本，絕不當成「可能已寫入」，
+/// 由前端下一輪重試、不中斷自動刷新）；「協作視窗沒開」等其他錯誤維持原樣回傳。
+pub(crate) fn pre_write_scrape_error_for_frontend(e: &str) -> String {
+    if e == COLLAB_EVAL_TIMEOUT {
+        format!(
+            "{COLLAB_COMPARE_TIMEOUT_PREFIX} 寫入前重讀協作文件 10 秒逾時（尚未送出寫入），下一輪會自動重試。"
+        )
     } else {
         e.to_string()
     }

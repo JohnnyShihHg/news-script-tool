@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .recording import (FRAME, HALF_FRAME, NO_WINDOW, archive_old_clip, concat_list, covering, ffprobe_keyframes,
                         format_clock, frame_time, open_range_args, read_json_dict, segments_between, write_json)
-from .render import has_nvenc, render, safe_name
+from .render import has_nvenc, render, render_atomic, safe_name
 
 HUMAN = "人工"                 # Record.check of a clip cut by hand: never recomputed
 PREVIEW_DIR = Path(tempfile.gettempdir()) / "news-cut-preview"
@@ -106,9 +106,13 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
             old = Path(rec.output) if rec.output else None
             before = f"{rec.start_clock}–{rec.end_clock}" if rec.start is not None else "沒有成品"
             try:
-                if old:
-                    archive_old_clip(root / f"{day:%m%d}", old)
-                render(segs, start, end, cfg["bar_png"], out, cfg["ffmpeg"])
+                render_atomic(
+                    segs, start, end, cfg["bar_png"], out, cfg["ffmpeg"],
+                    day_dir=root / f"{day:%m%d}",
+                    archive_paths=(old,) if old else (),
+                    render_fn=render,
+                    archive_fn=archive_old_clip,
+                )
             except Exception as e:  # noqa: BLE001 — reported back to the page and the log
                 _finish(p, {"ok": False, "error": f"出片失敗：{e}"})
                 log(f"人工重剪失敗 {slug}：{e}")

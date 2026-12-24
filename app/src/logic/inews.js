@@ -390,6 +390,122 @@
     return String(err).includes(COLLAB_NOT_READY);
   }
 
+  const COLLAB_COMPARE_TIMEOUT = "[比對逾時]";
+  function isCollabCompareTimeout(err) {
+    const msg = String(err ?? "");
+    return msg.includes(COLLAB_COMPARE_TIMEOUT) || msg.includes("逾時（10 秒）");
+  }
+
+  /**
+   * 協作文件比對結果的狀態轉移（逾時不中斷自動刷新、不重複洗版、恢復時記一行）：
+   * - `ok: true`：先前有連續逾時時歸零並產生一筆恢復紀錄；否則不記。
+   * - `ok: false` 且為 `isCollabCompareTimeout(error)`：
+   *   累加連續逾時次數、一律不關閉自動刷新（`stopAuto: false`）；僅首次進入時記一行開始紀錄。
+   * - `ok: false` 且為 `isCollabNotReady(error)`：維持原 `[未就緒]` 等待行為。
+   * - 其他錯誤（如「還沒開啟協作工具視窗」）：僅比對模式重試，自動刷新模式停止（`stopAuto: true`）。
+   */
+  function resolveCompareOutcome(prevStreak, { ok = false, error = null, observe = false } = {}) {
+    const prev = Math.max(0, Number(prevStreak) || 0);
+    if (ok) {
+      return {
+        action: "ok",
+        streak: 0,
+        stopAuto: false,
+        logLine: prev > 0 ? `[比對逾時] 協作視窗恢復回應（先前連續逾時 ${prev} 輪），恢復正常比對與寫入` : "",
+        bannerText: "",
+        bannerKind: "",
+      };
+    }
+    if (isCollabCompareTimeout(error)) {
+      const streak = prev + 1;
+      const detail = String(error ?? "").replace(COLLAB_COMPARE_TIMEOUT, "").trim();
+      return {
+        action: "retry_timeout",
+        streak,
+        stopAuto: false,
+        logLine:
+          prev === 0
+            ? `[比對逾時] 協作視窗比對 10 秒逾時，本輪略過寫入與校正，自動刷新維持開啟並於下一輪重試${detail ? `（${detail}）` : ""}`
+            : "",
+        bannerText:
+          streak === 1
+            ? "⚠ 協作視窗比對 10 秒逾時（頁面可能忙碌），本輪略過寫入與校正，下一輪自動重試。"
+            : `⚠ 協作視窗連續 ${streak} 輪比對 10 秒逾時（頁面可能忙碌），自動刷新維持開啟、下一輪繼續重試；若長時間未恢復可按「診斷協作連線」。`,
+        bannerKind: "warn",
+      };
+    }
+    if (isCollabNotReady(error)) {
+      return {
+        action: "wait_not_ready",
+        streak: prev,
+        stopAuto: false,
+        logLine: "",
+        bannerText: "",
+        bannerKind: "",
+      };
+    }
+    if (observe) {
+      return {
+        action: "retry_observe",
+        streak: 0,
+        stopAuto: false,
+        logLine: "",
+        bannerText: "",
+        bannerKind: "error",
+      };
+    }
+    return {
+      action: "stop",
+      streak: 0,
+      stopAuto: true,
+      logLine: "",
+      bannerText: "",
+      bannerKind: "error",
+    };
+  }
+
+  /**
+   * 寫入協作文件 `append_to_collab_doc_checked` 拋錯時的處置：
+   * - 寫入前重讀文件逾時（`isCollabCompareTimeout`）：尚未送出寫入，不當成「可能已寫入」，
+   *   不停掉自動刷新（`stopAuto: false`），下一輪自動重試並於狀態列提示警告。
+   * - `[未就緒]`（如大量變動暫停）：維持原等待行為，不停掉自動刷新。
+   * - 其他錯誤（如「還沒開啟協作工具視窗」）：停止自動刷新（`stopAuto: true`）。
+   */
+  function resolveWriteError(prevStreak, err) {
+    if (isCollabCompareTimeout(err)) {
+      const r = resolveCompareOutcome(prevStreak, { ok: false, error: err, observe: false });
+      const clean = String(err ?? "").replace(COLLAB_COMPARE_TIMEOUT, "").trim();
+      return {
+        ...r,
+        maybeWritten: false,
+        compareBanner: `⏳ ${clean || "寫入前重讀協作文件 10 秒逾時（尚未送出寫入），下一輪會自動重試。"}`,
+      };
+    }
+    if (isCollabNotReady(err)) {
+      const clean = String(err ?? "").replace(COLLAB_NOT_READY, "").trim();
+      return {
+        action: "wait_not_ready",
+        streak: Math.max(0, Number(prevStreak) || 0),
+        stopAuto: false,
+        maybeWritten: false,
+        logLine: "",
+        bannerText: "",
+        bannerKind: "",
+        compareBanner: `⏳ ${clean}`,
+      };
+    }
+    return {
+      action: "stop",
+      streak: 0,
+      stopAuto: true,
+      maybeWritten: false,
+      logLine: "",
+      bannerText: "",
+      bannerKind: "error",
+      compareBanner: "",
+    };
+  }
+
   function isPendingWrite(item, writtenKeys) {
     if (!canOutputBucket(item.bucket) || !item.included) return false;
     if (item.alreadyInDoc || item.matchStatus === "removed") return false;
@@ -832,10 +948,21 @@
     vanishCount,
     unconfirmedCount,
     hasComparableItems,
+    compareTimeoutStreak,
   } = {}) {
-    if (mode === "observe") return Boolean(hasComparableItems || !collabDocReady);
+    if (mode === "observe") return Boolean(hasComparableItems || !collabDocReady || compareTimeoutStreak > 0);
     if (mode === "full") {
-      return Boolean(addedCount || changedCount || pending || closedShow || dividerOwed || !collabDocReady || vanishCount || unconfirmedCount);
+      return Boolean(
+        addedCount ||
+          changedCount ||
+          pending ||
+          closedShow ||
+          dividerOwed ||
+          !collabDocReady ||
+          vanishCount ||
+          unconfirmedCount ||
+          compareTimeoutStreak > 0
+      );
     }
     return false;
   }
@@ -849,15 +976,25 @@
     return "";
   }
 
-  function statusBarView({ now, auto, observe, cutObserve, observeError, show, nextRoundAt, lastWrite }) {
+  function statusBarView({ now, auto, observe, cutObserve, observeError, compareTimeoutStreak = 0, show, nextRoundAt, lastWrite }) {
     const pad = (n) => String(n).padStart(2, "0");
     const hms = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
     const hasErr = Boolean(observe && observeError);
     const active = Boolean((auto || observe) && !hasErr);
+    const timeoutStreak = active ? Math.max(0, Number(compareTimeoutStreak) || 0) : 0;
     const left = active && nextRoundAt ? Math.max(0, Math.ceil((nextRoundAt - now.getTime()) / 1000)) : null;
     let tally = "自動刷新關閉";
     if (hasErr) {
       tally = "僅比對停擺（缺 iNEWS 帳密）";
+    } else if (timeoutStreak > 0) {
+      const base = observe
+        ? cutObserve
+          ? "僅比對（供剪輯）"
+          : "僅比對"
+        : show
+          ? `ON AIR ${show}`
+          : "自動刷新";
+      tally = `${base}・⚠ 協作逾時 (${timeoutStreak})`;
     } else if (observe) {
       const tag = cutObserve ? "僅比對（供剪輯）" : "僅比對";
       tally = show ? `${tag} ${show}` : `${tag}・連線 iNEWS 中`;
@@ -909,6 +1046,10 @@
     noteChange,
     COLLAB_NOT_READY,
     isCollabNotReady,
+    COLLAB_COMPARE_TIMEOUT,
+    isCollabCompareTimeout,
+    resolveCompareOutcome,
+    resolveWriteError,
     isPendingWrite,
     mergeInewsItems,
     autoWriteCandidates,

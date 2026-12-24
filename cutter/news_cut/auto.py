@@ -23,7 +23,7 @@ from .headmatch import choose, corr, decode, earlier_repeat, find_head, tail_hea
 from .index import Index, Row, cache_path, index_segment
 from .recording import (DEFAULT_FFMPEG, DEFAULT_ROOT, Segment, archive_old_clip, covering, day_segments,
                         format_clock, list_segments, read_json_dict, ready_until, recording_ready, write_json)
-from .render import render, safe_name
+from .render import render, render_atomic, safe_name
 from .review import HUMAN, apply_requests, cleanup, load_reviews, promote_confirmed
 from .rundown import (DEFAULT_DIR as RUNDOWN_DIR, RundownStory, bar_score, find_story, load_json,
                       load_rundowns, load_tops, pick_version, story_bars)
@@ -653,38 +653,23 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         rec, out = job
         rec_key = key_of_rec.get(id(rec), rec.slug)
         old_out = replace_old.get(rec_key, "")
-        need_replace = bool(old_out) or out.exists()
-        tmp_out = out.with_name(out.stem + ".new.mp4") if need_replace else out
         try:
-            render(segs, rec.start, rec.end, cfg["bar_png"], tmp_out, cfg["ffmpeg"])
-            if need_replace:
-                archived = []
-                seen_paths: set[str] = set()
-                for cand in (Path(old_out) if old_out else None, out):
-                    if cand is None or not cand.exists():
-                        continue
-                    norm = str(cand.resolve())
-                    if norm in seen_paths:
-                        continue
-                    seen_paths.add(norm)
-                    moved = _archive_old_clip(root, day, cand)
-                    if moved is not None:
-                        archived.append(moved.name)
-                os.replace(tmp_out, out)
-                if archived:
-                    rec.notes.append(f"舊版已移至 舊版\\{'、'.join(archived)}")
-                if old_out and _invalidate_stale_review(root, day, rec_key):
-                    rec.notes.append("同節次抓新已清除舊的人工確認，新片依檢查結果重新確認")
+            archived = render_atomic(
+                segs, rec.start, rec.end, cfg["bar_png"], out, cfg["ffmpeg"],
+                day_dir=root / f"{day:%m%d}",
+                archive_paths=(Path(old_out),) if old_out else (),
+                render_fn=render,
+                archive_fn=lambda _dd, p: _archive_old_clip(root, day, p),
+            )
+            if archived:
+                rec.notes.append(f"舊版已移至 舊版\\{'、'.join(p.name for p in archived)}")
+            if old_out and _invalidate_stale_review(root, day, rec_key):
+                rec.notes.append("同節次抓新已清除舊的人工確認，新片依檢查結果重新確認")
             rec.status, rec.output, rec.replace_old = DONE, str(out), ""
             rec.finished = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
             tag = "（抓新覆蓋舊版）" if old_out else ""
             log(f"已剪輯{tag} {rec.slug} {rec.start_clock}-{rec.end_clock} → {out}")
         except Exception as e:
-            if need_replace and tmp_out.exists():
-                try:
-                    tmp_out.unlink()
-                except OSError:
-                    pass
             rec.status, rec.reason = NOCLIP, f"輸出失敗：{e}"
             log(f"輸出失敗 {rec.slug}\n{traceback.format_exc()}")
 
@@ -743,24 +728,20 @@ def render_confirmed_holds(
         if not recording_ready(segs, rec.start, rec.end, day, now, cfg["recording_settle_seconds"]):
             continue
         out = root / f"{day:%m%d}" / (rec.show or "未知節次") / (safe_name(rec.title or rec.slug) + ".mp4")
-        tmp_out = out.with_name(out.stem + ".new.mp4")
         try:
-            render(segs, rec.start, rec.end, cfg["bar_png"], tmp_out, cfg["ffmpeg"])
-            if out.exists():
-                moved = _archive_old_clip(root, day, out)
-                if moved is not None:
-                    rec.notes.append(f"舊版已移至 舊版\\{moved.name}")
-            os.replace(tmp_out, out)
+            archived = render_atomic(
+                segs, rec.start, rec.end, cfg["bar_png"], out, cfg["ffmpeg"],
+                day_dir=root / f"{day:%m%d}",
+                render_fn=render,
+                archive_fn=lambda _dd, p: _archive_old_clip(root, day, p),
+            )
+            if archived:
+                rec.notes.append(f"舊版已移至 舊版\\{'、'.join(p.name for p in archived)}")
             rec.output = str(out)
             rec.finished = f"{now:%Y-%m-%d %H:%M:%S}"
             rec.notes.append("草稿人工確認「對」，補出片")
             log(f"草稿人工確認「對」，補出片 {rec.slug} {rec.start_clock}-{rec.end_clock} → {out}")
         except Exception as e:
-            if tmp_out.exists():
-                try:
-                    tmp_out.unlink()
-                except OSError:
-                    pass
             rec.status = NOCLIP
             rec.reason = f"輸出失敗：{e}"
             rec.finished = f"{now:%Y-%m-%d %H:%M:%S}"

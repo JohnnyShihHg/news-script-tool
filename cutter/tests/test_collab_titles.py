@@ -1,6 +1,7 @@
 """Unit tests for syncing edited collab-doc titles to clip filenames (local + upload folder)."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sys
@@ -147,8 +148,8 @@ class CollabTitleSyncTests(unittest.TestCase):
             ledger_path = root / "delivered" / "20261218.json"
             ledger_path.parent.mkdir(parents=True)
             ledger_path.write_text(json.dumps({
-                "稿1": {"status": "ok", "src": str(local1), "dest": str(old_up1), "stamp": "old"},
-                "稿2": {"status": "ok", "src": str(local2), "dest": str(folder / "已消失.mp4"), "stamp": "old2"},
+                "稿1": {"status": "ok", "src": str(local1), "dest": str(old_up1), "stamp": deliver._stamp(str(local1))},
+                "稿2": {"status": "ok", "src": str(local2), "dest": str(folder / "已消失.mp4"), "stamp": deliver._stamp(str(local2))},
             }), encoding="utf-8")
             recs = {
                 "稿1": {"status": "已剪輯", "check": "對上", "output": str(local1), "start": 8 * 3600},
@@ -198,6 +199,83 @@ class CollabTitleSyncTests(unittest.TestCase):
                 recs = auto.process_day(day, cfg, _DummyIndex(), lambda _m: None, now)
         self.assertEqual(recs["合成氣象0822"].title, "【合成氣象】最新》人工修改版標題")
         self.assertTrue(any("標題採協作文件修改版" in n for n in recs["合成氣象0822"].notes))
+
+    def test_p0_3_same_round_recut_and_collab_rename_uploads_v2_under_new_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 24)
+            folder = deliver.target_folder(upload, day, 8 * 3600)
+            folder.mkdir(parents=True)
+            local_v1 = root / "1224" / "0800" / "原標題.mp4"
+            local_v1.parent.mkdir(parents=True)
+            local_v1.write_bytes(b"V1_CONTENT")
+
+            recs = {"合成同輪0800": {"status": "已剪輯", "check": "人工", "output": str(local_v1), "start": 8 * 3600}}
+            self.assertEqual(deliver.run(root, day, recs, {}, str(upload), lambda _m: None), 1)
+            self.assertEqual((folder / "原標題.mp4").read_bytes(), b"V1_CONTENT")
+
+            # 同輪重剪 V2 並因協作標題修改而改名
+            local_v2 = local_v1.with_name("新標題.mp4")
+            local_v1.write_bytes(b"V2_RECUT_NEW_CONTENT")
+            os.rename(local_v1, local_v2)
+            recs["合成同輪0800"]["output"] = str(local_v2)
+
+            logs: list[str] = []
+            self.assertEqual(deliver.sync_delivered_names(root, day, recs, str(upload), logs.append), 1)
+            self.assertFalse((folder / "原標題.mp4").exists())
+            self.assertTrue((folder / "新標題.mp4").is_file())
+            # 緊接著 deliver.run() 必須補傳 V2，不可被 sync_delivered_names 吃掉
+            self.assertEqual(deliver.run(root, day, recs, {}, str(upload), logs.append), 1)
+            self.assertEqual((folder / "新標題.mp4").read_bytes(), b"V2_RECUT_NEW_CONTENT")
+            # 下一輪不重傳
+            self.assertEqual(deliver.run(root, day, recs, {}, str(upload), logs.append), 0)
+
+    def test_deliver_sync_delivered_names_smb_winerror_53_67_retries_without_skipping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 24)
+            folder = deliver.target_folder(upload, day, 8 * 3600)
+            folder.mkdir(parents=True)
+            local = root / "1224" / "0800" / "網芳原名.mp4"
+            local.parent.mkdir(parents=True)
+            local.write_bytes(b"V1_SMB")
+
+            recs = {"網芳稿0800": {"status": "已剪輯", "check": "人工", "output": str(local), "start": 8 * 3600}}
+            self.assertEqual(deliver.run(root, day, recs, {}, str(upload), lambda _m: None), 1)
+
+            local_new = local.with_name("網芳新名.mp4")
+            os.rename(local, local_new)
+            recs["網芳稿0800"]["output"] = str(local_new)
+
+            real_stat = os.stat
+            real_exists = Path.exists
+            for winerr in (53, 67):
+                with self.subTest(winerror=winerr):
+                    def smb_down_stat(path, *args, **kwargs):
+                        p = Path(path)
+                        if str(p).startswith(str(folder)):
+                            raise FileNotFoundError(errno.ENOENT, "The network path was not found", str(p), winerr)
+                        return real_stat(path, *args, **kwargs)
+
+                    def smb_down_exists(self_path, *args, **kwargs):
+                        if str(self_path).startswith(str(folder)):
+                            return False  # Python Path.exists() 吞掉 WinError 53/67 回 False
+                        return real_exists(self_path, *args, **kwargs)
+
+                    with (
+                        mock.patch("os.stat", side_effect=smb_down_stat),
+                        mock.patch.object(Path, "exists", smb_down_exists),
+                    ):
+                        self.assertEqual(deliver.sync_delivered_names(root, day, recs, str(upload), lambda _m: None), 0)
+                    ledger = json.loads((root / "delivered" / "20261224.json").read_text(encoding="utf-8"))
+                    self.assertNotIn("rename_skipped", ledger["網芳稿0800"], f"WinError {winerr} 絕不可寫入 rename_skipped")
+
+            # 網路恢復後自動成功改名
+            self.assertEqual(deliver.sync_delivered_names(root, day, recs, str(upload), lambda _m: None), 1)
+            self.assertTrue((folder / "網芳新名.mp4").is_file())
+            self.assertFalse((folder / "網芳原名.mp4").exists())
 
 
 if __name__ == "__main__":

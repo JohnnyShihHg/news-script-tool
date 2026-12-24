@@ -303,7 +303,12 @@
       App.render();
       if (!skipUnknownReview && !App.isObserveMode()) App.queueUnknownReviews();
     } catch (err) {
-      setBanner("compareStatus", `⚠ 比對失敗：${err}`, "error");
+      if (L.isCollabCompareTimeout(err)) {
+        const msg = String(err).replace(L.COLLAB_COMPARE_TIMEOUT, "").trim();
+        setBanner("compareStatus", `⏳ ${msg}`, "warn");
+      } else {
+        setBanner("compareStatus", `⚠ 比對失敗：${err}`, "error");
+      }
       if (!silent) throw err;
     }
   }

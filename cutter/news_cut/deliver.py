@@ -19,6 +19,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import stat
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -31,6 +32,7 @@ DONE = "已剪輯"
 CHUNK_BYTES = 1024 * 1024          # 1 MB per read/write chunk for responsive progress & cancellation
 PROGRESS_INTERVAL = 0.5            # write active.json at most twice a second
 FREE_MARGIN_BYTES = 16 * 1024 * 1024  # keep 16 MB safety headroom on destination volume
+DEST_MTIME_TOLERANCE_SECONDS = 2.0    # tolerate SMB/NAS/FAT mtime rounding when size matches
 DISK_FULL_WINERRORS = {39, 112, 1295, 1816}  # HANDLE_DISK_FULL, DISK_FULL, NOT_ENOUGH_QUOTA
 _MISSING: set[str] = set()
 _RENAME_FAILED: set[str] = set()
@@ -53,6 +55,15 @@ def vouched(rec: dict | None, review: dict | None) -> str:
     return ""
 
 
+def _owned_info(entry: dict) -> tuple[str, str]:
+    """Return `(owned_dest, owned_dest_stamp)` if `entry` records a file we placed and can fingerprint-verify."""
+    if not entry or entry.get("skipped") or entry.get("status") == "skipped":
+        return "", ""
+    if entry.get("status") == "error":
+        return str(entry.get("owned_dest") or ""), str(entry.get("owned_dest_stamp") or "")
+    return str(entry.get("dest") or ""), str(entry.get("dest_stamp") or "")
+
+
 def plan(recs: dict[str, dict], reviews: dict[str, dict], ledger: dict[str, dict], base: Path, day: date,
          stamp_of) -> list[dict]:
     """What to copy this round. `stamp_of(path)` → a string that changes when the file is rewritten
@@ -63,13 +74,22 @@ def plan(recs: dict[str, dict], reviews: dict[str, dict], ledger: dict[str, dict
         if not why:
             continue
         stamp = stamp_of(rec["output"])
-        if not stamp or ledger.get(slug, {}).get("stamp") == stamp:
-            continue
-        dest = target_folder(base, day, float(rec["start"])) / Path(rec["output"]).name
         prev_entry = ledger.get(slug, {})
-        out.append({"slug": slug, "src": rec["output"], "dest": str(dest), "stamp": stamp, "why": why,
-                    "ours": prev_entry.get("dest") == str(dest) and not prev_entry.get("skipped")
-                    and prev_entry.get("status") != "error"})
+        local_name = Path(rec["output"]).name
+        if not stamp or prev_entry.get("stamp") == stamp:
+            continue
+        dest = target_folder(base, day, float(rec["start"])) / local_name
+        owned_dest, owned_dest_stamp = _owned_info(prev_entry)
+        ours = bool(owned_dest and owned_dest == str(dest) and owned_dest_stamp)
+        out.append({
+            "slug": slug,
+            "src": rec["output"],
+            "dest": str(dest),
+            "stamp": stamp,
+            "why": why,
+            "ours": ours,
+            "owned_dest_stamp": owned_dest_stamp if ours else "",
+        })
     return out
 
 
@@ -79,6 +99,75 @@ def _stamp(path: str) -> str:
     except OSError:
         return ""
     return f"{st.st_size}:{int(st.st_mtime)}"
+
+
+def _dest_stamp_from_stat(st: os.stat_result) -> str:
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def _dest_stamp(path: str | Path) -> str:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    return _dest_stamp_from_stat(st)
+
+
+def _parse_dest_stamp(stamp: str) -> tuple[int, float] | None:
+    if not stamp or ":" not in stamp:
+        return None
+    size_s, ts_s = stamp.split(":", 1)
+    try:
+        size = int(size_s)
+        ts = float(ts_s)
+    except ValueError:
+        return None
+    mtime_sec = ts / 1_000_000_000.0 if abs(ts) >= 1e12 else ts
+    return size, mtime_sec
+
+
+def _dest_stamp_matches(actual: str, expected: str, tolerance: float = DEST_MTIME_TOLERANCE_SECONDS) -> bool:
+    """True when destination file size matches and mtime is within `tolerance` seconds (handles NAS/SMB rounding)."""
+    a = _parse_dest_stamp(actual)
+    e = _parse_dest_stamp(expected)
+    if a is None or e is None:
+        return False
+    return a[0] == e[0] and abs(a[1] - e[1]) <= tolerance
+
+
+def _is_definitive_missing_error(exc: OSError) -> bool:
+    """True only when the OS confirms the file itself is absent (WinError 2 / POSIX ENOENT).
+
+    Excludes network/SMB failures such as WinError 53 (ERROR_BAD_NETPATH) and 67 (ERROR_BAD_NET_NAME),
+    which Python 3.11+ also wraps as `FileNotFoundError`.
+    """
+    werr = getattr(exc, "winerror", None)
+    if werr is not None:
+        return werr == 2
+    return exc.errno == errno.ENOENT
+
+
+def _probe_dest_file(path: Path) -> tuple[str, os.stat_result | None, OSError | None]:
+    """Probe `path` after verifying `path.parent` is a readable directory.
+
+    Returns:
+      - `("exists", stat_result, None)` when `path` exists
+      - `("missing", None, None)` only when `path.parent` is readable and `path` returns WinError 2 / ENOENT
+      - `("error", None, exc)` on SMB disconnect, permission error, or unreadable parent
+    """
+    try:
+        parent_st = os.stat(path.parent)
+    except OSError as exc:
+        return "error", None, exc
+    if not stat.S_ISDIR(parent_st.st_mode):
+        return "error", None, FileNotFoundError(errno.ENOTDIR, "Parent is not a directory", str(path.parent))
+    try:
+        st = os.stat(path)
+    except OSError as exc:
+        if _is_definitive_missing_error(exc):
+            return "missing", None, None
+        return "error", None, exc
+    return "exists", st, None
 
 
 def _free_bytes(path: Path) -> int | None:
@@ -122,6 +211,7 @@ def _record_error(ledger: dict[str, dict], slug: str, job: dict, dest: Path,
     same_err = prev.get("status") == "error" and prev.get("error_kind") == kind and prev.get("error") == message
     first_at = prev.get("first_at") if same_err and prev.get("first_at") else _now_iso(ts)
     attempts = int(prev.get("attempts", 0)) + 1 if prev.get("status") == "error" else 1
+    owned_dest, owned_dest_stamp = _owned_info(prev)
     entry: dict = {
         "src": job["src"],
         "dest": job["dest"],
@@ -135,6 +225,10 @@ def _record_error(ledger: dict[str, dict], slug: str, job: dict, dest: Path,
         "updated_at": ts,
         "attempts": attempts,
     }
+    if owned_dest:
+        entry["owned_dest"] = owned_dest
+    if owned_dest_stamp:
+        entry["owned_dest_stamp"] = owned_dest_stamp
     if free_bytes is not None:
         entry["free_bytes"] = free_bytes
     if need_bytes is not None:
@@ -213,7 +307,8 @@ def _copy_with_progress(src: Path, tmp: Path, active_path: Path, meta: dict, *,
 def sync_delivered_names(root: Path, day: date, recs: dict[str, dict], base_dir: str, log) -> int:
     """Rename already-delivered clips in `base_dir` when the local clip filename changed (e.g. collab title edit).
 
-    Best-effort: never overwrites another file, never re-copies if missing, and retries on transient OSError.
+    Best-effort: verifies destination fingerprint before renaming, never overwrites another file,
+    never overwrites `entry["stamp"]`, and treats SMB/network errors (incl. WinError 53/67) as transient retries.
     """
     if not base_dir:
         return 0
@@ -236,26 +331,57 @@ def sync_delivered_names(root: Path, day: date, recs: dict[str, dict], base_dir:
         if entry.get("rename_skipped") == local_name:
             continue
         new_dest = old_dest.with_name(local_name)
-        stamp = _stamp(rec["output"])
-        if old_dest.name.lower() != new_dest.name.lower() and new_dest.exists():
-            entry["rename_skipped"] = local_name
-            entry["src"] = rec["output"]
-            if stamp:
-                entry["stamp"] = stamp
-            log(f"上傳資料夾已有同名檔，不改名 {slug}：{new_dest.name}")
-            dirty = True
+        warn_key = f"{old_dest}->{new_dest}"
+
+        if old_dest.name.lower() != new_dest.name.lower():
+            new_state, _, new_err = _probe_dest_file(new_dest)
+            if new_state == "error":
+                if warn_key not in _RENAME_FAILED:
+                    _RENAME_FAILED.add(warn_key)
+                    log(f"上傳資料夾暫時無法檢查目標檔，略過本輪改名 {slug}（下輪再試）：{new_err}")
+                continue
+            if new_state == "exists":
+                entry["rename_skipped"] = local_name
+                entry["src"] = rec["output"]
+                log(f"上傳資料夾已有同名檔，不改名 {slug}：{new_dest.name}")
+                dirty = True
+                continue
+
+        old_state, old_st, old_err = _probe_dest_file(old_dest)
+        if old_state == "error":
+            if warn_key not in _RENAME_FAILED:
+                _RENAME_FAILED.add(warn_key)
+                log(f"上傳資料夾暫時無法讀取原檔，略過本輪改名 {slug}（下輪再試）：{old_err}")
             continue
-        if not old_dest.exists():
+        if old_state == "missing":
             entry["rename_skipped"] = local_name
             entry["src"] = rec["output"]
-            if stamp:
-                entry["stamp"] = stamp
             log(f"上傳資料夾原檔已不存在（可能已被搬走），略過改名 {slug}：{old_dest.name}")
             dirty = True
             continue
-        warn_key = f"{old_dest}->{new_dest}"
+
+        expected_dest_stamp = str(entry.get("dest_stamp") or "")
+        actual_dest_stamp = _dest_stamp_from_stat(old_st)
+        if not _dest_stamp_matches(actual_dest_stamp, expected_dest_stamp):
+            entry["rename_skipped"] = local_name
+            entry["src"] = rec["output"]
+            reason = (
+                "上傳資料夾檔案已被修改或替換，不改名"
+                if expected_dest_stamp
+                else "上傳資料夾紀錄缺少目的檔指紋，無法確認歸屬，不改名"
+            )
+            log(f"{reason} {slug}：{old_dest.name}")
+            dirty = True
+            continue
+
         try:
             os.rename(old_dest, new_dest)
+        except FileExistsError:
+            entry["rename_skipped"] = local_name
+            entry["src"] = rec["output"]
+            log(f"上傳資料夾已有同名檔，不改名 {slug}：{new_dest.name}")
+            dirty = True
+            continue
         except OSError as exc:
             if warn_key not in _RENAME_FAILED:
                 _RENAME_FAILED.add(warn_key)
@@ -263,9 +389,8 @@ def sync_delivered_names(root: Path, day: date, recs: dict[str, dict], base_dir:
             continue
         _RENAME_FAILED.discard(warn_key)
         entry["dest"] = str(new_dest)
+        entry["dest_stamp"] = _dest_stamp(new_dest) or actual_dest_stamp
         entry["src"] = rec["output"]
-        if stamp:
-            entry["stamp"] = stamp
         entry.pop("rename_skipped", None)
         log(f"已依協作文件改名（上傳資料夾）{slug}：{old_dest.name} → {new_dest.name}")
         renamed += 1
@@ -317,8 +442,7 @@ def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], 
                 log(log_msg or f"複製到上傳資料夾失敗 {slug}：{msg}")
             save_state()
 
-        if dest.exists() and not job["ours"]:
-            # someone already put a clip with this title there: theirs wins, say so once
+        def mark_skipped(reason: str, log_msg: str) -> None:
             ledger[slug] = {
                 "src": job["src"],
                 "dest": job["dest"],
@@ -326,23 +450,58 @@ def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], 
                 "stamp": job["stamp"],
                 "why": job["why"],
                 "status": "skipped",
-                "at": _now_iso(ts),
-                "skipped": "資料夾裡已有同名檔（不是自動剪輯放的），不覆蓋",
+                "at": _now_iso(float(now_fn())),
+                "skipped": reason,
             }
-            log(f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 已有同名檔，不覆蓋")
+            log(log_msg)
             save_state()
-            continue
 
-        if not dest.parent.is_dir():
-            msg = f"上傳資料夾不存在（{dest.parent}），建好後將自動重試搬移"
-            first_missing = str(dest.parent) not in _MISSING
-            if first_missing:          # said once; tried again every round
-                _MISSING.add(str(dest.parent))
-                log(f"沒有複製到上傳資料夾 {slug}：{dest.parent} 不存在（資料夾由人建立，建好後自動補）")
-            fail("missing_dir", msg, emit_log=False)
+        try:
+            parent_st = os.stat(dest.parent)
+            parent_is_dir = stat.S_ISDIR(parent_st.st_mode)
+        except OSError as exc:
+            werr = getattr(exc, "winerror", None)
+            if werr in (2, 3) or (werr is None and exc.errno == errno.ENOENT):
+                msg = f"上傳資料夾不存在（{dest.parent}），建好後將自動重試搬移"
+                first_missing = str(dest.parent) not in _MISSING
+                if first_missing:          # said once; tried again every round
+                    _MISSING.add(str(dest.parent))
+                    log(f"沒有複製到上傳資料夾 {slug}：{dest.parent} 不存在（資料夾由人建立，建好後自動補）")
+                fail("missing_dir", msg, emit_log=False)
+                continue
+            kind, msg = _classify_error(exc, dest.parent)
+            fail(kind, msg)
+            continue
+        if not parent_is_dir:
+            kind, msg = _classify_error(FileNotFoundError(errno.ENOTDIR, "Not a directory", str(dest.parent)), dest.parent)
+            fail(kind, msg)
             continue
 
         _MISSING.discard(str(dest.parent))
+        dest_state, dest_st, dest_err = _probe_dest_file(dest)
+        if dest_state == "error":
+            kind, msg = _classify_error(dest_err, dest.parent)
+            fail(kind, msg)
+            continue
+
+        can_overwrite = False
+        if dest_state == "exists":
+            actual_dest_stamp = _dest_stamp_from_stat(dest_st)
+            if job["ours"] and _dest_stamp_matches(actual_dest_stamp, job["owned_dest_stamp"]):
+                can_overwrite = True
+            elif job["ours"]:
+                mark_skipped(
+                    "上傳資料夾的檔案已被修改或替換，不覆蓋",
+                    f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 裡的檔案已被修改或替換，不覆蓋",
+                )
+                continue
+            else:
+                mark_skipped(
+                    "資料夾裡已有同名檔（不是自動剪輯放的），不覆蓋",
+                    f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 已有同名檔，不覆蓋",
+                )
+                continue
+
         src_path = Path(job["src"])
         try:
             need_bytes = src_path.stat().st_size
@@ -373,9 +532,38 @@ def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], 
             "folder": dest.parent.name,
             "retrying": retrying,
         }
+        skipped_on_commit = False
+        pre_commit_dest_stamp = ""
+        copied_bytes = need_bytes
         try:
-            _copy_with_progress(src_path, tmp, active_path, meta, chunk_bytes=chunk_bytes, now_fn=now_fn)
-            os.replace(tmp, dest)
+            res_bytes = _copy_with_progress(src_path, tmp, active_path, meta, chunk_bytes=chunk_bytes, now_fn=now_fn)
+            if isinstance(res_bytes, int) and res_bytes > 0:
+                copied_bytes = res_bytes
+            pre_commit_dest_stamp = _dest_stamp(tmp)
+            if can_overwrite:
+                post_state, post_st, post_err = _probe_dest_file(dest)
+                if post_state == "error":
+                    raise post_err
+                if post_state == "exists" and not _dest_stamp_matches(_dest_stamp_from_stat(post_st), job["owned_dest_stamp"]):
+                    _remove_quiet(tmp)
+                    mark_skipped(
+                        "上傳資料夾的檔案已被修改或替換，不覆蓋",
+                        f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 裡的檔案在搬移期間已被修改或替換，不覆蓋",
+                    )
+                    skipped_on_commit = True
+                elif post_state == "missing":
+                    os.rename(tmp, dest)
+                else:
+                    os.replace(tmp, dest)
+            else:
+                os.rename(tmp, dest)
+        except FileExistsError:
+            _remove_quiet(tmp)
+            mark_skipped(
+                "資料夾裡已有同名檔（不是自動剪輯放的），不覆蓋",
+                f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 在搬移期間出現同名檔，不覆蓋",
+            )
+            continue
         except OSError as exc:
             _remove_quiet(tmp)
             kind, msg = _classify_error(exc, dest.parent)
@@ -386,11 +574,16 @@ def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], 
         finally:
             clear_active(root)
 
+        if skipped_on_commit:
+            continue
+
+        dest_stamp = _dest_stamp(dest) or pre_commit_dest_stamp or f"{copied_bytes}:{time.time_ns()}"
         ledger[slug] = {
             "src": job["src"],
             "dest": job["dest"],
             "folder": dest.parent.name,
             "stamp": job["stamp"],
+            "dest_stamp": dest_stamp,
             "why": job["why"],
             "status": "ok",
             "at": _now_iso(float(now_fn())),

@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import functools
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, open_range_args
+from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, archive_old_clip, open_range_args
 
 ILLEGAL = re.compile(r'[\\/:*?"<>|]')
 OUTPUT_FPS = "30000/1001"   # 12/08: same as ch04, frame for frame (30 added a repeated frame every ~33 s)
@@ -151,3 +152,70 @@ def render(segments: list[Segment], start: float, end: float, bar_png: str, out:
         return out
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def render_atomic(
+    segments: list[Segment],
+    start: float,
+    end: float,
+    bar_png: str,
+    out: Path,
+    ffmpeg: str = DEFAULT_FFMPEG,
+    *,
+    day_dir: Path | None = None,
+    archive_paths: tuple[Path | None, ...] = (),
+    render_fn=None,
+    archive_fn=archive_old_clip,
+    log=None,
+) -> list[Path]:
+    """Render into a sibling `.new.mp4` temp file, archive any prior clip(s), and swap into `out` atomically.
+
+    - If rendering fails, the temp file is removed and existing clip(s) are untouched.
+    - If archiving or replacing `out` fails (e.g. target locked), every archived clip is rolled back to its
+      original path and the temp file is removed so neither old nor new is lost.
+    - If rolling back an archived clip also fails, its current path in `舊版/` is logged and included in the raised error.
+    """
+    fn = render_fn or render
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out.with_name(f"{out.stem}.new{out.suffix or '.mp4'}")
+    _unlink_quiet(tmp_out)
+    archived_pairs: list[tuple[Path, Path]] = []
+    try:
+        fn(segments, start, end, bar_png, tmp_out, ffmpeg)
+        if day_dir is not None:
+            seen: set[str] = set()
+            for cand in (*archive_paths, out):
+                if cand is None or not cand.exists():
+                    continue
+                norm = str(cand.resolve())
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                moved = archive_fn(day_dir, cand)
+                if moved is not None:
+                    archived_pairs.append((cand, moved))
+        os.replace(tmp_out, out)
+    except BaseException as exc:
+        rollback_failed: list[tuple[Path, Path, OSError]] = []
+        for orig_path, moved_path in reversed(archived_pairs):
+            if moved_path.exists() and not orig_path.exists():
+                try:
+                    os.replace(moved_path, orig_path)
+                except OSError as rb_err:
+                    rollback_failed.append((orig_path, moved_path, rb_err))
+        _unlink_quiet(tmp_out)
+        if rollback_failed:
+            locs = "、".join(f"{moved}（原 {orig.name}：{rb_err}）" for orig, moved, rb_err in rollback_failed)
+            msg = f"換上新片失敗（{exc}），且舊片無法還原回原位，舊片目前仍在：{locs}"
+            if log is not None:
+                log(msg)
+            raise RuntimeError(msg) from exc
+        raise
+    return [moved for _, moved in archived_pairs]

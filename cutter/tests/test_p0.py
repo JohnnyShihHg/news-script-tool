@@ -7,7 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from unittest import mock
 
@@ -182,6 +182,344 @@ class P0CutterTests(unittest.TestCase):
             deliver.run(root, day, recs, {}, str(upload), lambda _m: None,
                         free_of=lambda _p: 100, margin_bytes=1024)
             self.assertFalse((root / "delivered" / "alert.json").exists())
+
+    def test_p0_1_apply_requests_render_failure_keeps_old_clip_and_deliver_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 24)
+            now = datetime(2026, 12, 24, 18, 40, 0)
+            slug = "合成重剪失敗1800"
+            old_clip = root / "1224" / "1800" / "合成舊標題.mp4"
+            old_clip.parent.mkdir(parents=True)
+            old_clip.write_bytes(b"OLD_VALID_V1_CLIP")
+
+            folder = deliver.target_folder(upload, day, 18 * 3600 + 10 * 60)
+            folder.mkdir(parents=True)
+            rec = auto.Record(
+                slug=slug, written="18:10:00", status=auto.DONE, show="1800",
+                title="合成舊標題", start=65400.0, end=65460.0,
+                start_clock="18:10:00.000", end_clock="18:11:00.000",
+                check="對上", output=str(old_clip),
+            )
+            auto.save_state(root, day, {slug: rec})
+            reviews = {slug: {"verdict": "對"}}
+            self.assertEqual(deliver.run(root, day, auto.load_state(root, day), reviews, str(upload), lambda _m: None), 1)
+            uploaded = folder / "合成舊標題.mp4"
+            self.assertEqual(uploaded.read_bytes(), b"OLD_VALID_V1_CLIP")
+
+            req_dir = root / "requests" / "20261224"
+            req_dir.mkdir(parents=True)
+            (req_dir / f"{slug}__1.json").write_text(
+                json.dumps({"slug": slug, "start": 65405.0, "end": 65455.0, "at": "18:35:00", "by": "測試員"}),
+                encoding="utf-8",
+            )
+            cfg = dict(auto.DEFAULTS, output_root=str(root), recording_root=str(Path(td) / "rec"),
+                       bar_png="bar.png", ffmpeg="ffmpeg")
+
+            def fail_half_render(_segs, _s, _e, _bar, out_path, _ff):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"CORRUPT_HALF_MP4")
+                raise RuntimeError("ffmpeg crashed mid-encode")
+
+            with (
+                mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 65400.0)]),
+                mock.patch.object(auto, "recording_ready", return_value=True),
+                mock.patch.object(review, "render", side_effect=fail_half_render),
+            ):
+                cut = review.apply_requests(root, cfg, lambda _m: None, now, days_back=1)
+
+            self.assertEqual(cut, 0)
+            self.assertTrue(old_clip.is_file(), "重剪失敗後舊成品必須留在原位")
+            self.assertEqual(old_clip.read_bytes(), b"OLD_VALID_V1_CLIP", "舊成品不可被半寫檔覆蓋")
+            self.assertFalse(old_clip.with_name("合成舊標題.new.mp4").exists(), "暫存新片必須清掉")
+            self.assertFalse((root / "1224" / "舊版").exists(), "渲染失敗不應封存舊片")
+            # 同輪緊接著 deliver.run() 也不得覆寫上傳夾
+            copied = deliver.run(root, day, auto.load_state(root, day), reviews, str(upload), lambda _m: None)
+            self.assertEqual(copied, 0)
+            self.assertEqual(uploaded.read_bytes(), b"OLD_VALID_V1_CLIP")
+
+    def test_apply_requests_replace_locked_rolls_back_archived_old_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            day = date(2026, 12, 24)
+            now = datetime(2026, 12, 24, 18, 40, 0)
+            slug = "合成鎖檔回滾1800"
+            old_clip = root / "1224" / "1800" / "合成鎖檔片.mp4"
+            old_clip.parent.mkdir(parents=True)
+            old_clip.write_bytes(b"OLD_VALID_V1")
+
+            rec = auto.Record(
+                slug=slug, written="18:10:00", status=auto.DONE, show="1800",
+                title="合成鎖檔片", start=65400.0, end=65460.0,
+                start_clock="18:10:00.000", end_clock="18:11:00.000",
+                check="對上", output=str(old_clip),
+            )
+            auto.save_state(root, day, {slug: rec})
+            req_dir = root / "requests" / "20261224"
+            req_dir.mkdir(parents=True)
+            (req_dir / f"{slug}__1.json").write_text(
+                json.dumps({"slug": slug, "start": 65405.0, "end": 65455.0, "at": "18:35:00", "by": "測試員"}),
+                encoding="utf-8",
+            )
+            cfg = dict(auto.DEFAULTS, output_root=str(root), recording_root=str(Path(td) / "rec"),
+                       bar_png="bar.png", ffmpeg="ffmpeg")
+
+            def ok_render(_segs, _s, _e, _bar, out_path, _ff):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"NEW_V2_TMP")
+                return out_path
+
+            real_replace = os.replace
+
+            def locked_swap(src, dst):
+                if Path(src).name.endswith(".new.mp4") and Path(dst) == old_clip:
+                    raise PermissionError("locked by player")
+                return real_replace(src, dst)
+
+            with (
+                mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 65400.0)]),
+                mock.patch.object(auto, "recording_ready", return_value=True),
+                mock.patch.object(review, "render", side_effect=ok_render),
+                mock.patch("os.replace", side_effect=locked_swap),
+            ):
+                cut = review.apply_requests(root, cfg, lambda _m: None, now, days_back=1)
+
+            self.assertEqual(cut, 0)
+            self.assertTrue(old_clip.is_file(), "os.replace 失敗時必須把封存的舊片還原回原路徑")
+            self.assertEqual(old_clip.read_bytes(), b"OLD_VALID_V1")
+            self.assertFalse(old_clip.with_name("合成鎖檔片.new.mp4").exists(), "暫存新片必須清除")
+            old_dir = root / "1224" / "舊版"
+            self.assertEqual(list(old_dir.iterdir()) if old_dir.exists() else [], [])
+
+    def test_p0_2_deliver_first_move_race_does_not_overwrite_colleague_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 24)
+            folder = deliver.target_folder(upload, day, 18 * 3600)
+            folder.mkdir(parents=True)
+            src = root / "1224" / "1800" / "合成競態.mp4"
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"OUR_AUTO_CLIP")
+            dest = folder / "合成競態.mp4"
+
+            recs = {"合成競態1800": {"status": "已剪輯", "check": "對上", "output": str(src), "start": 18 * 3600}}
+            reviews = {"合成競態1800": {"verdict": "對"}}
+
+            def race_copy(_src, tmp, _active, _meta, **_kw):
+                tmp.write_bytes(b"OUR_AUTO_CLIP")
+                # 複製途中同事放進同名人工檔
+                dest.write_bytes(b"COLLEAGUE_MANUAL_CLIP")
+                return len(b"OUR_AUTO_CLIP")
+
+            with mock.patch.object(deliver, "_copy_with_progress", side_effect=race_copy):
+                copied = deliver.run(root, day, recs, reviews, str(upload), lambda _m: None,
+                                     free_of=lambda _p: 100 * 1024 * 1024, margin_bytes=0)
+
+            self.assertEqual(copied, 0)
+            self.assertEqual(dest.read_bytes(), b"COLLEAGUE_MANUAL_CLIP", "首次搬移落檔不可覆蓋同事同名檔")
+            self.assertFalse(dest.with_name(dest.name + ".part").exists(), ".part 暫存檔必須清掉")
+            ledger = json.loads((root / "delivered" / "20261224.json").read_text(encoding="utf-8"))
+            self.assertEqual(ledger["合成競態1800"]["status"], "skipped")
+            self.assertTrue(ledger["合成競態1800"].get("skipped"))
+
+    def test_p1_15_deliver_recut_v2_preserves_ownership_across_transient_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 24)
+            folder = deliver.target_folder(upload, day, 18 * 3600)
+            folder.mkdir(parents=True)
+            src = root / "1224" / "1800" / "合成重剪歸屬.mp4"
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"V1_CLIP")
+            dest = folder / "合成重剪歸屬.mp4"
+
+            recs = {"合成歸屬1800": {"status": "已剪輯", "check": "人工", "output": str(src), "start": 18 * 3600}}
+            reviews: dict[str, dict] = {}
+            self.assertEqual(deliver.run(root, day, recs, reviews, str(upload), lambda _m: None,
+                                         free_of=lambda _p: 100 * 1024 * 1024, margin_bytes=0), 1)
+            self.assertEqual(dest.read_bytes(), b"V1_CLIP")
+
+            # 重剪 V2，本輪遇滿碟暫時錯誤
+            src.write_bytes(b"V2_RECUT_LONGER_CLIP")
+            copied_fail = deliver.run(root, day, recs, reviews, str(upload), lambda _m: None,
+                                      free_of=lambda _p: 16, margin_bytes=1024)
+            self.assertEqual(copied_fail, 0)
+            self.assertEqual(dest.read_bytes(), b"V1_CLIP")
+            ledger_err = json.loads((root / "delivered" / "20261224.json").read_text(encoding="utf-8"))
+            self.assertEqual(ledger_err["合成歸屬1800"]["status"], "error")
+
+            # 恢復空間後下一輪必須仍認得 V1 是我們放的，並成功以 V2 覆蓋
+            copied_ok = deliver.run(root, day, recs, reviews, str(upload), lambda _m: None,
+                                    free_of=lambda _p: 100 * 1024 * 1024, margin_bytes=0)
+            self.assertEqual(copied_ok, 1)
+            self.assertEqual(dest.read_bytes(), b"V2_RECUT_LONGER_CLIP")
+            ledger_ok = json.loads((root / "delivered" / "20261224.json").read_text(encoding="utf-8"))
+            self.assertEqual(ledger_ok["合成歸屬1800"]["status"], "ok")
+            self.assertFalse((root / "delivered" / "alert.json").exists())
+
+    def test_n1_colleague_replaced_upload_never_overwritten_or_renamed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 24)
+            folder = deliver.target_folder(upload, day, 18 * 3600)
+            folder.mkdir(parents=True)
+
+            # 1) 同事替換檔案（改變大小）後，本機重剪 V2 不可覆蓋
+            src1 = root / "1224" / "1800" / "合成替換一.mp4"
+            src1.parent.mkdir(parents=True)
+            src1.write_bytes(b"V1_OURS")
+            recs = {"替換一1800": {"status": "已剪輯", "check": "人工", "output": str(src1), "start": 18 * 3600}}
+            self.assertEqual(deliver.run(root, day, recs, {}, str(upload), lambda _m: None), 1)
+            up1 = folder / "合成替換一.mp4"
+            up1.write_bytes(b"COLLEAGUE_REPLACED_VERSION")
+
+            src1.write_bytes(b"V2_OURS_LONGER")
+            self.assertEqual(deliver.run(root, day, recs, {}, str(upload), lambda _m: None), 0)
+            self.assertEqual(up1.read_bytes(), b"COLLEAGUE_REPLACED_VERSION", "同事替換後不可覆蓋")
+            ledger = json.loads((root / "delivered" / "20261224.json").read_text(encoding="utf-8"))
+            self.assertEqual(ledger["替換一1800"]["status"], "skipped")
+
+            # 2) 同事替換檔案（同大小但改了時間）後，協作改名不可幫同事的檔改名
+            src2 = root / "1224" / "1800" / "合成原名二.mp4"
+            src2.write_bytes(b"V1_SAME")
+            recs["替換二1800"] = {"status": "已剪輯", "check": "人工", "output": str(src2), "start": 18 * 3600}
+            self.assertEqual(deliver.run(root, day, recs, {}, str(upload), lambda _m: None), 1)
+            up2 = folder / "合成原名二.mp4"
+            st_before = up2.stat()
+            up2.write_bytes(b"CO_SAME")
+            os.utime(up2, (st_before.st_atime, st_before.st_mtime + 10))
+
+            src2_new = src2.with_name("合成新名二.mp4")
+            os.rename(src2, src2_new)
+            recs["替換二1800"]["output"] = str(src2_new)
+            self.assertEqual(deliver.sync_delivered_names(root, day, recs, str(upload), lambda _m: None), 0)
+            self.assertTrue(up2.is_file(), "不可替同事的版本改名")
+            self.assertEqual(up2.read_bytes(), b"CO_SAME")
+            self.assertFalse((folder / "合成新名二.mp4").exists())
+
+    def test_legacy_ledger_without_dest_stamp_no_reupload_and_no_blind_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 24)
+            folder = deliver.target_folder(upload, day, 18 * 3600)
+            folder.mkdir(parents=True)
+
+            # A：舊帳本且未重剪 → 不重傳
+            local_a = root / "1224" / "1800" / "舊帳未改.mp4"
+            local_a.parent.mkdir(parents=True)
+            local_a.write_bytes(b"LOCAL_A_V1")
+            up_a = folder / "舊帳未改.mp4"
+            up_a.write_bytes(b"UPLOAD_A_V1")
+
+            # B：舊帳本（無 dest_stamp）但本地已重剪 → 無法證明歸屬，不可覆蓋上傳夾既有檔
+            local_b = root / "1224" / "1800" / "舊帳重剪.mp4"
+            local_b.write_bytes(b"LOCAL_B_V2_NEW")
+            up_b = folder / "舊帳重剪.mp4"
+            up_b.write_bytes(b"EXISTING_UPLOAD_B")
+
+            ledger_path = root / "delivered" / "20261224.json"
+            ledger_path.parent.mkdir(parents=True)
+            ledger_path.write_text(json.dumps({
+                "舊甲1800": {"status": "ok", "src": str(local_a), "dest": str(up_a), "stamp": deliver._stamp(str(local_a))},
+                "舊乙1800": {"status": "ok", "src": str(local_b), "dest": str(up_b), "stamp": "1:100"},
+            }), encoding="utf-8")
+
+            recs = {
+                "舊甲1800": {"status": "已剪輯", "check": "對上", "output": str(local_a), "start": 18 * 3600},
+                "舊乙1800": {"status": "已剪輯", "check": "人工", "output": str(local_b), "start": 18 * 3600},
+            }
+            reviews = {"舊甲1800": {"verdict": "對"}}
+            copied = deliver.run(root, day, recs, reviews, str(upload), lambda _m: None)
+            self.assertEqual(copied, 0)
+            self.assertEqual(up_a.read_bytes(), b"UPLOAD_A_V1", "未重剪者不可重傳")
+            self.assertEqual(up_b.read_bytes(), b"EXISTING_UPLOAD_B", "缺 dest_stamp 時不可盲目覆蓋既有檔")
+            ledger_after = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(ledger_after["舊乙1800"]["status"], "skipped")
+
+    def test_dest_stamp_tolerates_2s_rounding_and_post_upload_stat_blip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 24)
+            folder = deliver.target_folder(upload, day, 10 * 3600)
+            folder.mkdir(parents=True)
+            src = root / "1224" / "1000" / "合成指紋.mp4"
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"V1_BYTES" * 10)
+            dest = folder / "合成指紋.mp4"
+
+            recs = {"指紋1000": {"status": "已剪輯", "check": "人工", "output": str(src), "start": 10 * 3600}}
+            real_stat = os.stat
+            real_rename = os.rename
+            blip = {"left": 0}
+
+            def blip_rename(a, b):
+                real_rename(a, b)
+                if Path(b) == dest:
+                    blip["left"] = 1
+
+            def blip_stat(path, *a, **kw):
+                if blip["left"] and not isinstance(path, int) and Path(path) == dest:
+                    blip["left"] -= 1
+                    raise OSError(22, "network name deleted", str(path), 64)
+                return real_stat(path, *a, **kw)
+
+            with mock.patch("os.stat", side_effect=blip_stat), mock.patch("os.rename", side_effect=blip_rename):
+                self.assertEqual(deliver.run(root, day, recs, {}, str(upload), lambda _m: None), 1)
+            ledger = json.loads((root / "delivered" / "20261224.json").read_text(encoding="utf-8"))
+            self.assertTrue(ledger["指紋1000"].get("dest_stamp"), "上傳後 stat 抖動不可存空 dest_stamp")
+
+            # 模擬 NAS/SMB 將 mtime 取整到秒（差距 <= 2 秒）→ 仍視為我方檔案可覆蓋 V2
+            st = dest.stat()
+            os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns // 10**9 * 10**9))
+            src.write_bytes(b"V2_NEW_BYTES" * 10)
+            self.assertEqual(deliver.run(root, day, recs, {}, str(upload), lambda _m: None), 1)
+            self.assertEqual(dest.read_bytes(), b"V2_NEW_BYTES" * 10)
+
+    def test_render_atomic_failed_rollback_logs_old_clip_location(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            day = date(2026, 12, 24)
+            old_clip = root / "1224" / "1000" / "合成還原失敗.mp4"
+            old_clip.parent.mkdir(parents=True)
+            old_clip.write_bytes(b"OLD_V1")
+            rec = auto.Record(
+                slug="還原失敗1000", written="10:00:00", status=auto.DONE, show="1000",
+                title="合成還原失敗", start=36000.0, end=36060.0,
+                start_clock="10:00:00.000", end_clock="10:01:00.000",
+                check="對上", output=str(old_clip),
+            )
+            auto.save_state(root, day, {"還原失敗1000": rec})
+            req_dir = root / "requests" / "20261224"
+            req_dir.mkdir(parents=True)
+            (req_dir / "r__1.json").write_text(
+                json.dumps({"slug": "還原失敗1000", "start": 36005.0, "end": 36055.0}),
+                encoding="utf-8",
+            )
+            cfg = dict(auto.DEFAULTS, output_root=str(root), recording_root=str(root / "rec"),
+                       bar_png="bar.png", ffmpeg="ffmpeg")
+            real_replace = os.replace
+
+            def locked_dst(src, dst):
+                if Path(dst) == old_clip:
+                    raise PermissionError(13, "locked", str(dst))
+                return real_replace(src, dst)
+
+            logs: list[str] = []
+            with (
+                mock.patch.object(auto, "day_segments", return_value=[Segment(Path("s.mp4"), 36000.0)]),
+                mock.patch.object(auto, "recording_ready", return_value=True),
+                mock.patch.object(review, "render", side_effect=lambda _s, _a, _b, _p, out, _f: (Path(out).write_bytes(b"V2"), out)[1]),
+                mock.patch("os.replace", side_effect=locked_dst),
+            ):
+                cut = review.apply_requests(root, cfg, logs.append, datetime(2026, 12, 24, 11, 0), days_back=1)
+            self.assertEqual(cut, 0)
+            self.assertIn("舊版", "\n".join(logs), "還原失敗時必須在紀錄寫出舊片所在位置")
 
 
 if __name__ == "__main__":
