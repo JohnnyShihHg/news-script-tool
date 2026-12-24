@@ -516,7 +516,12 @@ fn a_restart_without_a_saved_show_still_never_sweeps_backwards() {
     let r = state.fetch(&c, &creds("secret"), 9 * 3600 + 5 * 60, auto(false)).unwrap();
     assert_eq!(r.meta.closed_show, None);
     // 存檔的節次離現在太遠（中間有節次沒跟到）：不補，只記下來。
-    state.set_resume(Some(SavedSession { day: "1029".into(), last_show: Some("0700".into()), swept_for: None }));
+    state.set_resume(Some(SavedSession {
+        day: "1029".into(),
+        last_show: Some("0700".into()),
+        swept_for: None,
+        ..Default::default()
+    }));
     let r = state.fetch(&c, &creds("secret"), 8 * 3600 + 56 * 60, auto(true)).unwrap();
     assert_eq!(r.meta.switched_from, None);
     assert!(r.log_line.contains("上次停在 0700"), "{}", r.log_line);
@@ -1063,4 +1068,242 @@ fn sim_recheck_skips_post_end_drafts_and_keeps_genuine_missed_story() {
         "{:?}",
         r.extra_logs
     );
+}
+
+#[test]
+fn p1_7a_same_round_sweep_and_recheck_does_not_reselect_previous_show() {
+    let server = sim_server(&["1100", "1200"]);
+    let q1100 = "51新聞台.SHOWS.1100.ONAIR";
+    server.set_queue(q1100, &sim_rows("1100", 39300, &["A", "B", "C"]));
+    server.set_queue(Q1200, &sim_rows("1200", 42900, &["A", "B"]));
+    let mut c = cfg(server.port);
+    c.slot_spans.clear();
+    let mut st = InewsState::default();
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    // 11:32 開始自動刷新（recheck 基準 11:32），11:56 換節到 1200。
+    st.fetch(&c, &pw, hm(11, 32), auto(true)).unwrap();
+    st.fetch(&c, &pw, hm(11, 33), auto(false)).unwrap();
+    st.fetch(&c, &pw, hm(11, 56), auto(false)).unwrap();
+    // 12:02 同時滿補掃延遲（11:55 + 5 分）與 30 分鐘定時複查（11:32 + 30 分）。
+    server.set_queue(q1100, &sim_rows("1100", 39300, &["A", "B", "C", "X"]));
+    let r = st.fetch(&c, &pw, hm(12, 2), auto(false)).unwrap();
+    assert_eq!(r.meta.closed_show.as_deref(), Some("1100"));
+    let x_offers: Vec<(Option<Hold>, bool)> = r
+        .meta
+        .stories
+        .iter()
+        .filter(|s| s.file_name.starts_with("X模擬稿1100"))
+        .map(|s| (s.hold, s.recheck))
+        .collect();
+    assert_eq!(
+        x_offers,
+        [(None, false)],
+        "同輪補掃與複查不得撞車，X 只能由補掃送出一次且非 recheck"
+    );
+}
+
+#[test]
+fn p1_7b_recheck_confirms_resaved_story_by_show_and_slug_while_blocking_suspects() {
+    let server = sim_server(&["1100", "1200"]);
+    let q1100 = "51新聞台.SHOWS.1100.ONAIR";
+    server.set_queue(q1100, &sim_rows("1100", 39300, &["A", "B", "C", "D", "E", "M1"]));
+    server.set_queue(Q1200, &sim_rows("1200", 42900, &["A", "B"]));
+    let mut c = cfg(server.port);
+    c.slot_spans.clear();
+    let mut st = InewsState::default();
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    // 11:20 正常跟進 A~D，接著把 A~D 拖到最後面讓 M1 變成可疑稿。
+    st.fetch(&c, &pw, hm(11, 18), auto(true)).unwrap();
+    st.fetch(&c, &pw, hm(11, 19), auto(false)).unwrap();
+    server.set_queue(q1100, &sim_rows("1100", 39300, &["E", "M1", "A", "B", "C", "D"]));
+    let r = st.fetch(&c, &pw, hm(11, 20), auto(false)).unwrap();
+    assert_eq!(hold_of(&r, "M1"), Some(Some(Hold::Suspect)), "前提：M1 必須先成為可疑稿");
+
+    st.fetch(&c, &pw, hm(11, 21), auto(false)).unwrap();
+    st.fetch(&c, &pw, hm(11, 56), auto(false)).unwrap();
+    st.fetch(&c, &pw, hm(11, 57), auto(false)).unwrap();
+    let r = st.fetch(&c, &pw, hm(12, 1), auto(false)).unwrap();
+    assert_eq!(r.meta.closed_show.as_deref(), Some("1100"));
+
+    // 補掃後 1100 多出 X（一般晚到稿），同時 M1 仍在錯位；先跑 Pass 0（12:27）。
+    let mut rows_p0 = sim_rows("1100", 39300, &["E", "M1", "A", "B", "C", "D", "X"]);
+    server.set_queue(q1100, &rows_p0);
+    let r = st.fetch(&c, &pw, hm(12, 27), auto(false)).unwrap();
+    let x_p0: Vec<(Option<Hold>, bool)> = r
+        .meta
+        .stories
+        .iter()
+        .filter(|s| s.file_name.starts_with("X模擬稿1100"))
+        .map(|s| (s.hold, s.recheck))
+        .collect();
+    assert_eq!(x_p0, [(Some(Hold::Confirm), true)], "Pass 0 先標 Hold::Confirm");
+
+    // Pass 0 → Pass 1 之間 X 與 M1 都被重存而換掉 story key。
+    for (id, _, _) in &mut rows_p0 {
+        *id = id.replacen("11000000:", "11009999:", 1);
+    }
+    server.set_queue(q1100, &rows_p0);
+    let r = st.fetch(&c, &pw, hm(12, 28), auto(false)).unwrap();
+    let x_p1: Vec<(Option<Hold>, bool)> = r
+        .meta
+        .stories
+        .iter()
+        .filter(|s| s.file_name.starts_with("X模擬稿1100"))
+        .map(|s| (s.hold, s.recheck))
+        .collect();
+    assert_eq!(x_p1, [(None, true)], "Pass 0→Pass 1 換 key 後仍應以節次｜slug 認回補寫");
+    let m1_released = r
+        .meta
+        .stories
+        .iter()
+        .any(|s| s.file_name.starts_with("M1模擬稿1100") && s.hold.is_none());
+    assert!(!m1_released, "可疑稿即使在複查換 key 也不得被放行自動寫入");
+}
+
+#[test]
+fn p1_7c_reopen_restores_followed_for_same_day_recheck_and_clears_when_not_resumed() {
+    let server = sim_server(&["1100", "1200"]);
+    let q1100 = "51新聞台.SHOWS.1100.ONAIR";
+    server.set_queue(q1100, &sim_rows("1100", 39300, &["A", "B", "C"]));
+    server.set_queue(Q1200, &sim_rows("1200", 42900, &["A", "B"]));
+    let mut c = cfg(server.port);
+    c.slot_spans.clear();
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    let mut st = InewsState::default();
+    for (h, m) in [(11, 0), (11, 1), (11, 56), (11, 57)] {
+        st.fetch(&c, &pw, hm(h, m), auto(h == 11 && m == 0)).unwrap();
+    }
+    assert_eq!(st.fetch(&c, &pw, hm(12, 1), auto(false)).unwrap().meta.closed_show.as_deref(), Some("1100"));
+    let saved_json = serde_json::to_string(&st.saved("1224")).unwrap();
+    st.drop_session();
+
+    // 重開同一播出日：接回 followed，30 分鐘後複查能撿回 1100 的晚到稿 X。
+    let mut reopened = InewsState::default();
+    let parsed: SavedSession = serde_json::from_str(&saved_json).unwrap();
+    reopened.set_resume(Some(parsed));
+    reopened.fetch(&c, &pw, hm(12, 5), auto(true)).unwrap();
+    server.set_queue(q1100, &sim_rows("1100", 39300, &["A", "B", "C", "X"]));
+    reopened.fetch(&c, &pw, hm(12, 36), auto(false)).unwrap();
+    let r = reopened.fetch(&c, &pw, hm(12, 37), auto(false)).unwrap();
+    let x_offers: Vec<(Option<Hold>, bool)> = r
+        .meta
+        .stories
+        .iter()
+        .filter(|s| s.file_name.starts_with("X模擬稿1100"))
+        .map(|s| (s.hold, s.recheck))
+        .collect();
+    assert_eq!(x_offers, [(None, true)], "重開同播出日應接回 followed 並複查 1100");
+    reopened.drop_session();
+
+    // 隔日重開（無 resume，等同不同播出日過濾後 set_resume(None)）：不複查未跟過的 1100。
+    let mut next_day = InewsState::default();
+    next_day.set_resume(None);
+    next_day.fetch(&c, &pw, hm(12, 5), auto(true)).unwrap();
+    next_day.fetch(&c, &pw, hm(12, 36), auto(false)).unwrap();
+    let r = next_day.fetch(&c, &pw, hm(12, 37), auto(false)).unwrap();
+    assert!(
+        !r.meta.stories.iter().any(|s| s.file_name.starts_with("X模擬稿1100")),
+        "隔日未接回 resume 時不得複查沒跟過的 1100"
+    );
+}
+
+#[test]
+fn p0_4_previous_sweep_pending_and_atomic_session_persistence() {
+    let server = two_shows(None);
+    let mut c = cfg(server.port);
+    c.sweep_delay_minutes = 10;
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    // 1) session 遺失／損毀（set_resume(None)）：09:10 重開時後端不會再補掃 0800。
+    let mut lost = InewsState::default();
+    let r = lost.fetch(&c, &pw, hm(9, 10), auto(true)).unwrap();
+    assert_eq!(r.meta.previous_show.as_deref(), Some("0800"));
+    assert_eq!(r.meta.closed_show, None);
+    assert!(!r.meta.previous_sweep_pending);
+    lost.drop_session();
+
+    // 2) 後端已補掃完並存檔（last_show=0900, swept_for=0900）：重開後不會再補掃 0800。
+    let mut backend_only = InewsState::default();
+    backend_only.set_resume(Some(SavedSession {
+        day: "1224".into(),
+        last_show: Some("0900".into()),
+        swept_for: Some("0900".into()),
+        followed: vec!["0800".into(), "0900".into()],
+    }));
+    let r = backend_only.fetch(&c, &pw, hm(9, 10), auto(true)).unwrap();
+    assert_eq!(r.meta.closed_show, None);
+    assert!(!r.meta.previous_sweep_pending);
+    backend_only.drop_session();
+
+    // 3) 換節尚未滿補掃延遲：重開後 0800 仍待補掃（previous_sweep_pending = true），滿延遲補掃後變 false。
+    let mut waiting = InewsState::default();
+    waiting.set_resume(Some(SavedSession {
+        day: "1224".into(),
+        last_show: Some("0800".into()),
+        swept_for: Some("0800".into()),
+        followed: vec!["0800".into()],
+    }));
+    let r = waiting.fetch(&c, &pw, hm(8, 56), auto(true)).unwrap();
+    assert_eq!(r.meta.closed_show, None);
+    assert!(r.meta.previous_sweep_pending, "尚未滿補掃延遲前 previous_sweep_pending 必須為 true");
+    let r = waiting.fetch(&c, &pw, hm(9, 5), auto(false)).unwrap();
+    assert_eq!(r.meta.closed_show.as_deref(), Some("0800"));
+    assert!(!r.meta.previous_sweep_pending, "補掃完成後 previous_sweep_pending 必須變為 false");
+    waiting.drop_session();
+
+    // 4) 原子寫入與讀寫錯誤處理（使用暫存資料夾）：不留 .tmp、損毀檔記決策紀錄、跨日不接回、舊格式相容。
+    let dir = std::env::temp_dir().join(format!("nst-p04-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let log_dir = dir.join("logs");
+    let session_path = dir.join("state").join("inews-session.json");
+    let saved = SavedSession {
+        day: "1224".into(),
+        last_show: Some("0900".into()),
+        swept_for: Some("0900".into()),
+        followed: vec!["0800".into(), "0900".into()],
+    };
+    crate::inews_cmds::save_inews_session(&session_path, &saved).unwrap();
+    assert!(session_path.exists());
+    assert!(!session_path.with_file_name("inews-session.json.tmp").exists(), "原子寫入不應殘留 .tmp");
+    assert_eq!(
+        crate::inews_cmds::load_inews_session(&session_path, "1224", Some(&log_dir)),
+        Some(saved.clone())
+    );
+    assert_eq!(
+        crate::inews_cmds::load_inews_session(&session_path, "1225", Some(&log_dir)),
+        None,
+        "隔日不接續舊 session"
+    );
+
+    // 舊格式（沒有 followed 欄位）相容。
+    std::fs::write(&session_path, r#"{"day":"1224","last_show":"0800","swept_for":"0800"}"#).unwrap();
+    let legacy = crate::inews_cmds::load_inews_session(&session_path, "1224", Some(&log_dir)).unwrap();
+    assert_eq!(legacy.last_show.as_deref(), Some("0800"));
+    assert!(legacy.followed.is_empty());
+
+    // 損毀檔回 None 並記進決策紀錄。
+    std::fs::write(&session_path, "{broken json").unwrap();
+    assert_eq!(
+        crate::inews_cmds::load_inews_session(&session_path, "1224", Some(&log_dir)),
+        None
+    );
+    let log_contents: String = std::fs::read_dir(&log_dir)
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+        .collect();
+    assert!(log_contents.contains("[錯誤] 讀取 inews-session.json 失敗"), "{log_contents}");
+
+    // 寫入失敗（目標是資料夾）回 Err，不可吞錯。
+    let bad_target = dir.join("as-dir");
+    std::fs::create_dir_all(&bad_target).unwrap();
+    assert!(crate::inews_cmds::save_inews_session(&bad_target, &saved).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

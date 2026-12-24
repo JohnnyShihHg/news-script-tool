@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 static SHOW_DIVIDER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^=+\s*(\d{4}|\d{1,2})(?:\s+(.*?))?\s*=*$").unwrap());
 static DATE_DIVIDER_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^=+[=\s]*(\d{4})\s*(?:=[=\s]*)?$").unwrap());
 static HEADER_TIME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|\s)(\d{1,2}):(\d{2}):(\d{2})(?:\s|$)").unwrap());
+static BROADCAST_TIME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|\D)(\d{1,2}):(\d{2}):(\d{2})(?:\D|$)").unwrap());
 
 /// 協作文件依日期分隔線切出來的兩段。
 #[derive(Debug, Clone, PartialEq)]
@@ -105,7 +106,16 @@ pub fn prelist_lines(today_section: &str) -> Vec<&str> {
     today_section.lines().take_while(|l| !is_show_divider(l)).collect()
 }
 
-/// `matched_line` 是不是預列區裡、slug 前面剛好是 `(X)` 的那一行。
+fn has_broadcast_time(after_slug: &str) -> bool {
+    BROADCAST_TIME_RE.captures_iter(after_slug).any(|c| {
+        let h: u32 = c[1].parse().unwrap_or(99);
+        let m: u32 = c[2].parse().unwrap_or(99);
+        let s: u32 = c[3].parse().unwrap_or(99);
+        h <= 29 && m <= 59 && s <= 59
+    })
+}
+
+/// `matched_line` 是不是預列區裡、slug 前面剛好是 `(X)` 且無播出時間（`HH:MM:SS`）的那一行。
 pub(super) fn is_prelisted(slug: &str, matched_line: Option<&str>, today_section: Option<&str>) -> bool {
     let (Some(line), Some(section)) = (matched_line, today_section) else { return false };
     if !prelist_lines(section).iter().any(|l| l.trim() == line) {
@@ -114,7 +124,10 @@ pub(super) fn is_prelisted(slug: &str, matched_line: Option<&str>, today_section
     let hay = fold_whitespace(line);
     let needle = fold_whitespace(slug);
     let Some(idx) = hay.find(&needle) else { return false };
-    strip_tel_marker(&hay[..idx]).eq_ignore_ascii_case("(x)")
+    if !strip_tel_marker(&hay[..idx]).eq_ignore_ascii_case("(x)") {
+        return false;
+    }
+    !has_broadcast_time(&hay[idx + needle.len()..])
 }
 
 /// 今天的段落還不存在或是空的：第一次寫入時可以補預列清單（v0.3.23）。文件裡完全沒有

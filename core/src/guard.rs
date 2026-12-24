@@ -125,6 +125,14 @@ impl Guard {
         self.suspects.contains_key(key)
     }
 
+    pub fn is_suspect_in_show(&self, show: &str, key: &str, slug: &str) -> bool {
+        if self.suspects.get(key).is_some_and(|s| s.show == show) {
+            return true;
+        }
+        let slug = slug.trim();
+        !slug.is_empty() && self.suspects.values().any(|s| s.show == show && s.slug == slug)
+    }
+
     /// 目前所有可疑稿，依節次、時間排序（App 顯示用）。
     pub fn suspects(&self) -> Vec<&Suspect> {
         let mut v: Vec<&Suspect> = self.suspects.values().collect();
@@ -303,6 +311,36 @@ impl Guard {
             self.suspects.remove(key);
         }
         false
+    }
+
+    /// 同 `hold_suspect`，但在 key 重存變更時改以（節次, slug）接續可疑狀態，
+    /// 避免可疑稿在補掃／複查因換 key 被誤放行。
+    pub fn hold_suspect_story(&mut self, show: &str, key: &str, slug: &str, cume: i64, threshold: i64) -> bool {
+        if self.suspects.contains_key(key) {
+            return self.hold_suspect(show, key, cume, threshold);
+        }
+        let slug = slug.trim();
+        if slug.is_empty() {
+            return false;
+        }
+        let old_key = self
+            .suspects
+            .iter()
+            .find(|(_, s)| s.show == show && s.slug == slug)
+            .map(|(k, _)| k.clone());
+        let Some(old_key) = old_key else {
+            return false;
+        };
+        let Some(mut s) = self.suspects.remove(&old_key) else {
+            return false;
+        };
+        if cume < s.frontier - threshold {
+            s.cume = cume;
+            self.suspects.insert(key.to_string(), s);
+            true
+        } else {
+            false
+        }
     }
 }
 

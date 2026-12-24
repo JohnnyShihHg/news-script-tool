@@ -286,7 +286,19 @@
         S.items = [];
         S.inewsVersions.clear();
       }
+      const wasPrevClosed = S.lastWrittenShow ? S.closedShows.has(S.lastWrittenShow) : false;
       L.noteInewsRound(S.closedShows, S.programDividers, meta);
+      if (
+        S.lastWrittenShow &&
+        !wasPrevClosed &&
+        S.closedShows.has(S.lastWrittenShow) &&
+        meta.closed_show !== S.lastWrittenShow &&
+        meta.previous_sweep_pending === false
+      ) {
+        logDecision(
+          `[寫入進度] 後端已不再補掃上一節 ${S.lastWrittenShow}（目前 ${meta.show}），視為已收尾以繼續寫入`,
+        );
+      }
       const nextLastShow = L.reconcileLastShow(S.lastWrittenShow, S.closedShows, meta);
       if (S.lastWrittenShow && !nextLastShow) {
         const expiredShow = S.lastWrittenShow;
@@ -311,7 +323,10 @@
       S.items = L.sortByTime(
         L.dropBeforeWriteStartShows(
           L.keepManualCards(
-            L.mergeInewsItems(hadCards ? S.items : [], L.inewsItemsFromSummary(summary), S.writtenKeys, { carryPending: !observe }),
+            L.mergeInewsItems(hadCards ? S.items : [], L.inewsItemsFromSummary(summary), S.writtenKeys, {
+              carryPending: !observe,
+              carryUnreviewed: S.inewsCfg.unknown_review !== false,
+            }),
             before,
             meta.show,
           ),
@@ -351,6 +366,7 @@
       }
 
       const pending = S.items.some((i) => L.isPendingWrite(i, S.writtenKeys) && !i.inews?.hold);
+      const holdReleased = S.items.some((i) => Boolean(i.inews?.compareAfterHold));
       const hasComparableItems = S.items.some((i) => L.canOutputBucket(i.bucket));
       if (
         L.shouldCompareInRound({
@@ -365,6 +381,7 @@
           unconfirmedCount: S.unconfirmedWrites.length,
           hasComparableItems,
           compareTimeoutStreak: S.compareTimeoutStreak,
+          holdReleased,
         })
       ) {
         await runInewsPipeline();
@@ -699,7 +716,7 @@
         (i) => ({
           show: i.inews?.show ?? "",
           aired: L.normalizeAiredTime(outputFieldsOf(i).time),
-          refresh: i.matchStatus === "keep_refresh",
+          refresh: L.isRefreshItem(i),
         }),
       );
       const res = await invoke("append_to_collab_doc_checked", {
@@ -726,7 +743,7 @@
               show: i.inews?.show ?? "",
               aired: L.normalizeAiredTime(outputFieldsOf(i).time),
               manual: false,
-              refresh: i.matchStatus === "keep_refresh",
+              refresh: L.isRefreshItem(i),
               key: L.writtenKey(i),
               hasMarker: Boolean(outputFieldsOf(i).slug_marker || i.prelisted),
               pendingLastShow: lastShow,

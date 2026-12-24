@@ -13,6 +13,46 @@ pub(crate) fn parse_broadcast_day_start_secs(hhmm: &str) -> i64 {
     inews::day_offset(hhmm).num_seconds()
 }
 
+pub(crate) fn load_inews_session(
+    path: &std::path::Path,
+    today: &str,
+    log_dir: Option<&std::path::Path>,
+) -> Option<inews::SavedSession> {
+    if !path.exists() {
+        return None;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<inews::SavedSession>(&text) {
+            Ok(saved) if saved.day == today => Some(saved),
+            Ok(_) => None,
+            Err(e) => {
+                if let Some(dir) = log_dir {
+                    inews::append_log(
+                        dir,
+                        &format!("[錯誤] 讀取 inews-session.json 失敗（已忽略損毀檔案）：{e}"),
+                    );
+                }
+                None
+            }
+        },
+        Err(e) => {
+            if let Some(dir) = log_dir {
+                inews::append_log(dir, &format!("[錯誤] 讀取 inews-session.json 失敗：{e}"));
+            }
+            None
+        }
+    }
+}
+
+pub(crate) fn save_inews_session(
+    path: &std::path::Path,
+    saved: &inews::SavedSession,
+) -> Result<(), String> {
+    let json = serde_json::to_string(saved)
+        .map_err(|e| format!("序列化 inews-session.json 失敗：{e}"))?;
+    crate::atomic_write(path, &json)
+}
+
 #[tauri::command]
 pub async fn import_inews(
     window: tauri::Window,
@@ -43,18 +83,17 @@ pub async fn import_inews(
         if let inews::FetchMode::Auto { session_start } = mode {
             // 只接續同一個播出日的狀態：隔天的同名節次是另一節。
             let saved = state_file
-                .as_ref()
+                .as_deref()
                 .filter(|_| session_start)
-                .and_then(|f| std::fs::read_to_string(f).ok())
-                .and_then(|t| serde_json::from_str::<inews::SavedSession>(&t).ok())
-                .filter(|s| s.day == day);
+                .and_then(|f| load_inews_session(f, &day, log_dir.as_deref()));
             st.set_resume(saved);
         }
         let mut r = st.fetch(&inews_cfg, &creds, inews::taipei_seconds_of_day(), mode);
         if let (Ok(_), inews::FetchMode::Auto { .. }, Some(f)) = (&r, mode, &state_file) {
-            if let Ok(json) = serde_json::to_string(&st.saved(&day)) {
-                let _ = f.parent().map(std::fs::create_dir_all);
-                let _ = std::fs::write(f, json);
+            if let Err(e) = save_inews_session(f, &st.saved(&day)) {
+                if let Some(dir) = &log_dir {
+                    inews::append_log(dir, &format!("[錯誤] 寫入 inews-session.json 失敗：{e}"));
+                }
             }
         }
         if let Some(dir) = &log_dir {

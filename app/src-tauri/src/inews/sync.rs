@@ -310,13 +310,16 @@ impl InewsState {
                     ..Default::default()
                 };
             }
-            if !cur.slot.off_air {
-                self.followed.insert(cur.slot.show.clone());
-            }
             if session_start {
                 next_last_show = None;
                 next_swept_for = None;
+                self.followed.clear();
                 if let Some(saved) = self.resume.clone() {
+                    for show in &saved.followed {
+                        if !show.is_empty() {
+                            self.followed.insert(show.clone());
+                        }
+                    }
                     let prev = plan.previous.as_ref().map(|p| p.slot.show.as_str());
                     match saved.last_show.as_deref() {
                         Some(last) if last == cur.slot.show => {
@@ -341,6 +344,9 @@ impl InewsState {
                         None => {}
                     }
                 }
+            }
+            if !cur.slot.off_air {
+                self.followed.insert(cur.slot.show.clone());
             }
             if next_swept_for.is_none() {
                 next_swept_for = Some(cur.slot.show.clone());
@@ -416,6 +422,7 @@ impl InewsState {
 
         let mut recheck_picks: Vec<Pick> = Vec::new();
         let mut recheck_sels: Vec<(inews::Window, inews::Selection)> = Vec::new();
+        let mut recheck_shows_done: Vec<String> = Vec::new();
         let mut recheck_next: Option<RecheckState> = None;
         let mut recheck_done = false;
         let mut extra_logs: Vec<String> = Vec::new();
@@ -453,8 +460,7 @@ impl InewsState {
                     let s = select_aired(cfg, &rows, &w, marker);
                     let w_end_unix = window_end_unix(now_taipei, &cfg.broadcast_day_start, &w);
                     for &i in &s.rows {
-                        let (entry, story) = &rundowns[&w.slot.show][i];
-                        let key = entry.story_key();
+                        let (_, story) = &rundowns[&w.slot.show][i];
                         // 僅撿具樣式且非空白／非 `=` 分隔列，並以節次＋slug 去重（避開 CM、主編與存檔換 key）。
                         let row = &rows[i];
                         let story_row = row.styled
@@ -463,9 +469,8 @@ impl InewsState {
                         if !story_row {
                             continue;
                         }
-                        let unseen = !self
-                            .seen_slugs
-                            .contains(&seen_key(&w.slot.show, &row.title));
+                        let slug_key = seen_key(&w.slot.show, &row.title);
+                        let unseen = !self.seen_slugs.contains(&slug_key);
                         // 節次已播完後才新建（或無序號且事後修改）的稿，是借舊稿單改寫的草稿，不當補掃播出稿。
                         if let Some(skip) = inews::recheck_skip_reason(story, w_end_unix) {
                             if second && unseen {
@@ -493,12 +498,12 @@ impl InewsState {
                             continue;
                         }
                         let take = if second {
-                            self.recheck.candidates.contains(&key)
+                            self.recheck.candidates.contains(&slug_key)
                         } else {
                             unseen
                         };
                         if take {
-                            candidates.insert(key);
+                            candidates.insert(slug_key);
                             let mut p = Pick::new(&w.slot.show, i, s.cume[i]);
                             p.recheck = true;
                             p.hold = (!second).then_some(Hold::Confirm);
@@ -509,24 +514,7 @@ impl InewsState {
                     recheck_sels.push((w, s));
                 }
                 if second {
-                    let slugs: Vec<String> = recheck_picks
-                        .iter()
-                        .map(|p| rundowns[&p.show][p.index].1.title().trim().to_string())
-                        .collect();
-                    extra_logs.push(format!(
-                        "[複查] {}：補掃後才出現的已播出稿 {} 則{}",
-                        if shows.is_empty() {
-                            "（沒有要複查的節次）".to_string()
-                        } else {
-                            shows.join("、")
-                        },
-                        slugs.len(),
-                        if slugs.is_empty() {
-                            String::new()
-                        } else {
-                            format!("（{}），寫在文件最下面", slugs.join("、"))
-                        }
-                    ));
+                    recheck_shows_done = shows;
                     recheck_done = true;
                     recheck_next = Some(RecheckState {
                         day: today.clone(),
@@ -624,16 +612,41 @@ impl InewsState {
             self.last_obs = obs;
         }
         for p in extra.iter_mut().chain(recheck_picks.iter_mut()) {
-            let key = rundowns[&p.show][p.index].0.story_key();
+            let (entry, story) = &rundowns[&p.show][p.index];
+            let key = entry.story_key();
             let nominal = inews::show_start(&p.show).unwrap_or(0) as i64;
             if let Some(c) = p.cume {
-                if self
-                    .guard
-                    .hold_suspect(&p.show, &key, inews::unwrap_near(c, nominal), gcfg.threshold)
-                {
+                if self.guard.hold_suspect_story(
+                    &p.show,
+                    &key,
+                    story.title(),
+                    inews::unwrap_near(c, nominal),
+                    gcfg.threshold,
+                ) {
                     p.hold = Some(Hold::Suspect);
                 }
             }
+        }
+        if recheck_done {
+            let slugs: Vec<String> = recheck_picks
+                .iter()
+                .filter(|p| p.hold.is_none())
+                .map(|p| rundowns[&p.show][p.index].1.title().trim().to_string())
+                .collect();
+            extra_logs.push(format!(
+                "[複查] {}：補掃後才出現的已播出稿 {} 則{}",
+                if recheck_shows_done.is_empty() {
+                    "（沒有要複查的節次）".to_string()
+                } else {
+                    recheck_shows_done.join("、")
+                },
+                slugs.len(),
+                if slugs.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}），寫在文件最下面", slugs.join("、"))
+                }
+            ));
         }
         let suspects = self.guard.suspects();
         if !suspects.is_empty() {
@@ -674,9 +687,12 @@ impl InewsState {
                     s.rows
                         .iter()
                         .filter(|&&i| {
-                            !self
-                                .guard
-                                .is_suspect(&rundowns[&prev.slot.show][i].0.story_key())
+                            let (entry, story) = &rundowns[&prev.slot.show][i];
+                            !self.guard.is_suspect_in_show(
+                                &prev.slot.show,
+                                &entry.story_key(),
+                                story.title(),
+                            )
                         })
                         .filter_map(|&i| time_row(&rundowns, prev, i, s.cume[i])),
                 );
@@ -698,9 +714,12 @@ impl InewsState {
                 s.rows
                     .iter()
                     .filter(|&&i| {
-                        !self
-                            .guard
-                            .is_suspect(&rundowns[&w.slot.show][i].0.story_key())
+                        let (entry, story) = &rundowns[&w.slot.show][i];
+                        !self.guard.is_suspect_in_show(
+                            &w.slot.show,
+                            &entry.story_key(),
+                            story.title(),
+                        )
                     })
                     .filter_map(|&i| time_row(&rundowns, w, i, s.cume[i])),
             );
@@ -856,8 +875,10 @@ impl InewsState {
             let fill = (cfg.fill_computed_time && !cume.is_empty()).then_some(cume.as_str());
             files.push((file_name.clone(), inews::story_to_text(story, fill)));
             let key = entry.story_key();
-            self.seen_slugs
-                .insert(seen_key(&pick.show, story.title()));
+            if pick.hold.is_none() {
+                self.seen_slugs
+                    .insert(seen_key(&pick.show, story.title()));
+            }
             match self
                 .versions
                 .insert(key.clone(), entry.version().to_string())
@@ -903,6 +924,10 @@ impl InewsState {
             .map(|w| w.show_range(&names))
             .collect();
 
+        let previous_sweep_pending = matches!(mode, FetchMode::Auto { .. })
+            && plan.previous.as_ref().is_some_and(|p| !p.slot.off_air)
+            && self.swept_for.as_deref() != Some(cur.slot.show.as_str());
+
         Ok(FetchResult {
             ranges,
             files,
@@ -912,6 +937,7 @@ impl InewsState {
             meta: InewsMeta {
                 day: today.clone(),
                 previous_show: plan.previous.as_ref().map(|p| p.slot.show.clone()),
+                previous_sweep_pending,
                 show_label: inews::show_hour_label(&cur.slot.show),
                 show: cur.slot.show.clone(),
                 queue_path: queue_of(&cur.slot.show),
@@ -988,7 +1014,7 @@ impl InewsState {
         let cur = &plan.current.slot;
         let day_start = cfg.broadcast_day_start.as_str();
         let prev_open = plan.previous.as_ref().map(|p| p.slot.show.as_str()).filter(|p| {
-            swept_for != Some(cur.show.as_str()) && closed_this_round != Some(*p)
+            swept_for != Some(cur.show.as_str()) || closed_this_round == Some(*p)
         });
         let picked: Vec<inews::Window> = windows
             .into_iter()
@@ -1011,10 +1037,13 @@ impl InewsState {
     }
 
     pub fn saved(&self, day: &str) -> SavedSession {
+        let mut followed: Vec<String> = self.followed.iter().cloned().collect();
+        followed.sort();
         SavedSession {
             day: day.to_string(),
             last_show: self.last_show.clone(),
             swept_for: self.swept_for.clone(),
+            followed,
         }
     }
 

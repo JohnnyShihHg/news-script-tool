@@ -9,7 +9,7 @@
   const api = factory(deps);
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.AppLogic = Object.assign(root.AppLogic || {}, api);
-})(typeof self !== "undefined" ? self : globalThis, function ({ isOutputBucket, formatAiredPart, contentPrint }) {
+})(typeof self !== "undefined" ? self : globalThis, function ({ isOutputBucket, isRefreshItem, formatAiredPart, contentPrint }) {
   /** 協作視窗健康檢查（collab_health）→ {ok, kind, text}。 */
   function collabHealthView(h) {
     if (!h) return { ok: false, kind: "error", text: "協作工具檢查失敗" };
@@ -95,12 +95,12 @@
       if (!t?.inews && s && writtenSlugs?.has(s)) ownWritten.add(s);
       if (!s) continue;
       const showKey = t.inews?.show ? `${t.inews.show}|${s}` : s;
-      if (t?.matchStatus === "keep_refresh") {
+      if (isRefreshItem(t)) {
         loggedSlugs?.delete(showKey);
         clearedSlugs.push(showKey);
         if (!t.alreadyInDoc) refreshArmed?.add(showKey);
       }
-      if (refreshArmed?.has(showKey) && !(t?.matchStatus === "keep_refresh" && !t.alreadyInDoc)) {
+      if (refreshArmed?.has(showKey) && !(isRefreshItem(t) && !t.alreadyInDoc)) {
         ownWritten.delete(showKey);
         if (!t?.inews) ownWritten.delete(s);
         loggedSlugs?.delete(showKey);

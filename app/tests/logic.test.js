@@ -4053,6 +4053,265 @@ test("pre-write scrape timeout (1B): retries without stopping auto-refresh and n
   assert.equal(fatal.maybeWritten, false);
 });
 
+test("P0-4: previous_sweep_pending=false closes lastWrittenShow without dropping after-mode divider (before & after)", () => {
+  const saved = { version: 1, day: "1224", lastShow: "0800", closed: [], programs: {}, prints: [], deleted: [] };
+  const metaNotPending = { day: "1224", show: "0900", previous_show: "0800", closed_show: null, previous_sweep_pending: false };
+  const metaPending = { day: "1224", show: "0900", previous_show: "0800", closed_show: null, previous_sweep_pending: true };
+
+  // 後端已不會再補掃 0800（session 遺失、損毀、或只寫了後端）：必須視為已收尾且保留 lastShow（不可清空）
+  const r = L.restoreWriteSession(saved, metaNotPending);
+  assert.ok(r);
+  assert.equal(r.lastShow, "0800", "不可把 lastShow 清空，否則 after 模式漏寫 08 分隔線");
+  assert.ok(r.closed.includes("0800"), "後端已不再補掃時應把 0800 視為已收尾");
+
+  const closedSet = new Set(r.closed);
+  L.noteInewsRound(closedSet, new Map(), metaNotPending);
+  assert.equal(closedSet.has("0800"), true);
+
+  const item09 = {
+    bucket: "passed",
+    included: true,
+    matchStatus: "to_cut",
+    keywords: "#合成",
+    body: "內文",
+    inews: { key: "K:0900", version: "1", show: "0900", hold: null, recheck: false },
+    dto: { Passed: { slug: "合成九一0900", style: "SOT", time: "09:05:00", group: "" } },
+  };
+  const toText = (group) => group.map((i) => i.dto.Passed.slug).join("\n");
+
+  // after 模式：寫出 08 分隔線並直接進入 0900 寫入，不卡住
+  const afterPlan = L.composeInewsWrite(
+    [item09],
+    { lastShow: r.lastShow, closed: closedSet, pending: new Set(), programs: new Map() },
+    { format: "==== {hh} ====", position: "after" },
+    toText,
+  );
+  assert.deepEqual(afterPlan.held, []);
+  assert.deepEqual(afterPlan.dividers, ["==== 08 ===="]);
+  assert.ok(afterPlan.text.indexOf("==== 08 ====") < afterPlan.text.indexOf("合成九一0900"));
+
+  // before 模式：直接寫出 09 分隔線與 0900 稿件，不卡住也不重寫 08 分隔線
+  const beforePlan = L.composeInewsWrite(
+    [item09],
+    { lastShow: r.lastShow, closed: closedSet, pending: new Set(), programs: new Map() },
+    { format: "==== {hh} ====", position: "before" },
+    toText,
+  );
+  assert.deepEqual(beforePlan.held, []);
+  assert.deepEqual(beforePlan.dividers, ["==== 09 ===="]);
+  assert.ok(beforePlan.text.indexOf("==== 09 ====") < beforePlan.text.indexOf("合成九一0900"));
+
+  // 保護：後端還會再補掃 0800（previous_sweep_pending=true）時，兩種模式照舊等待
+  const rWait = L.restoreWriteSession(saved, metaPending);
+  assert.equal(rWait.lastShow, "0800");
+  assert.equal(rWait.closed.includes("0800"), false);
+  const waitClosed = new Set(rWait.closed);
+  L.noteInewsRound(waitClosed, new Map(), metaPending);
+  assert.equal(waitClosed.has("0800"), false);
+  for (const position of ["before", "after"]) {
+    const plan = L.composeInewsWrite(
+      [item09],
+      { lastShow: rWait.lastShow, closed: waitClosed, pending: new Set(), programs: new Map() },
+      { format: "==== {hh} ====", position },
+      toText,
+    );
+    assert.equal(plan.held.length, 1, `${position} 模式在 previous_sweep_pending=true 時仍須等待`);
+  }
+});
+
+test("P0-5: prelisted stories never count as refresh in logNote, otherWritten, or unknownReviewTargets", () => {
+  const preItem = {
+    id: "inews-K:pre",
+    kind: "Passed",
+    bucket: "passed",
+    included: true,
+    matchStatus: "keep_refresh",
+    prelisted: true,
+    alreadyInDoc: false,
+    docInShow: false,
+    matchedLine: "(X)合成預列0700\t短sot",
+    crossDay: false,
+    inews: { key: "K:pre", version: "1", show: "0700", hold: null, recheck: false },
+    dto: { Passed: { slug: "合成預列0700", style: "SOT", time: "07:10:00" } },
+  };
+  const grabItem = {
+    id: "inews-K:grab",
+    kind: "Passed",
+    bucket: "passed",
+    included: true,
+    matchStatus: "keep_refresh",
+    prelisted: false,
+    alreadyInDoc: false,
+    docInShow: false,
+    matchedLine: "(抓新)合成抓新0700 SOT",
+    crossDay: false,
+    inews: { key: "K:grab", version: "1", show: "0700", hold: null, recheck: false },
+    dto: { Passed: { slug: "合成抓新0700", style: "SOT", time: "07:12:00" } },
+  };
+
+  // writeLogNote：預列稿不記｜抓新，真抓新照舊記｜抓新
+  const preNote = L.writeLogNote([preItem], [], "", L.cardSlug, (i) => i.dto.Passed.time);
+  assert.equal(preNote.includes("抓新"), false, `預列稿不可記抓新：${preNote}`);
+  const grabNote = L.writeLogNote([grabItem], [], "", L.cardSlug, (i) => i.dto.Passed.time);
+  assert.equal(grabNote.includes("｜抓新 合成抓新0700"), true, `真抓新仍應記抓新：${grabNote}`);
+
+  // collectOtherWritten：先看到預列稿不得 arm refreshArmed；之後別台寫入時 refresh 為 false
+  const refreshArmed = new Set();
+  const loggedSlugs = new Set();
+  L.collectOtherWritten([preItem, grabItem], {
+    writtenStories: new Map(),
+    writtenSlugs: new Set(),
+    writtenPrints: new Set(),
+    loggedSlugs,
+    refreshArmed,
+    slugOf: L.cardSlug,
+    timeOf: (i) => i.dto.Passed.time,
+  });
+  assert.equal(refreshArmed.has("0700|合成預列0700"), false, "預列稿不可進入 refreshArmed");
+  assert.equal(refreshArmed.has("0700|合成抓新0700"), true, "真抓新仍應進入 refreshArmed");
+
+  // unknownReviewTargets：預列的「重播」稿不走重播抓新，必須進一般審查佇列
+  const preRerun = {
+    id: "inews-K:rerun-pre",
+    kind: "UnknownStyle",
+    bucket: "unknown",
+    included: false,
+    matchStatus: "keep_refresh",
+    prelisted: true,
+    matchedLine: "(X)合成預列重播0700\t短sot",
+    crossDay: false,
+    inews: { key: "K:rerun-pre", version: "1", show: "0700", hold: null, recheck: false },
+    dto: { UnknownStyle: { slug: "合成預列重播0700", style: "重播", time: "07:15:00" } },
+  };
+  const grabRerun = {
+    id: "inews-K:rerun-grab",
+    kind: "UnknownStyle",
+    bucket: "unknown",
+    included: false,
+    matchStatus: "keep_refresh",
+    prelisted: false,
+    matchedLine: "(抓新)合成真抓重播0700 SOT",
+    crossDay: false,
+    inews: { key: "K:rerun-grab", version: "1", show: "0700", hold: null, recheck: false },
+    dto: { UnknownStyle: { slug: "合成真抓重播0700", style: "重播", time: "07:16:00" } },
+  };
+  const targets = L.unknownReviewTargets([preRerun, grabRerun], new Set());
+  assert.deepEqual(targets, [
+    { key: "K:rerun-pre|1", id: "inews-K:rerun-pre" },
+    { key: "K:rerun-grab|1", id: "inews-K:rerun-grab", skip: true, write: true },
+  ]);
+});
+
+test("P1-10: unreviewed unknown-style cards survive show switches & rechecks without blocking next show", () => {
+  const mkUnknown = (slug, show, key) => ({
+    id: `inews-${key}`,
+    kind: "UnknownStyle",
+    bucket: "unknown",
+    included: false,
+    defaultIncluded: false,
+    alreadyInDoc: false,
+    matchStatus: "to_cut",
+    title: `${slug}標題`,
+    body: "內文",
+    keywords: "",
+    inews: { key, version: "1", show, hold: null, recheck: false },
+    dto: { UnknownStyle: { slug, style: "怪樣", time: "08:10:00" } },
+  });
+  const mkNormal = (slug, show, key, extra = {}) => ({
+    id: `inews-${key}`,
+    kind: "Passed",
+    bucket: "passed",
+    included: true,
+    defaultIncluded: true,
+    alreadyInDoc: false,
+    matchStatus: "to_cut",
+    title: `${slug}標題`,
+    body: "內文",
+    keywords: "#合成",
+    inews: { key, version: "1", show, hold: null, recheck: false, ...extra },
+    dto: { Passed: { slug, style: "SOT", time: "09:05:00" } },
+  });
+
+  const u = mkUnknown("合成怪樣0800", "0800", "U:1");
+  const n09 = mkNormal("合成九點0900", "0900", "N:1");
+  const writtenKeys = new Set();
+
+  // 換節到 0900（0800 不在 fresh）：未審未知樣式稿必須保留
+  const afterSwitch = L.mergeInewsItems([u], [n09], writtenKeys);
+  assert.ok(afterSwitch.some((i) => i.id === u.id), "換節後未審未知樣式稿不能遺失");
+
+  // 複查同一輪帶回同節 (0800) 的別則稿：仍不可把未審未知樣式稿擠掉
+  const recheck08 = mkNormal("合成補寫0800", "0800", "R:1", { recheck: true });
+  const afterRecheck = L.mergeInewsItems(afterSwitch, [recheck08, n09], writtenKeys);
+  assert.ok(afterRecheck.some((i) => i.id === u.id), "複查帶回同節別則稿時，不可把未審未知樣式稿擠掉");
+
+  // 未審未知樣式稿不能進入 pendingShows，不能擋住下一節寫入（before & after）
+  const pending = L.pendingShows(afterSwitch, [n09], writtenKeys);
+  assert.equal(pending.has("0800"), false);
+  for (const position of ["before", "after"]) {
+    const plan = L.composeInewsWrite(
+      [n09],
+      { lastShow: "0800", closed: new Set(["0800"]), pending, programs: new Map() },
+      { format: "==== {hh} ====", position },
+      (g) => g.map(L.cardSlug).join("\n"),
+    );
+    assert.deepEqual(plan.held, [], `${position} 模式下未審未知樣式稿不可擋住下一節寫入`);
+    assert.deepEqual(plan.written.map(L.cardSlug), ["合成九點0900"]);
+  }
+
+  // 使用者決定「略過」（userIncluded = false）後，下一節不再續留
+  u.userIncluded = false;
+  u.included = false;
+  const afterSkip = L.mergeInewsItems([u], [n09], writtenKeys);
+  assert.equal(afterSkip.some((i) => i.id === u.id), false);
+});
+
+test("P1-11: hold release marks item for follow-up compare and survives immediate show switch", () => {
+  const mkHeld = (hold) => ({
+    id: "inews-K:other",
+    kind: "Passed",
+    bucket: "passed",
+    included: false,
+    defaultIncluded: false,
+    alreadyInDoc: true,
+    docInShow: true,
+    matchStatus: "in_doc",
+    title: "合成別台標題",
+    body: "內文",
+    keywords: "",
+    inews: { key: "K:other", version: "1", show: "0800", hold, recheck: false },
+    dto: { Passed: { slug: "合成別台0800", style: "SOT", time: "08:10:00" } },
+  });
+
+  for (const holdKind of ["confirm", "cooldown", "suspect"]) {
+    const prev = [mkHeld(holdKind)];
+    const fresh = [mkHeld(null)];
+    const merged = L.mergeInewsItems(prev, fresh, new Set());
+    assert.equal(merged[0].inews.hold, null);
+    assert.equal(merged[0].inews.compareAfterHold, true, `${holdKind} 解除後應標記補比對`);
+
+    // shouldCompareInRound 在無新增變動但有 holdReleased 時必須觸發比對
+    assert.equal(
+      L.shouldCompareInRound({ mode: "full", collabDocReady: true, holdReleased: true }),
+      true,
+    );
+    assert.equal(
+      L.shouldCompareInRound({ mode: "full", collabDocReady: true, holdReleased: false }),
+      false,
+    );
+
+    // 若解除那輪來不及比對就緊接著換節，卡片必須保留到比對完成
+    const switched = L.mergeInewsItems(merged, [], new Set());
+    assert.equal(switched.length, 1, "解除後尚未完成補比對前，換節不可丟掉該卡片");
+    assert.equal(switched[0].id, "inews-K:other");
+
+    // 補比對完成清除 compareAfterHold 後，下一輪換節自然清掉
+    switched[0].inews.compareAfterHold = false;
+    const afterDone = L.mergeInewsItems(switched, [], new Set());
+    assert.equal(afterDone.length, 0);
+  }
+});
+
 
 
 

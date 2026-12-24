@@ -60,6 +60,9 @@ pub struct SavedSession {
     pub day: String,
     pub last_show: Option<String>,
     pub swept_for: Option<String>,
+    /// 這個播出日跟過的非停播節次（重開後定時複查接續用）。
+    #[serde(default)]
+    pub followed: Vec<String>,
 }
 
 /// 一則被選中的稿件，給前端做單則變動偵測。
@@ -79,6 +82,8 @@ pub struct StoryMeta {
 pub struct InewsMeta {
     pub day: String,
     pub previous_show: Option<String>,
+    /// 後端是否還會再補掃 `previous_show`（false 時前端不可持續卡在等上一節延遲補掃）。
+    pub previous_sweep_pending: bool,
     pub show: String,
     pub show_label: String,
     pub queue_path: String,

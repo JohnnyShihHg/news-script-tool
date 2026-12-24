@@ -286,6 +286,9 @@
       reconcileConfirmedWrites(targets);
       L.holdDeleted(targets, S.writeSync.deletedSlugs, slugOf);
       noteOtherWritten(targets);
+      for (const item of targets) {
+        if (item.inews?.compareAfterHold) item.inews.compareAfterHold = false;
+      }
       const { toCut, keepRefresh, removed, alreadyIn } = L.summarizeMatches(matched);
       S.hasCompared = true;
       const autoUnticked = removed + alreadyIn;

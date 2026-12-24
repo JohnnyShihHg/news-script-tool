@@ -54,6 +54,11 @@
     return result.status === "in_doc" || (result.status === "to_cut" && !!result.matched_line);
   }
 
+  /** 真正的抓新重寫（預列區 `(X)` 雖共用 keep_refresh 狀態但絕不是抓新）。 */
+  function isRefreshItem(item) {
+    return item?.matchStatus === "keep_refresh" && !item?.prelisted;
+  }
+
   /** Whether an entry should stay ticked for output after a comparison. */
   function decideInclusion(result, defaultIncluded, userIncluded) {
     // 使用者手動勾過（或取消過）就照使用者的（v0.3.15），只影響手動寫入。
@@ -336,6 +341,7 @@
     foldStyle,
     formatAiredPart,
     isAlreadyInDoc,
+    isRefreshItem,
     decideInclusion,
     summarizeMatches,
     isNoUpload,

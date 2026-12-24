@@ -572,7 +572,7 @@
         (i) => ({
           show: i.inews?.show ?? "",
           aired: L.normalizeAiredTime(outputFieldsOf(i).time),
-          refresh: i.matchStatus === "keep_refresh",
+          refresh: L.isRefreshItem(i),
         }),
       );
       const res = await invoke("append_to_collab_doc_checked", {
@@ -599,7 +599,7 @@
               show: i.inews?.show ?? "",
               aired: L.normalizeAiredTime(outputFieldsOf(i).time),
               manual: true,
-              refresh: i.matchStatus === "keep_refresh",
+              refresh: L.isRefreshItem(i),
               key: L.writtenKey(i),
               hasMarker: Boolean(outputFieldsOf(i).slug_marker || i.prelisted),
               pendingLastShow: null,

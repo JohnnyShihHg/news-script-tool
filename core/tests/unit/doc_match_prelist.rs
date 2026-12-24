@@ -105,3 +105,66 @@ fn prelist_x_line_does_not_block_time_correction() {
     assert_eq!(plan.corrections[0].old_time, "07:09:45");
     assert_eq!(plan.corrections[0].new_time, "07:10:30");
 }
+
+#[test]
+fn p0_5_after_mode_timed_x_line_is_removed_not_prelisted() {
+    use crate::config::DividerPosition::{After, Before};
+    let head = "==========1223==========\n(X)合成預列甲0700 短sot 07:09:45\n昨天標題\n==== 07 ====\n\n==========1224==========\n";
+    let written = format!(
+        "{head}(X)合成預列甲0700\t短sot\n(X)合成預列乙0730\t短sot\n\n(X)合成預列甲0700 短sot 07:09:45\n標題\n\n內文。\n"
+    );
+    let days = day_sections(&written, "1224", "1223");
+    let query = |slug: &'static str, time: &'static str, pos| EntryQuery {
+        slug,
+        time,
+        title: "標題",
+        show: "0700",
+        range: None,
+        divider_position: pos,
+    };
+
+    // after 模式下尚未寫出 07 分隔線：已寫入帶時間的 (X) 稿不論換 key、重開、第二台比對或時間微調都必須算 Removed，不能再被誤判為預列。
+    for t in ["07:09:45", "07:11:30", ""] {
+        assert_eq!(
+            match_in_days(query("合成預列甲0700", t, After), &days, &written, &kw(), None).status,
+            MatchStatus::Removed,
+            "after 模式帶時間 (X) 行（時間 {t:?}）不得再判為預列"
+        );
+    }
+    // 還沒寫入的無時間預列稿在 before/after 皆仍為 PreListed。
+    for pos in [Before, After] {
+        assert_eq!(
+            match_in_days(query("合成預列乙0730", "07:31:00", pos), &days, &written, &kw(), None).status,
+            MatchStatus::PreListed
+        );
+    }
+    // 同事對已寫入的稿手動加上 (X)（無分隔線的 after 模式）也是 Removed。
+    let manual_x = format!("{head}(X)合成臨時稿0700 SOT 07:12:00\n標題\n");
+    let manual_days = day_sections(&manual_x, "1224", "1223");
+    assert_eq!(
+        match_in_days(query("合成臨時稿0700", "07:12:00", After), &manual_days, &manual_x, &kw(), None).status,
+        MatchStatus::Removed
+    );
+    // 全形 (Ｘ)、單數時 7:09:45、(TEL)(X)、跨午夜 24:09:45 帶時間者一律不算預列。
+    for line in [
+        "（Ｘ）合成預列甲0700 短sot 07:09:45",
+        "(x)合成預列甲0700\t短sot\t7:09:45",
+        "(TEL)(X)合成預列甲0700 SL 07:09:45",
+        "(X)合成預列甲0700 短sot 24:09:45 生活",
+    ] {
+        let doc = format!("{head}(X)合成預列甲0700\t短sot\n\n{line}\n標題\n");
+        let d = day_sections(&doc, "1224", "1223");
+        assert_eq!(
+            match_in_days(query("合成預列甲0700", "07:09:45", After), &d, &doc, &kw(), None).status,
+            MatchStatus::Removed,
+            "變體行 {line} 不得判為預列"
+        );
+    }
+    // before 模式正常維持 Removed。
+    let before_doc = format!("{head}(X)合成預列甲0700\t短sot\n\n==== 07 ====\n\n(X)合成預列甲0700 短sot 07:09:45\n標題\n");
+    let before_days = day_sections(&before_doc, "1224", "1223");
+    assert_eq!(
+        match_in_days(query("合成預列甲0700", "07:09:45", Before), &before_days, &before_doc, &kw(), None).status,
+        MatchStatus::Removed
+    );
+}

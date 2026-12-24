@@ -13,6 +13,7 @@
   canOutputBucket,
   isNoUpload,
   isTelStyle,
+  isRefreshItem,
   itemFromDto,
   cardSlug,
 }) {
@@ -307,7 +308,7 @@
     return (ready ?? []).filter(
       (i) =>
         isPendingWrite(i, writtenKeys) &&
-        (i.matchStatus === "keep_refresh" || !writtenSlugs.has(`${slugOf(i)}|${i.inews?.version ?? ""}`))
+        (isRefreshItem(i) || !writtenSlugs.has(`${slugOf(i)}|${i.inews?.version ?? ""}`))
     );
   }
 
@@ -342,7 +343,7 @@
   /** 寫進決策紀錄的一行：幾則、哪些 slug、分隔線、播出時間（`WRITE_RE` 依此定位）。 */
   function writeLogNote(written, dividers, dateHeader, slugOf, timeOf) {
     const slugs = (written ?? []).map(slugOf);
-    const refreshed = (written ?? []).filter((i) => i?.matchStatus === "keep_refresh").map(slugOf).filter(Boolean);
+    const refreshed = (written ?? []).filter((i) => isRefreshItem(i)).map(slugOf).filter(Boolean);
     return (
       `${slugs.length} 則` +
       (slugs.length ? `（${slugs.join("、")}）` : "") +
@@ -513,35 +514,57 @@
     return !(key && writtenKeys?.has(key));
   }
 
+  /** 尚未經使用者決定的未知樣式稿：換節或複查時須保留到使用者審查或換播出日。 */
+  function isUnreviewedUnknown(item) {
+    return Boolean(
+      item &&
+        item.bucket === "unknown" &&
+        item.inews &&
+        typeof item.userIncluded !== "boolean" &&
+        !item.alreadyInDoc &&
+        item.matchStatus !== "removed"
+    );
+  }
+
   /**
    * 合併新輪 iNEWS 卡片：同版本保留編輯/勾選/比對結果，只更新未寫稿的時間與 hold/recheck；
-   * 舊節次尚待寫入的卡片保留以免切換節次漏寫（僅比對模式不跨節累積）。
+   * 舊節次尚待寫入、尚未審核的未知樣式稿、以及 hold 剛解除待補比對的卡片保留，
+   * 且僅在非複查整節清單出現該節次時淘汰舊節卡片（避免複查帶回別則稿擠掉待處理卡）。
    */
   function mergeInewsItems(previous, fresh, writtenKeys, opts = {}) {
     const carryPending = opts.carryPending !== false;
+    const carryUnreviewed = opts.carryUnreviewed !== false;
     const prevById = new Map((previous ?? []).filter((p) => p.inews).map((p) => [p.id, p]));
     const freshIds = new Set(fresh.map((f) => f.id));
-    const freshShows = new Set(fresh.filter((f) => f.inews).map((f) => f.inews.show));
+    const fullFreshShows = new Set(
+      fresh.filter((f) => f.inews && !f.inews.recheck).map((f) => f.inews.show)
+    );
     const merged = fresh.map((f) => {
       const p = prevById.get(f.id);
       if (!(p && f.inews && p.inews.version === f.inews.version)) {
+        if (p?.inews && (p.inews.hold || p.inews.compareAfterHold) && f.inews && !f.inews.hold) {
+          f.inews.compareAfterHold = true;
+        }
         carryManualLoad(f, previous);
         return f;
       }
+      const wasHeld = Boolean(p.inews.hold);
       p.inews.hold = f.inews.hold ?? null;
       p.inews.recheck = !!f.inews.recheck;
+      if (wasHeld && !p.inews.hold) p.inews.compareAfterHold = true;
+      else if (p.inews.hold) p.inews.compareAfterHold = false;
       if (p.time !== f.time && !writtenKeys?.has(writtenKey(p))) {
         p.time = f.time;
         p.dto = f.dto;
       }
       return p;
     });
-    const carried = carryPending
-      ? (previous ?? []).filter(
-          (p) =>
-            p.inews && !p.inews.hold && !freshIds.has(p.id) && !freshShows.has(p.inews.show) && isPendingWrite(p, writtenKeys)
-        )
-      : [];
+    const carried = (previous ?? []).filter((p) => {
+      if (!p.inews || p.inews.hold || freshIds.has(p.id) || fullFreshShows.has(p.inews.show)) return false;
+      if (p.inews.compareAfterHold) return true;
+      if (!carryPending) return false;
+      return isPendingWrite(p, writtenKeys) || (carryUnreviewed && isUnreviewedUnknown(p));
+    });
     return [...carried, ...merged];
   }
 
@@ -618,7 +641,7 @@
     return Object.entries(spans ?? {}).map(([a, b]) => `${a}=${b}`).join(", ");
   }
 
-  /** 依單輪 meta 更新已收尾節次與節目分隔線（同節再播視為新播出，先清舊收尾紀錄）。 */
+  /** 依單輪 meta 更新已收尾節次與節目分隔線（同節再播視為新播出，先清舊收尾紀錄；後端已不再補掃上一節時亦視為已收尾）。 */
   function noteInewsRound(closed, programs, meta) {
     if (meta?.show && meta.show !== meta.closed_show) {
       closed.delete(meta.show);
@@ -628,6 +651,9 @@
       closed.add(meta.closed_show);
       if (meta.program_divider) programs.set(meta.closed_show, meta.program_divider);
       else programs.delete(meta.closed_show);
+    }
+    if (meta?.previous_show && meta.previous_show !== meta.show && meta.previous_sweep_pending === false) {
+      closed.add(meta.previous_show);
     }
   }
 
@@ -674,7 +700,7 @@
     const adopted = [];
     if (!prints?.size) return adopted;
     for (const i of items ?? []) {
-      if (!isPendingWrite(i, writtenKeys) || i.matchStatus === "keep_refresh") continue;
+      if (!isPendingWrite(i, writtenKeys) || isRefreshItem(i)) continue;
       const p = contentPrint(i);
       const key = writtenKey(i);
       if (!p || !key || !prints.has(p)) continue;
@@ -714,7 +740,7 @@
     return isShowActiveInMeta(pendingLastShow, meta) ? pendingLastShow : currentLastShow;
   }
 
-  /** 同播出日才接回 write-session；若 `lastShow` 已過太久不會再補掃則清成空字串避免卡死後續寫入。 */
+  /** 同播出日才接回 write-session；若 `lastShow` 已過太久不會再補掃則清成空字串；若剛好是上一節且後端已不再補掃，視為已收尾（不清空 `lastShow`，讓 `after` 仍補分隔線）。 */
   function restoreWriteSession(saved, meta) {
     if (!saved || saved.version !== 1 || !meta?.day || saved.day !== meta.day) return null;
     const closed = Array.isArray(saved.closed) ? saved.closed.filter((s) => typeof s === "string" && s) : [];
@@ -722,6 +748,15 @@
       ([show, text]) => closed.includes(show) && typeof text === "string" && text
     );
     const lastShow = reconcileLastShow(typeof saved.lastShow === "string" ? saved.lastShow : "", closed, meta);
+    if (
+      lastShow &&
+      lastShow === meta.previous_show &&
+      meta.previous_show !== meta.show &&
+      meta.previous_sweep_pending === false &&
+      !closed.includes(lastShow)
+    ) {
+      closed.push(lastShow);
+    }
     const prints = Array.isArray(saved.prints) ? saved.prints.filter((s) => typeof s === "string" && s) : [];
     const deleted = Array.isArray(saved.deleted) ? saved.deleted.filter((s) => typeof s === "string" && s) : [];
     return { lastShow, closed, programs, prints, deleted };
@@ -754,7 +789,7 @@
             !(
               writtenSlugs &&
               slugOf &&
-              i.matchStatus !== "keep_refresh" &&
+              !isRefreshItem(i) &&
               writtenSlugs.has(`${slugOf(i)}|${i.inews?.version ?? ""}`)
             ) &&
             i.inews.hold !== "suspect" && !i.inews.recheck && !i.inews.manual
@@ -875,8 +910,8 @@
       if (seen?.has(key) || out.some((o) => o.key === key)) continue;
       if (isRerunStyle(i)) {
         if (i.matchStatus == null) continue;
-        if (i.matchedLine && !i.crossDay) {
-          out.push(i.matchStatus === "keep_refresh" ? { key, id: i.id, skip: true, write: true } : { key, id: i.id, skip: true });
+        if (i.matchedLine && !i.crossDay && !i.prelisted) {
+          out.push(isRefreshItem(i) ? { key, id: i.id, skip: true, write: true } : { key, id: i.id, skip: true });
           continue;
         }
       }
@@ -949,8 +984,9 @@
     unconfirmedCount,
     hasComparableItems,
     compareTimeoutStreak,
+    holdReleased,
   } = {}) {
-    if (mode === "observe") return Boolean(hasComparableItems || !collabDocReady || compareTimeoutStreak > 0);
+    if (mode === "observe") return Boolean(hasComparableItems || !collabDocReady || compareTimeoutStreak > 0 || holdReleased);
     if (mode === "full") {
       return Boolean(
         addedCount ||
@@ -961,7 +997,8 @@
           !collabDocReady ||
           vanishCount ||
           unconfirmedCount ||
-          compareTimeoutStreak > 0
+          compareTimeoutStreak > 0 ||
+          holdReleased
       );
     }
     return false;
@@ -1051,6 +1088,7 @@
     resolveCompareOutcome,
     resolveWriteError,
     isPendingWrite,
+    isUnreviewedUnknown,
     mergeInewsItems,
     autoWriteCandidates,
     keepManualCards,

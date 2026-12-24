@@ -34,6 +34,8 @@
 
   function clearUnknownSeen() {
     unknownSeen.clear();
+    unknownQueue.length = 0;
+    closeUnknownReview();
   }
 
   function queueUnknownReviews() {
