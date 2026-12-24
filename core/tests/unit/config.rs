@@ -128,3 +128,43 @@ fn export_and_import_template_share_rules_while_preserving_machine_local_state()
     assert_eq!(merged_again.cut.recording_root, r"\\nas\ch04");
     assert_eq!(merged_again.cut.deliver_root, r"\\nas\upload");
 }
+
+#[test]
+fn validate_endpoint_fields_rejects_ftp_control_chars_and_invalid_gemini_model() {
+    let base = Config::default();
+    assert!(validate_endpoint_fields(&base).is_ok());
+
+    for bad in ["192.0.2.1\r\nQUIT", "inews\nnoop", "inews\0bad"] {
+        let mut cfg = base.clone();
+        cfg.inews.server = bad.into();
+        assert!(validate_endpoint_fields(&cfg).is_err(), "server 含控制字元應被拒：{bad:?}");
+
+        let mut cfg = base.clone();
+        cfg.inews.root = format!("51新聞台.{bad}");
+        assert!(validate_endpoint_fields(&cfg).is_err(), "root 含控制字元應被拒：{bad:?}");
+
+        let mut cfg = base.clone();
+        cfg.inews.queue = bad.into();
+        assert!(validate_endpoint_fields(&cfg).is_err(), "queue 含控制字元應被拒：{bad:?}");
+
+        let mut cfg = base.clone();
+        cfg.inews.prelist_queue = bad.into();
+        assert!(validate_endpoint_fields(&cfg).is_err(), "prelist_queue 含控制字元應被拒：{bad:?}");
+
+        let mut cfg = base.clone();
+        cfg.evening.inews_show = bad.into();
+        assert!(validate_endpoint_fields(&cfg).is_err(), "evening.inews_show 含控制字元應被拒：{bad:?}");
+    }
+
+    for good_model in ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-1.5-pro_002"] {
+        let mut cfg = base.clone();
+        cfg.gemini.model = good_model.into();
+        assert!(validate_endpoint_fields(&cfg).is_ok(), "合法模型應通過：{good_model}");
+    }
+
+    for bad_model in ["", "   ", "gemini-2.5/../../evil", "gemini?key=1", "gemini#frag", "gemini 2.5", "gemini\r\n", ".hidden", "a..b"] {
+        let mut cfg = base.clone();
+        cfg.gemini.model = bad_model.into();
+        assert!(validate_endpoint_fields(&cfg).is_err(), "不合法模型名稱應被拒：{bad_model:?}");
+    }
+}

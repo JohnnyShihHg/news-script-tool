@@ -324,7 +324,7 @@ pub struct ListEntry {
 }
 
 impl ListEntry {
-    /// 稿件名稱的第一段（`040CE84D:0044D4CD:6ADD2EE7`）。
+    /// 稿件名稱的第一段（`0000ABCD:00001234:00005678`）。
     pub fn story_id(&self) -> &str {
         self.name.split_whitespace().next().unwrap_or("")
     }

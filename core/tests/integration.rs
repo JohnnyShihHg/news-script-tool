@@ -362,7 +362,7 @@ fn blank_style_row_with_no_hint_anywhere_is_parsed_into_parse_failed() {
 
 #[test]
 fn blank_style_with_sl_in_the_slug_is_recovered_as_sl() {
-    // `孟潔連宜蘭21SL` shape: 樣式 blank, the format only in the slug. Before SL was a
+    // `合成連宜蘭21SL` shape: 樣式 blank, the format only in the slug. Before SL was a
     // slug term this vanished without a trace.
     let text = "編輯備註: 攝助會塞半膜\n新聞名稱(標題): 合成連宜蘭21SL\n樣式:\n累積時間: 21:31:57\n組:\n\
                 _______________________________________________________________\n\
@@ -736,7 +736,7 @@ fn dry_and_promo_styles_are_filtered_not_unknown() {
 
 #[test]
 fn blank_style_with_a_timecode_slug_passes_with_the_style_left_blank() {
-    for slug in ["北投強風垮1800", "季瑩氣象2100(ok)", "合成颱風快報0930-1", "合成午夜2400"] {
+    for slug in ["合成強風倒樹1800", "合成主播氣象2100(ok)", "合成颱風快報0930-1", "合成午夜2400"] {
         let e = passed(outcome_of(slug, "", ""));
         assert_eq!(e.style, "", "{slug}");
         assert!(e.warnings.iter().any(|w| w.contains("依 slug 時間標判定為新聞")), "{slug}: {:?}", e.warnings);
@@ -778,7 +778,7 @@ fn a_blank_style_weather_slug_without_a_body_is_written_since_v0_3_11() {
 
 #[test]
 fn a_weather_slug_like_the_1109_0900_one_is_written_without_a_body() {
-    // 叡叡氣象0900 的樣子：樣式空白、slug 帶時間標、只有字卡。
+    // 合成氣象0900 的樣子：樣式空白、slug 帶時間標、只有字卡。
     let text = "新聞名稱(標題): 合成氣象0900\n樣式: \n累積時間: 09:12:58\n\
                 _______________________________________________________________\n\
                 [<\n[BAR]\nT2合成天氣字卡\n>]\n";
@@ -852,7 +852,7 @@ fn a_weather_slug_with_an_unknown_style_and_no_body_still_needs_a_human() {
 
 #[test]
 fn a_timecode_slug_without_a_body_goes_to_needs_manual() {
-    let text = "新聞名稱(標題): 北投強風垮1800\n樣式:\n累積時間: 18:10:00\n\
+    let text = "新聞名稱(標題): 合成強風倒樹1800\n樣式:\n累積時間: 18:10:00\n\
                 _______________________________________________________________\n\
                 [<\n[BAR_最新大]\nT2合成標題\n>]\n";
     assert!(matches!(process_text("t.txt", text, &Config::default()), Outcome::NeedsManualContent(_)));

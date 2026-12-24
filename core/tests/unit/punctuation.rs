@@ -7,8 +7,8 @@ fn cfg() -> PunctuationConfig {
 
 #[test]
 fn quotes_pair_alternating() {
-    let r = normalize(r#"車主控新車被瞞"烤漆.換把手""#, &cfg());
-    assert_eq!(r.text, "車主控新車被瞞「烤漆、換把手」");
+    let r = normalize(r#"合成車主控新車異常"烤漆.換把手""#, &cfg());
+    assert_eq!(r.text, "合成車主控新車異常「烤漆、換把手」");
     assert!(r.warnings.is_empty());
 }
 

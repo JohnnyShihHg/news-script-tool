@@ -57,7 +57,7 @@
       const p = document.createElement("p");
       const idx = i * 3 + j;
       if (idx === 5) {
-        p.textContent = "停駛非誤點1800";
+        p.textContent = "合成停駛1800";
         targetSlugLine = p;
       } else if (idx % 9 === 0) {
         p.textContent = `DUP 重複新聞1800_${idx}`;
@@ -172,7 +172,7 @@
       for (let i = 0; i < prefix.length; i += 1) {
         const t0 = performance.now();
         targetSlugLine.dispatchEvent(new KeyboardEvent("keydown", { key: prefix[i], bubbles: true }));
-        targetSlugLine.firstChild.data = prefix.slice(0, i + 1) + "停駛非誤點1800";
+        targetSlugLine.firstChild.data = prefix.slice(0, i + 1) + "合成停駛1800";
         targetSlugLine.dispatchEvent(new Event("input", { bubbles: true }));
         triggerPageKeystrokeWork();
         if (i === 3) {

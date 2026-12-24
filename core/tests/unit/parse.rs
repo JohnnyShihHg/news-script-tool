@@ -35,9 +35,9 @@ fn parse_body(text: &str, title_pattern: &str) -> BodyParse {
 
 #[test]
 fn header_preserves_all_fields_in_order() {
-    let text = "序號: *03\n新聞名稱(標題): 偷換漆把手1800\n樣式: SOT\n組: 生\n_______________________________________________________________\nbody here";
+    let text = "序號: *03\n新聞名稱(標題): 合成烤漆糾紛1800\n樣式: SOT\n組: 生\n_______________________________________________________________\nbody here";
     let (header, consumed) = parse_header(text);
-    assert_eq!(header.get("新聞名稱(標題)"), Some("偷換漆把手1800"));
+    assert_eq!(header.get("新聞名稱(標題)"), Some("合成烤漆糾紛1800"));
     assert_eq!(header.get("樣式"), Some("SOT"));
     assert_eq!(header.get("組"), Some("生"));
     assert_eq!(header.fields.len(), 4);
@@ -233,7 +233,7 @@ fn big_bar_tag_present_anywhere_disables_the_fallback_entirely() {
 fn anchor_name_block_is_never_mistaken_for_a_title_even_via_fallback() {
     // [雙框_記者右] carries a real T2 (the anchor's name), but it must never be
     // picked up -- neither pattern matches that tag, by design.
-    let text = "[<\n[雙框_記者右]\nT1李郁莉\nT2呂心喻\n\n[BAR]\nT2真正的新聞標題\n>]\n內文";
+    let text = "[<\n[雙框_記者右]\nT1合成主播甲\nT2合成記者乙\n\n[BAR]\nT2真正的新聞標題\n>]\n內文";
     match parse_body(text, TITLE_PATTERN) {
         BodyParse::Extracted { title, .. } => assert_eq!(title.as_deref(), Some("真正的新聞標題")),
         other => panic!("unexpected {:?}", other),

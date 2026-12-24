@@ -211,6 +211,9 @@ class Harness {
     this.windowRoom = room || DEFAULT_ROOM;
     this.windowBusy = null;
     this.saveConfigError = null;
+    this.confirms = [];
+    this.confirmAnswer = () => true;
+    this.saves = 0;
     this.openAttempts = 0;
     this.compares = 0;
     this.appends = [];
@@ -228,12 +231,12 @@ class Harness {
       case "get_config":
         return structuredClone(this.config);
       case "save_config":
+        this.saves += 1;
         if (this.saveConfigError) throw this.saveConfigError;
         this.config = structuredClone(a.config);
         return null;
       case "import_config_template":
-        this.config = structuredClone(this.template);
-        return structuredClone(this.config);
+        return structuredClone(this.template);
       case "open_collab_window":
         this.openAttempts += 1;
         if (this.windowBusy) throw this.windowBusy;
@@ -317,7 +320,10 @@ class Harness {
       clearInterval: clear,
       matchMedia: () => ({ matches: true }),
       getComputedStyle: (e) => e.style,
-      confirm: () => true,
+      confirm: (msg) => {
+        h.confirms.push(msg);
+        return h.confirmAnswer(msg);
+      },
       alert() {},
       __TAURI__: { core: { invoke: async (c, a) => h.invoke(c, a) }, event: { listen() {} } },
     };
@@ -350,9 +356,10 @@ class Harness {
     }
   }
 
-  async importTemplate(room) {
+  async importTemplate(room, inewsPatch = {}) {
     this.template = structuredClone(this.config);
-    this.template.inews.collab_room = room;
+    if (room !== undefined) this.template.inews.collab_room = room;
+    Object.assign(this.template.inews, inewsPatch);
     await this.app.openSettings();
     this.document.getElementById("importConfigTemplateBtn").click();
     for (let i = 0; i < 6; i++) await new Promise(setImmediate);
@@ -404,15 +411,18 @@ test("P1-4 換房失敗時禁止比對／自動寫入／手動寫入／時間校
   assert.equal(h.appends.length, 0, "換房失敗期間手動寫入也必須被擋下");
   assert.equal(h.compares, 0, "換房失敗期間手動比對也必須被擋下");
 
-  // 協作視窗恢復空閒：下一輪重試換房成功，恢復比對、寫入（寫進 roomB）與時間校正
+  // 協作視窗恢復空閒：重試換房成功當輪先結束（避免頁面還沒換完就讀寫舊房），下一輪才比對寫入、再下一輪校正時間
   h.windowBusy = null;
-  await h.run(2);
+  await h.run(1);
   assert.equal(h.windowRoom, "roomB", "重試後協作視窗應已切到 roomB");
-  assert.ok(h.compares >= 1, "切房成功後應恢復比對");
+  assert.equal(h.compares, 0, "重試換房成功當輪不可立即比對");
+  assert.equal(h.appends.length, 0, "重試換房成功當輪不可立即寫入");
+  assert.ok(alertEl.classList.contains("hidden"), "切房成功後警告應自動清除");
+  await h.run(2);
+  assert.ok(h.compares >= 1, "切房成功後下一輪應恢復比對");
   assert.equal(h.appends.length, 1, "切房成功後應恢復寫入新稿");
   assert.equal(h.appends[0].room, "roomB", "稿件必須寫進新房間 roomB，不是舊房 roomA");
   assert.ok(h.timeFixes >= 1, "切房成功後應恢復時間校正");
-  assert.ok(alertEl.classList.contains("hidden"), "切房成功後警告應自動清除");
 });
 
 test("P1-4 applyCollabRoomChange 存檔失敗或 persistCollabRoom 回 false 時應還原 collabRoomSwitch，不影響後續正常搬家", async () => {
@@ -444,4 +454,72 @@ test("P1-4 applyCollabRoomChange 存檔失敗或 persistCollabRoom 回 false 時
   h.windowRoom = "roomE";
   await h.run(1);
   assert.equal(h.config.inews.collab_room, "roomE", "還原後後續搬家應照常同步");
+});
+
+test("P1-4 收尾：retryPendingCollabRoomSwitch 成功那一輪直接結束不比對不寫入，下一輪才比對寫入", async () => {
+  const h = await new Harness("roomA").open();
+  await h.run(1);
+
+  h.windowBusy = "另一個協作操作還在進行中（等了 30 秒）。";
+  await h.importTemplate("roomB");
+
+  h.compares = 0;
+  h.appends = [];
+  h.timeFixes = 0;
+  h.roundData = makeRound(
+    [{ slug: "合成換房後0900", key: "K:after-switch" }],
+    [{ show: "0900", slug: "合成換房後0900", time: "09:10:00", nominal: 32400, start: 30600, end: 35700 }],
+  );
+
+  // 先確認失敗輪不會讀寫
+  await h.run(1);
+  assert.equal(h.windowRoom, "roomA");
+  assert.equal(h.compares, 0);
+  assert.equal(h.appends.length, 0);
+
+  // 解除忙線：重試換房成功的那一輪應立即結束，不可在同輪就比對／寫入／校正
+  h.windowBusy = null;
+  await h.run(1);
+  assert.equal(h.windowRoom, "roomB", "重試換房應已完成呼叫");
+  assert.equal(h.compares, 0, "重試換房成功當輪不可立即比對（頁面可能還沒換完）");
+  assert.equal(h.appends.length, 0, "重試換房成功當輪不可立即寫入");
+  assert.equal(h.timeFixes, 0, "重試換房成功當輪不可立即校正時間");
+
+  // 下一輪才開始在新房間比對與寫入
+  await h.run(1);
+  assert.equal(h.compares, 1, "下一輪應開始比對新房間");
+  assert.equal(h.appends.length, 1, "下一輪應寫入新房間");
+  assert.equal(h.appends[0].room, "roomB");
+});
+
+test("P1-20 匯入範本變更端點時先確認：取消不改設定與視窗，確認後存檔並觸發 syncCollabWindowIfChanged", async () => {
+  const h = await new Harness("roomA").open();
+  await h.run(1);
+
+  const beforeConfig = structuredClone(h.config);
+  const openBefore = h.openAttempts;
+  h.confirmAnswer = () => false;
+  await h.importTemplate("roomB", { server: "new-inews.example", port: 2121, collab_url: "https://new.example.com/helper4" });
+
+  assert.equal(h.confirms.length, 1, "變更端點必須先顯示確認視窗");
+  assert.ok(h.confirms[0].includes("127.0.0.1") && h.confirms[0].includes("new-inews.example"), `確認訊息應含主機舊值→新值：${h.confirms[0]}`);
+  assert.ok(h.confirms[0].includes("21") && h.confirms[0].includes("2121"), `確認訊息應含連接埠舊值→新值：${h.confirms[0]}`);
+  assert.ok(h.confirms[0].includes("https://new.example.com/helper4"), `確認訊息應含協作網址新值：${h.confirms[0]}`);
+  assert.equal(h.saves, 0, "按取消不可呼叫 save_config");
+  assert.deepEqual(h.config, beforeConfig, "按取消不可修改設定");
+  assert.equal(h.app.state.inewsCfg.server, "127.0.0.1", "按取消不可修改畫面設定");
+  assert.equal(h.windowRoom, "roomA", "按取消不可切換協作視窗");
+  assert.equal(h.openAttempts, openBefore, "按取消不可呼叫 open_collab_window");
+
+  // 改按確定：存檔並呼叫 syncCollabWindowIfChanged（切到 roomB，不破壞 4B P1-4）
+  h.confirmAnswer = () => true;
+  await h.importTemplate("roomB", { server: "new-inews.example", port: 2121, collab_url: "https://new.example.com/helper4" });
+  assert.equal(h.confirms.length, 2);
+  assert.equal(h.saves, 1, "按確定後應呼叫 save_config");
+  assert.equal(h.config.inews.server, "new-inews.example");
+  assert.equal(h.config.inews.port, 2121);
+  assert.equal(h.config.inews.collab_url, "https://new.example.com/helper4");
+  assert.equal(h.config.inews.collab_room, "roomB");
+  assert.equal(h.windowRoom, "roomB", "確認後應呼叫 syncCollabWindowIfChanged 切換協作視窗");
+  assert.ok(h.openAttempts > openBefore, "確認後應重開／切換協作視窗");
 });

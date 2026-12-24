@@ -90,15 +90,15 @@ def _run_one(
 
 class WeatherAlwaysCutTests(unittest.TestCase):
     def test_weather_prerecorded_with_2b_tape_cuts_via_sot(self) -> None:
-        tape = sources.Tape("20261217\\氣象主播-季瑩-二分.mxf", 134.4, datetime(2026, 12, 17, 17, 30, 28))
-        rec, called = _run_one("氣象主播-季瑩-二分", "預錄", tape=tape)
+        tape = sources.Tape("20261217\\氣象主播-合成甲-二分.mxf", 134.4, datetime(2026, 12, 17, 17, 30, 28))
+        rec, called = _run_one("氣象主播-合成甲-二分", "預錄", tape=tape)
         self.assertEqual(rec.status, auto.CUTTABLE)
         self.assertEqual(called, {"sot": 1, "live": 0, "bs": 0})
         self.assertEqual(rec.tape_seconds, 134.4)
         self.assertTrue(any("含「氣象」" in n for n in rec.notes))
 
     def test_weather_blank_style_without_2b_falls_back_to_live_after_grace(self) -> None:
-        rec, called = _run_one("氣象主播-樺仙-二分", "", tape=None, tape_seconds=0, now_min_after=6)
+        rec, called = _run_one("氣象主播-合成乙-二分", "", tape=None, tape_seconds=0, now_min_after=6)
         self.assertEqual(rec.status, auto.CUTTABLE)
         self.assertEqual(called, {"sot": 0, "live": 1, "bs": 0})
         self.assertTrue(any("改照 LIVE 標題條剪" in n for n in rec.notes))

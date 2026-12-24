@@ -684,3 +684,45 @@ mod collab_write_events_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+mod config_security_tests {
+    use crate::storage::validate_config;
+    use news_script_core::config::Config;
+
+    #[test]
+    fn save_config_validation_rejects_ftp_control_chars_and_invalid_gemini_model() {
+        let base = Config::default();
+        assert!(validate_config(&base).is_ok());
+
+        for bad in ["192.0.2.1\r\nUSER x", "host\n", "host\0"] {
+            let mut cfg = base.clone();
+            cfg.inews.server = bad.into();
+            assert!(validate_config(&cfg).is_err(), "server 含控制字元應被拒：{bad:?}");
+
+            let mut cfg = base.clone();
+            cfg.inews.queue = bad.into();
+            assert!(validate_config(&cfg).is_err(), "queue 含控制字元應被拒：{bad:?}");
+        }
+
+        for bad_model in ["", "gemini-2.5/evil", "gemini?x=1", "gemini\n2.5", "a..b"] {
+            let mut cfg = base.clone();
+            cfg.gemini.model = bad_model.into();
+            assert!(validate_config(&cfg).is_err(), "非法 gemini.model 應被拒：{bad_model:?}");
+        }
+    }
+
+    #[test]
+    fn import_config_template_does_not_write_before_frontend_confirm() {
+        let src = include_str!("../storage.rs").replace("\r\n", "\n");
+        let start = src.find("pub async fn import_config_template(").expect("找不到 import_config_template");
+        let end = src[start..].find("\n}\n").map(|i| start + i).expect("找不到函式結尾");
+        let body: String = src[start..end]
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["save_config_inner(", "save_to_path(", "atomic_write(", "fs::write("] {
+            assert!(!body.contains(forbidden), "import_config_template 不可在前端確認前寫入設定：{forbidden}");
+        }
+    }
+}

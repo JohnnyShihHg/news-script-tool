@@ -137,6 +137,35 @@ pub fn merge_imported_template(current: &Config, imported: &Config) -> Config {
     merged
 }
 
+/// 驗證外部連線設定欄位：擋掉 FTP 設定內的換行與 NUL 控制字元（`\r`/`\n`/`\0`），
+/// 並驗證 `gemini.model` 僅含合法 URL 路徑字元（英數字、`-`、`.`、`_`，不可含 `..` 或以 `.` 開頭）。
+pub fn validate_endpoint_fields(cfg: &Config) -> Result<(), String> {
+    for (label, value) in [
+        ("伺服器", cfg.inews.server.as_str()),
+        ("節次路徑", cfg.inews.root.as_str()),
+        ("Queue", cfg.inews.queue.as_str()),
+        ("預列清單 Queue", cfg.inews.prelist_queue.as_str()),
+        ("晚報節次", cfg.evening.inews_show.as_str()),
+    ] {
+        if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return Err(format!("iNEWS {label} 不可包含換行或控制字元"));
+        }
+    }
+    let model = cfg.gemini.model.as_str();
+    let model_ok = !model.is_empty()
+        && !model.starts_with('.')
+        && !model.contains("..")
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
+    if !model_ok {
+        return Err(format!(
+            "Gemini 模型名稱格式錯誤（只能包含英數字、-、.、_）：{model}"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/config.rs"]
 mod tests;

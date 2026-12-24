@@ -24,12 +24,12 @@ const DAY: &str = "==========1109==========\n";
 #[test]
 fn a_hand_typed_divider_for_the_same_hour_counts_as_already_there() {
     // 11/15 17:48：文件裡是同事手打的 ===17===，工具又補了一條 ==== 17 ====。
-    let parts = [divider("==== 17 ===="), entry("台南樹壓車1700", "標題", "內文。", "#k")];
+    let parts = [divider("==== 17 ===="), entry("合成倒樹1700", "標題", "內文。", "#k")];
     for existing in ["===17===", "==== 17 ====", "=====1700", "＝＝＝17＝＝＝", "=== 17"] {
         let doc = format!("{DAY}{existing}\n別的稿1700 SOT 17:00:00\n");
         let out = filter(&parts, &doc);
         assert!(!out.text.contains("==== 17 ===="), "{existing}: {:?}", out.text);
-        assert!(out.text.contains("台南樹壓車1700"), "{existing}");
+        assert!(out.text.contains("合成倒樹1700"), "{existing}");
     }
     // 別的小時、節目名稱不同、日期分隔線都不算同一條。
     for other in ["===16===", "==== 17 關鍵時刻 ====", "==========1109"] {
@@ -57,13 +57,13 @@ fn a_dropped_entry_without_keywords_leaves_no_orphan_body() {
     // 2026/11/10 08:38～08:40：勿上網的稿沒有關鍵字，內文是單獨一行，以前表頭被濾掉
     // 之後內文會被當成分隔線留下來，單獨寫進文件。
     let parts = [
-        entry("沒按鈴爆吵0630", "男子深夜按鈴被拒", "鄰居說男子半夜到處按電鈴。", ""),
-        entry("貨車突爆胎0730", "貨車國道爆胎失控", "國道上一輛貨車突然爆胎。", ""),
+        entry("合成深夜糾紛0630", "合成深夜按鈴爭執", "鄰居說男子半夜到處按電鈴。", ""),
+        entry("合成國道爆胎0730", "合成國道車輛爆胎", "國道上一輛貨車突然爆胎。", ""),
     ];
-    let doc = format!("{DAY}沒按鈴爆吵0630 短sot\n貨車突爆胎0730 短sot\n");
+    let doc = format!("{DAY}合成深夜糾紛0630 短sot\n合成國道爆胎0730 短sot\n");
     let out = filter(&parts, &doc);
     assert_eq!(out.text, "", "整則都在文件裡，連內文都不能留下：{:?}", out.text);
-    assert_eq!(out.dropped, vec!["沒按鈴爆吵0630".to_string(), "貨車突爆胎0730".to_string()]);
+    assert_eq!(out.dropped, vec!["合成深夜糾紛0630".to_string(), "合成國道爆胎0730".to_string()]);
 }
 
 #[test]
@@ -97,8 +97,8 @@ fn a_marked_or_refresh_line_is_not_treated_as_already_written() {
 #[test]
 fn yesterdays_plain_line_does_not_block_todays_story() {
     // 18:00 的稿隔天早上重播：昨天文件裡同 slug 的乾淨一行，不能讓今天的稿被濾掉。
-    let parts = [entry("黃樂蓋身分1800", "標題", "內文。", "#k")];
-    let doc = "==========1108==========\n黃樂蓋身分1800 SOT 18:06:30 國\n==========1109==========\n別的稿 SOT 06:00:00\n";
+    let parts = [entry("合成重播隔日1800", "標題", "內文。", "#k")];
+    let doc = "==========1108==========\n合成重播隔日1800 SOT 18:06:30 國\n==========1109==========\n別的稿 SOT 06:00:00\n";
     let out = filter(&parts, doc);
     assert_eq!(out.text, parts[0].text);
     assert!(out.dropped.is_empty());

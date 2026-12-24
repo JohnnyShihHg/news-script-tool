@@ -69,7 +69,7 @@ class TailToHeadTests(unittest.TestCase):
             tail_offset=89.73,
             tail=tail,
         )
-        rec = auto.Record(slug="槍殺遭棄屍1800", written="18:05:55", tape_file=tape.file, tape_seconds=tape.seconds)
+        rec = auto.Record(slug="合成刑案1800", written="18:05:55", tape_file=tape.file, tape_seconds=tape.seconds)
         texts = auto.Texts(bars=["測試標題條文字"], tops=[])
         cfg = dict(auto.DEFAULTS, end_snap=False, head_repeat=False)
         extras_seen: list[list[float] | None] = []
@@ -94,8 +94,8 @@ class TailToHeadTests(unittest.TestCase):
     def test_cut_by_head_bar_places_covers_long_lead_in_and_respects_early_bound(self) -> None:
         head = _make_thumb(5)
         rows = [
-            Row(t=65205.5, bar="我殺人了男轟三光幫前幫主2槍棄屍荒地投案", blue_tag=False, left_tag=False, has_bar=True, dual=False, thumb=_make_thumb(2).hex()),
-            Row(t=65230.0, bar="我殺人了男轟三光幫前幫主2槍棄屍荒地投案", blue_tag=False, left_tag=False, has_bar=True, dual=False, thumb=_make_thumb(2).hex()),
+            Row(t=65205.5, bar="合成重大案件嫌犯自首警方展開調查說明", blue_tag=False, left_tag=False, has_bar=True, dual=False, thumb=_make_thumb(2).hex()),
+            Row(t=65230.0, bar="合成重大案件嫌犯自首警方展開調查說明", blue_tag=False, left_tag=False, has_bar=True, dual=False, thumb=_make_thumb(2).hex()),
         ]
         tape = sources.Tape(
             file="20261217\\test.mxf",
@@ -107,7 +107,7 @@ class TailToHeadTests(unittest.TestCase):
             tail_offset=None,
             tail=None,
         )
-        texts = auto.Texts(bars=["我殺人了男轟三光幫前幫主2槍棄屍荒地投案"], tops=[])
+        texts = auto.Texts(bars=["合成重大案件嫌犯自首警方展開調查說明"], tops=[])
         cfg = dict(auto.DEFAULTS, end_snap=False, head_repeat=False)
 
         # Full mode: covers beyond 25 s (up to 60 s) so a 33 s anchor lead-in is searched.

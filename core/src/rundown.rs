@@ -15,7 +15,7 @@ static BAR_CUE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^\[bar(?:_[^\]]*)?\]
 /// `[SUPER右]`、`[SUPER大]`（後面可以再接 `_xxx`）。
 static SUPER_CUE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^\[super[右大][^\]]*\]").unwrap());
 
-/// 署名裡要有這些詞才算記者署名（`推播記者 傅詩涵`、`推播 繆孟潔`、`記者 王小明`）。
+/// 署名裡要有這些詞才算記者署名（`推播記者 合成甲`、`推播 合成乙`、`記者 王小明`）。
 const CREDIT_WORDS: [&str; 2] = ["記者", "推播"];
 
 /// 從稿頭內文／製作區讀出來的東西。
@@ -31,7 +31,7 @@ pub struct ScriptInfo {
     pub location: String,
 }
 
-/// `T1黃文華` → `黃文華`。不分大小寫（`t2`），標籤後面的空白不算。
+/// `T1合成主播` → `合成主播`。不分大小寫（`t2`），標籤後面的空白不算。
 fn tag_text<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     let head = line.get(..tag.len())?;
     head.eq_ignore_ascii_case(tag).then(|| line[tag.len()..].trim())
@@ -81,7 +81,7 @@ pub fn parse_script<S: AsRef<str>>(lines: &[S]) -> ScriptInfo {
 #[serde(default)]
 pub struct RundownStory {
     pub slug: String,
-    /// iNEWS 稿件 ID 跨修改不變的前兩段（`040CE84D:0044D4CD`）；LIST 讀不到就是空字串。
+    /// iNEWS 稿件 ID 跨修改不變的前兩段（`0000ABCD:00001234`）；LIST 讀不到就是空字串。
     pub id: String,
     pub style: String,
     /// 帶長（`tape-time`）的秒數，空的當 0。

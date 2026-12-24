@@ -358,9 +358,9 @@
         const switched = await App.retryPendingCollabRoomSwitch();
         if (!switched) {
           hideInewsConfirm();
-          App.renderCutWatch?.();
-          return;
         }
+        App.renderCutWatch?.();
+        return;
       }
 
       if (!isObserveMode() && S.inewsCfg.correct_time !== false && S.collabDocReady && S.compareTimeoutStreak === 0) {

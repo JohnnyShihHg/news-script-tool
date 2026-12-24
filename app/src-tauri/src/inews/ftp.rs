@@ -49,7 +49,7 @@ impl From<std::io::Error> for FtpError {
 
 pub(super) type FtpResult<T> = Result<T, FtpError>;
 
-/// `227 Entering Passive Mode (10,3,125,1,195,80)` → 10.3.125.1:50000。
+/// `227 Entering Passive Mode (192,0,2,1,195,80)` → 192.0.2.1:50000。
 pub fn parse_pasv(text: &str) -> Option<SocketAddr> {
     let start = text.find('(')?;
     let end = text[start..].find(')')? + start;

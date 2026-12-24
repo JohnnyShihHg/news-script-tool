@@ -257,7 +257,7 @@ def day_clock(when: datetime, day: date) -> str:
 
 
 def slug_core(slug: str) -> str:
-    """`拆除牆倒困1800` and `拆除牆倒困1700` are the same story in two shows."""
+    """`合成工地事故1800` and `合成工地事故1700` are the same story in two shows."""
     return re.sub(r"\d{2,4}$", "", re.sub(r"^\([^)]*\)", "", slug)).strip()
 
 

@@ -146,7 +146,7 @@ Tampermonkey → 新增腳本 → **全選範本**、把 `collab-guard.user.js` 
 
 **工具列縮放／大字級跑版（2.1.1／2.1.2）**：在繁體中文 Chrome 開 80% 縮放或調大瀏覽器字級／最小字級時，瀏覽器會把 `10px–14px` 的小字撐成 `15–18 CSS px`，而 Quill Snow 的固定寬高容器仍維持原尺寸，造成段落樣式下拉「一般 (F1)」折行溢出、文字大小輸入框（`- [24] +`）因右側原生上下微調箭頭吃掉約 16px 導致數字偏左爆框、以及「儲存」按鈕因固定寬／`svg { float: left }` 壓到「☰ 房間」。守門員讓 `#toolbar` 與各控制項高度自適應、隱藏多餘的原生 number 微調箭頭並放大輸入框寬度（`3.4em`、`min-width: 48px`）、修正站內搜尋列計數欄寬度，在 App 協作視窗與 Chrome 各種縮放／字級下都保持對齊。
 
-**右側快捷鍵面板與右下角區域（2.1.2）**：原頁面的 `.quick-insert-btn` 沒有指定 `font-size` 會直接繼承瀏覽器大字級（可膨到 20–24px），且 `.quick-insert-label` 寫死 `white-space: nowrap`、`.quick-insert-key` 寫死 `34px`，導致「【東森深度報導】」「【健康管理師 珮薰】」撞上 `F9`/`F12`、`F10–F12`/`TXT` 撐破按鍵框；同時 `.quick-panel-footer` 採 `display: grid` 卻未限欄寬，內部「自動載入 TXT＋更換資料夾」把整個 footer 欄撐出視窗右緣，連帶裁切「匯入記事本 TXT」與「3 人在線」，且 `position: fixed` 在矮視窗捲動時會遮住「分隔線」。守門員在桌機版微幅放寬右欄至 `clamp(256px, 21vw, 284px)`（窄窗維持 `220px`）、明確設定快捷鍵字級與安全折行、按鍵框改自適應寬高、footer 改為面板內 `position: sticky` 貼底並以 `minmax(0, 1fr)` 鎖定寬度且允許自動載入／同步狀態列在極窄或超大字級時換行，全程限定 `@media screen` 不影響列印與四種面板收合組合。
+**右側快捷鍵面板與右下角區域（2.1.2）**：原頁面的 `.quick-insert-btn` 沒有指定 `font-size` 會直接繼承瀏覽器大字級（可膨到 20–24px），且 `.quick-insert-label` 寫死 `white-space: nowrap`、`.quick-insert-key` 寫死 `34px`，導致「【合成深度報導】」「【健康管理師 合成甲】」撞上 `F9`/`F12`、`F10–F12`/`TXT` 撐破按鍵框；同時 `.quick-panel-footer` 採 `display: grid` 卻未限欄寬，內部「自動載入 TXT＋更換資料夾」把整個 footer 欄撐出視窗右緣，連帶裁切「匯入記事本 TXT」與「3 人在線」，且 `position: fixed` 在矮視窗捲動時會遮住「分隔線」。守門員在桌機版微幅放寬右欄至 `clamp(256px, 21vw, 284px)`（窄窗維持 `220px`）、明確設定快捷鍵字級與安全折行、按鍵框改自適應寬高、footer 改為面板內 `position: sticky` 貼底並以 `minmax(0, 1fr)` 鎖定寬度且允許自動載入／同步狀態列在極窄或超大字級時換行，全程限定 `@media screen` 不影響列印與四種面板收合組合。
 
 ### 冷啟動自動重整（1.1.0）
 

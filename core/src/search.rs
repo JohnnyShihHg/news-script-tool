@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 #[serde(default)]
 pub struct SearchEntry {
     pub slug: String,
-    /// iNEWS 稿件 ID 跨修改不變的前兩段（`040CE84D:0044D4CD`）。
+    /// iNEWS 稿件 ID 跨修改不變的前兩段（`0000ABCD:00001234`）。
     pub id: String,
     /// iNEWS 稿件 ID 的第三段（修改時間戳）：稿件一改就變。原文檔名用它。
     pub version: String,

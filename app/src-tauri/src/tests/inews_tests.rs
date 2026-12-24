@@ -8,7 +8,7 @@ mod top_block_tests {
     /// 11/14 APPR 的樣子：第一列留空，接著五則早班稿，再來空白列和別的稿。
     #[test]
     fn leading_blank_rows_are_skipped_and_the_next_blank_ends_the_block() {
-        let rows = ["", "閃狗撞噴泉0600", "怪女鬧超商0630", "掃黑查酒妹0700", "毒駕阻扣車0730", "網紅狐狸毛0800", "", "", "XX九合一快報"];
+        let rows = ["", "合成早班甲0600", "合成早班乙0630", "合成早班丙0700", "合成早班丁0730", "合成早班戊0800", "", "", "XX九合一快報"];
         let mut taken = Vec::new();
         for slug in rows {
             match top_block_step(taken.len(), slug) {
@@ -17,14 +17,14 @@ mod top_block_tests {
                 TopBlockStep::Take => taken.push(slug),
             }
         }
-        assert_eq!(taken, ["閃狗撞噴泉0600", "怪女鬧超商0630", "掃黑查酒妹0700", "毒駕阻扣車0730", "網紅狐狸毛0800"]);
+        assert_eq!(taken, ["合成早班甲0600", "合成早班乙0630", "合成早班丙0700", "合成早班丁0730", "合成早班戊0800"]);
     }
 }
 
 #[test]
 fn pasv_replies_parse_to_an_address() {
-    let addr = parse_pasv("Entering Passive Mode (10,3,125,1,195,80).").unwrap();
-    assert_eq!(addr, "10.3.125.1:50000".parse().unwrap());
+    let addr = parse_pasv("Entering Passive Mode (192,0,2,1,195,80).").unwrap();
+    assert_eq!(addr, "192.0.2.1:50000".parse().unwrap());
     assert!(parse_pasv("Entering Passive Mode").is_none());
     assert!(parse_pasv("(1,2,3)").is_none());
 }
@@ -632,8 +632,8 @@ fn the_search_store_keeps_air_time_and_story_text_apart_from_the_clip_file() {
     let row = |air: &str, raw: Option<&str>| SearchRow {
         entry: SearchEntry {
             slug: "合成稿0900".into(),
-            id: "040CE84D:0044D4CD".into(),
-            version: "6ADD2EE7".into(),
+            id: "0000ABCD:00001234".into(),
+            version: "00005678".into(),
             style: "SOT".into(),
             air_time: air.into(),
             updated: "2026-11-11 09:00:00".into(),
@@ -648,8 +648,8 @@ fn the_search_store_keeps_air_time_and_story_text_apart_from_the_clip_file() {
     assert_eq!(day.shows["0900"].len(), 1);
     assert_eq!(day.shows["0900"][0].air_time, "09:13:30");
     let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 11).unwrap();
-    assert_eq!(read_search_story(&dir, date, "040CE84D:0044D4CD", "6ADD2EE7").as_deref(), Some("<nsml>原文</nsml>"));
-    assert_eq!(read_search_story(&dir, date, "040CE84D:0044D4CD", "OTHER"), None, "別的版本沒存就是沒有");
+    assert_eq!(read_search_story(&dir, date, "0000ABCD:00001234", "00005678").as_deref(), Some("<nsml>原文</nsml>"));
+    assert_eq!(read_search_story(&dir, date, "0000ABCD:00001234", "OTHER"), None, "別的版本沒存就是沒有");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

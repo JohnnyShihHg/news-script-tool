@@ -3,7 +3,7 @@
 <title>fake room</title>
 <!-- 守門員 2.0.0／2.1.1／2.1.2 房間抽屜、工具列與右側快捷鍵面板防跑版、兩步驟搬家（含 Quill Delta 與便條紙）、視覺化留房測試頁：
      ?mode=drawer    #toolbar 出現「☰ 房間」按鈕，點擊可開關原本隱藏的 .sidebar 抽屜；並驗證 Chrome 80% 最小字級（15 CSS px）與窄視窗下「一般 (F1)」不折行溢出、「儲存」與「房間」不重疊
-     ?mode=layout    模擬真實小幫手 CSS 與 Chrome 大字級／最小字級（根字級 24px＋小字 16px）：驗證文字大小輸入框（- 24 +）不爆框、站內搜尋列計數不撞鈕、右側快捷鍵（「【東森深度報導】 F9」「【健康管理師 珮薰】 F12」「threads/社群/勿上網 F4」）不撞按鍵標記、右下角自動載入／匯入記事本 TXT／在線人數不溢出右緣且捲動不遮蓋「分隔線」、四種面板收合組合皆正確
+     ?mode=layout    模擬真實小幫手 CSS 與 Chrome 大字級／最小字級（根字級 24px＋小字 16px）：驗證文字大小輸入框（- 24 +）不爆框、站內搜尋列計數不撞鈕、右側快捷鍵（「【合成深度報導】 F9」「【健康管理師 合成甲】 F12」「threads/社群/勿上網 F4」）不撞按鍵標記、右下角自動載入／匯入記事本 TXT／在線人數不溢出右緣且捲動不遮蓋「分隔線」、四種面板收合組合皆正確
      ?mode=migrate   新空房（updates:[], nextCursor:0）自動帶入暫存的 Quill Delta 與便條紙、清除草稿、顯示步驟 2 橫幅
      ?mode=stay      偵測到 [MOVED:helper4-20261217] 出現視覺化倒數橫幅，按「先留在舊房查看」不跳轉，按「解除搬家通知」清掉標記
      ?mode=nonempty  目標房已有內容時拒絕覆蓋並顯示警告
@@ -129,7 +129,7 @@
       <button class="quick-insert-btn" type="button"><span class="quick-insert-label">最新》</span><kbd class="quick-insert-key">F6</kbd></button>
       <button id="btnF9" class="quick-insert-btn flush-left bracket-align" type="button"><span class="quick-insert-label">【東森深度報導】</span><kbd class="quick-insert-key">F9</kbd></button>
       <button id="btnF10" class="quick-insert-btn flush-left bracket-align" type="button"><span class="quick-insert-label">【淑麗氣象】</span><kbd class="quick-insert-key">F10</kbd></button>
-      <button id="btnF12" class="quick-insert-btn flush-left bracket-align" type="button"><span class="quick-insert-label">【健康GO了沒】<br>【健康管理師 珮薰】</span><kbd class="quick-insert-key">F12</kbd></button>
+      <button id="btnF12" class="quick-insert-btn flush-left bracket-align" type="button"><span class="quick-insert-label">【健康GO了沒】<br>【健康管理師 合成甲】</span><kbd class="quick-insert-key">F12</kbd></button>
       <button id="btnF4" class="quick-insert-btn flush-left social-note-btn" type="button"><span class="quick-insert-label">threads/社群/勿上網</span><kbd class="quick-insert-key">F4</kbd></button>
       <button id="btnSep" class="quick-insert-btn flush-left" type="button"><span class="quick-insert-label">分隔線</span></button>
       <div id="quickPanelFooter" class="quick-panel-footer">

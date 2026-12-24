@@ -163,3 +163,50 @@ fn has_old_version_in_detects_only_valid_sibling_versions() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn verify_and_extract_rejects_mismatched_sha256_without_touching_existing_or_source_zip() {
+    let root = std::env::temp_dir().join(format!("nst_rt_p119_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let base = root.join("cutter-runtime");
+    let old_v1 = base.join("1");
+    std::fs::create_dir_all(old_v1.join("python")).unwrap();
+    std::fs::write(old_v1.join("python").join("python.exe"), b"old-v1").unwrap();
+
+    let rt = base.join("2");
+    std::fs::create_dir_all(rt.join("python")).unwrap();
+    std::fs::write(rt.join("python").join("keep.txt"), b"existing").unwrap();
+
+    let fake_zip = build_test_zip(
+        &root,
+        "cutter-runtime-2.zip",
+        &["python/python.exe", "ffmpeg/ffmpeg.exe", "models/silero_vad.onnx"],
+    );
+
+    let err = verify_and_extract(&fake_zip, &rt).unwrap_err();
+    assert!(err.contains("SHA-256"), "錯誤訊息應說明 SHA-256 不符：{err}");
+    assert!(!runtime_complete(&rt), "雜湊不符絕不可完成安裝");
+    assert_eq!(std::fs::read(rt.join("python").join("keep.txt")).unwrap(), b"existing", "既有目錄不可被覆蓋");
+    assert_eq!(std::fs::read(old_v1.join("python").join("python.exe")).unwrap(), b"old-v1", "舊版目錄不可被動到");
+    assert!(fake_zip.is_file(), "離線安裝不可刪除使用者挑選的壓縮檔");
+    assert!(!rt.with_extension("extracting").exists(), "不可殘留解壓暫存資料夾");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn offline_install_command_verifies_sha256_and_preserves_user_file() {
+    let src = include_str!("../cutter.rs").replace("\r\n", "\n");
+    let start = src.find("pub async fn cut_runtime_install_from_file(").expect("找不到 cut_runtime_install_from_file");
+    let end = src[start..].find("\n}\n").map(|i| start + i).expect("找不到函式結尾");
+    let body: String = src[start..end]
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(body.contains("verify_and_extract("), "離線安裝必須呼叫 verify_and_extract 核對 SHA-256");
+    assert!(!body.contains("extract_runtime_zip("), "離線安裝不可略過驗證直接呼叫 extract_runtime_zip");
+    assert!(!body.contains("remove_file("), "離線安裝不可刪除使用者挑的壓縮檔");
+}

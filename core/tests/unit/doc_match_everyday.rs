@@ -98,45 +98,45 @@ fn an_hour_in_brackets_before_the_slug_counts_as_a_regrab() {
 
 #[test]
 fn an_untimed_grab_line_in_the_same_show_is_the_same_airing() {
-    // v0.3.31，11/16 拒外食狂嗆1200：工具寫 12:13:00，同事加 (抓新)，製作人把時間改成
+    // v0.3.31，11/16 合成餐廳糾紛1200：工具寫 12:13:00，同事加 (抓新)，製作人把時間改成
     // 12:12:19 —— 同一節，不重寫。
     let kw = crate::config::MarkersConfig::default().refresh_keywords;
     let hm = |h: i64, m: i64| h * 3600 + m * 60;
     // 1300 併入 1200：11:40 ～ 13:55，13:00 再切開。
     let merged = ShowRange { show: "1200".into(), nominal: 12 * 3600, start: hm(11, 40), end: hm(13, 55), splits: vec![hm(13, 0)] };
     let at = |doc: &str, time: &str, r: Option<&ShowRange>| {
-        match_entry_in_range("拒外食狂嗆1200", time, "1200", r, doc, &kw).status
+        match_entry_in_range("合成餐廳糾紛1200", time, "1200", r, doc, &kw).status
     };
-    let doc = "(抓新)(X/threads)拒外食狂嗆1200 sot 12：13：00  南\n";
+    let doc = "(抓新)(X/threads)合成餐廳糾紛1200 sot 12：13：00  南\n";
     assert_eq!(at(doc, "12:12:19", Some(&merged)), MatchStatus::InDoc, "同一節只是時間微調");
     assert_eq!(at(doc, "12:12:19", None), MatchStatus::KeepRefresh, "不知道節次範圍照舊");
     assert_eq!(at(doc, "13:20:00", Some(&merged)), MatchStatus::KeepRefresh, "合併時段裡 13 點又播一次");
     assert_eq!(at(doc, "12:59:59", Some(&merged)), MatchStatus::InDoc);
     // 硬時間之後、整點之前也算 1200。
-    assert_eq!(at("(抓新)拒外食狂嗆1200 sot 11:50:00\n", "12:30:00", Some(&merged)), MatchStatus::InDoc);
+    assert_eq!(at("(抓新)合成餐廳糾紛1200 sot 11:50:00\n", "12:30:00", Some(&merged)), MatchStatus::InDoc);
     // 文件那行在範圍外（上一節播的）照舊重抓。
-    assert_eq!(at("(抓新)拒外食狂嗆1200 sot 11:20:00\n", "12:10:00", Some(&merged)), MatchStatus::KeepRefresh);
+    assert_eq!(at("(抓新)合成餐廳糾紛1200 sot 11:20:00\n", "12:10:00", Some(&merged)), MatchStatus::KeepRefresh);
     // (BS) 跟 (抓新) 同一套。
-    assert_eq!(at("(BS)拒外食狂嗆1200 sot 12:13:00\n", "12:12:19", Some(&merged)), MatchStatus::InDoc);
+    assert_eq!(at("(BS)合成餐廳糾紛1200 sot 12:13:00\n", "12:12:19", Some(&merged)), MatchStatus::InDoc);
     // 帶時間的標記照舊看時間到了沒，不看同一節。
-    assert_eq!(at("(抓12)拒外食狂嗆1200 sot 12:13:00\n", "12:12:19", Some(&merged)), MatchStatus::KeepRefresh);
+    assert_eq!(at("(抓12)合成餐廳糾紛1200 sot 12:13:00\n", "12:12:19", Some(&merged)), MatchStatus::KeepRefresh);
     // 抓新行沒寫時間：照舊直接抓。
-    assert_eq!(at("(抓新)拒外食狂嗆1200\n", "12:12:19", Some(&merged)), MatchStatus::KeepRefresh);
+    assert_eq!(at("(抓新)合成餐廳糾紛1200\n", "12:12:19", Some(&merged)), MatchStatus::KeepRefresh);
     // 沒合併的節次：1200 是 11:40 ～ 12:55，12:58 已經是 1300。
     let plain = ShowRange { show: "1200".into(), nominal: 12 * 3600, start: hm(11, 40), end: hm(12, 55), splits: vec![] };
-    assert_eq!(at("(抓新)拒外食狂嗆1200 sot 12:58:00\n", "12:12:19", Some(&plain)), MatchStatus::KeepRefresh);
-    assert_eq!(at("(抓新)拒外食狂嗆1200 sot 11:45:00\n", "12:50:00", Some(&plain)), MatchStatus::InDoc);
+    assert_eq!(at("(抓新)合成餐廳糾紛1200 sot 12:58:00\n", "12:12:19", Some(&plain)), MatchStatus::KeepRefresh);
+    assert_eq!(at("(抓新)合成餐廳糾紛1200 sot 11:45:00\n", "12:50:00", Some(&plain)), MatchStatus::InDoc);
     // 跨午夜：2400 節 23:55 ～ 00:55，23:58 和 00:20 是同一節。
     let late = ShowRange { show: "2400".into(), nominal: 0, start: -hm(0, 5), end: hm(0, 55), splits: vec![] };
-    assert_eq!(at("(抓新)拒外食狂嗆1200 sot 23:58:00\n", "00:20:00", Some(&late)), MatchStatus::InDoc);
+    assert_eq!(at("(抓新)合成餐廳糾紛1200 sot 23:58:00\n", "00:20:00", Some(&late)), MatchStatus::InDoc);
 }
 
 #[test]
 fn a_grab_mark_with_an_hour_waits_until_the_story_airs_at_or_after_that_hour() {
-    // v0.3.20：(抓18) 輝達打異議1200 —— 排在 18:00 以前的節次先不抓。
+    // v0.3.20：(抓18) 合成科技異議1200 —— 排在 18:00 以前的節次先不抓。
     let kw = crate::config::MarkersConfig::default().refresh_keywords;
-    let doc = "(抓18)輝達打異議1200 SOT 12:47:58 國\n";
-    let at = |time: &str| match_entry("輝達打異議1200", time, doc, &kw).status;
+    let doc = "(抓18)合成科技異議1200 SOT 12:47:58 國\n";
+    let at = |time: &str| match_entry("合成科技異議1200", time, doc, &kw).status;
     assert_eq!(at("12:47:58"), MatchStatus::InDoc, "同時間＝就是那一版");
     assert_eq!(at("14:20:00"), MatchStatus::InDoc, "還沒到 18 點，先等");
     assert_eq!(at("17:59:59"), MatchStatus::InDoc);
@@ -144,13 +144,13 @@ fn a_grab_mark_with_an_hour_waits_until_the_story_airs_at_or_after_that_hour() {
     assert_eq!(at("18:44:00"), MatchStatus::KeepRefresh);
     assert_eq!(at("00:30:00"), MatchStatus::KeepRefresh, "0100 那節在 23 點之後");
     // 卡片沒有累積時間（手動載入）：看它所在的節次。
-    let in_show = |show: &str| match_entry_in_show("輝達打異議1200", "", show, doc, &kw).status;
+    let in_show = |show: &str| match_entry_in_show("合成科技異議1200", "", show, doc, &kw).status;
     assert_eq!(in_show("1500"), MatchStatus::InDoc, "1500 節還沒到 18");
     assert_eq!(in_show("1800"), MatchStatus::KeepRefresh);
     assert_eq!(in_show("0100"), MatchStatus::KeepRefresh, "0100 節在 18 之後");
     // 連節次都不知道：照舊直接抓。
     assert_eq!(in_show(""), MatchStatus::KeepRefresh);
-    assert_eq!(match_entry("輝達打異議1200", "", doc, &kw).status, MatchStatus::KeepRefresh);
+    assert_eq!(match_entry("合成科技異議1200", "", doc, &kw).status, MatchStatus::KeepRefresh);
 }
 
 #[test]
@@ -210,9 +210,9 @@ fn empty_slug_is_to_cut_not_a_false_match() {
 // --- Repeat writes: the last occurrence of a slug is what currently matters ---
 
 const REPEAT_DOC: &str = "\
-(抓新)為鸚鵡砸親1100 slive 11:02:06
-普渡丟鈔票1100 TEL 11:07:43 中
-為鸚鵡砸親1100 slive 11:02:06
+(抓新)合成寵物糾紛1100 slive 11:02:06
+合成活動花絮1100 TEL 11:07:43 中
+合成寵物糾紛1100 slive 11:02:06
 ";
 
 #[test]
@@ -221,17 +221,17 @@ fn once_this_tool_has_written_the_plain_line_the_slug_reads_as_already_in_the_do
     // second, unprefixed occurrence was appended by this tool's own write-back.
     // The first-line-wins rule used to keep reporting KeepRefresh forever and
     // re-append the story on every re-run; the last line is what is actually true.
-    let r = match_slug("為鸚鵡砸親1100", REPEAT_DOC, &refresh());
+    let r = match_slug("合成寵物糾紛1100", REPEAT_DOC, &refresh());
     assert_eq!(r.status, MatchStatus::InDoc);
-    assert_eq!(r.matched_line.as_deref(), Some("為鸚鵡砸親1100 slive 11:02:06"));
+    assert_eq!(r.matched_line.as_deref(), Some("合成寵物糾紛1100 slive 11:02:06"));
 }
 
 #[test]
 fn a_fresh_refresh_tag_appended_after_a_plain_line_asks_for_a_re_paste_again() {
     // The reverse direction: a story already written plain, then someone adds a
     // new (抓新) request below it. The last line must win here too.
-    let doc = "為鸚鵡砸親1100 slive 11:02:06\n(抓新)為鸚鵡砸親1100 slive 11:02:06\n";
-    let r = match_slug("為鸚鵡砸親1100", doc, &refresh());
+    let doc = "合成寵物糾紛1100 slive 11:02:06\n(抓新)合成寵物糾紛1100 slive 11:02:06\n";
+    let r = match_slug("合成寵物糾紛1100", doc, &refresh());
     assert_eq!(r.status, MatchStatus::KeepRefresh);
 }
 
@@ -272,12 +272,12 @@ fn a_bs_tag_works_like_grab_new_with_the_default_keywords() {
     // v0.3.19：稿件看不出來、棚內臨時改主播口述的，製作人在 slug 前面標 (BS)。
     // 同一個時間＝已經在文件；下一次換了時間（照常播 SOT）要重抓。
     let kw = crate::config::MarkersConfig::default().refresh_keywords;
-    let doc = "(BS)賴瑞隆社工1500 SOT 16:38:13\n";
-    assert_eq!(match_entry("賴瑞隆社工1500", "16:38:13", doc, &kw).status, MatchStatus::InDoc);
-    assert_eq!(match_entry("賴瑞隆社工1500", "17:12:40", doc, &kw).status, MatchStatus::KeepRefresh);
+    let doc = "(BS)合成社福說明1500 SOT 16:38:13\n";
+    assert_eq!(match_entry("合成社福說明1500", "16:38:13", doc, &kw).status, MatchStatus::InDoc);
+    assert_eq!(match_entry("合成社福說明1500", "17:12:40", doc, &kw).status, MatchStatus::KeepRefresh);
     // 小寫、全形、括號前後有空白都算。
-    for doc in ["(bs) 賴瑞隆社工1500 SOT 16:38:13\n", "（ＢＳ）賴瑞隆社工1500 SOT 16:38:13\n"] {
-        assert_eq!(match_entry("賴瑞隆社工1500", "17:12:40", doc, &kw).status, MatchStatus::KeepRefresh, "{doc}");
+    for doc in ["(bs) 合成社福說明1500 SOT 16:38:13\n", "（ＢＳ）合成社福說明1500 SOT 16:38:13\n"] {
+        assert_eq!(match_entry("合成社福說明1500", "17:12:40", doc, &kw).status, MatchStatus::KeepRefresh, "{doc}");
     }
     // slug 後面的樣式欄寫 BS 不是標記：前綴是 03，照樣算已處理。
     let doc = "03 合成開幕報導0600 BS 06:08:32\n";

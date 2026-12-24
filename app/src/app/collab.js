@@ -101,7 +101,7 @@
       S.collabDocReady = false;
       S.hasCompared = false;
       App.noteOnce("collab-room-switch-blocked", "");
-      logDecision(`[協作] 重試切換協作視窗至「${target}」成功，恢復比對、寫入與時間校正`);
+      logDecision(`[協作] 重試切換協作視窗至「${target}」成功，下一輪開始比對、寫入與時間校正`);
       return true;
     }
     if (L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {

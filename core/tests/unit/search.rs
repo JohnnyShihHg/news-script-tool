@@ -85,11 +85,11 @@ fn todays_earlier_shows_come_from_the_rundown_file() {
 
 #[test]
 fn a_story_moved_in_inews_shows_only_its_latest_version_in_that_show() {
-    // 11/11 賴瑞隆社工1500：1600 節次裡搬了 4 次，每次換 ID，搜出 5 筆。
+    // 11/11 合成社福說明1500：1600 節次裡搬了 4 次，每次換 ID，搜出 5 筆。
     let mut d = SearchDay { date: "2026-11-11".into(), ..Default::default() };
     let moved = |id: &str, air: &str, updated: &str| SearchEntry {
         updated: updated.into(),
-        ..entry("賴瑞隆社工1500", id, air)
+        ..entry("合成社福說明1500", id, air)
     };
     d.merge(
         "1600",
@@ -103,7 +103,7 @@ fn a_story_moved_in_inews_shows_only_its_latest_version_in_that_show() {
     );
     // 別的節次同 slug 照樣出現。
     d.merge("1700", vec![moved("Y:1", "17:05:00", "2026-11-11 17:00:00")]);
-    let hits = search_slugs(&d, "賴瑞隆", order);
+    let hits = search_slugs(&d, "合成社福", order);
     let got: Vec<(&str, &str)> = hits.iter().map(|h| (h.show.as_str(), h.id.as_str())).collect();
     assert_eq!(got, [("1600", "X:5"), ("1700", "Y:1")]);
     // 紀錄本身不刪。
@@ -149,7 +149,7 @@ fn the_evening_window_includes_both_ends_and_only_the_latest_version() {
 
 #[test]
 fn story_file_names_are_safe() {
-    assert_eq!(story_file_name("040CE84D:0044D4CD", "6ADD2EE7").as_deref(), Some("040CE84D_0044D4CD_6ADD2EE7.nsml"));
+    assert_eq!(story_file_name("0000ABCD:00001234", "00005678").as_deref(), Some("0000ABCD_00001234_00005678.nsml"));
     assert_eq!(story_file_name("../x:y", "1/2").as_deref(), Some("x_y_12.nsml"));
     assert_eq!(story_file_name("", "1"), None);
     assert_eq!(story_file_name("A:B", ""), None);

@@ -170,6 +170,39 @@
     return String(raw ?? "").trim();
   }
 
+  /** 比對匯入設定範本前後的 iNEWS 主機、連接埠與協作網址，回傳有變動的項目清單。 */
+  function templateEndpointChanges(cur, next) {
+    const changes = [];
+    const curServer = String(cur?.server ?? "").trim();
+    const nextServer = String(next?.server ?? "").trim();
+    if (curServer !== nextServer) {
+      changes.push({ field: "server", label: "iNEWS 主機", before: curServer, after: nextServer });
+    }
+    const curPort = Number(cur?.port);
+    const nextPort = Number(next?.port);
+    if (curPort !== nextPort) {
+      changes.push({
+        field: "port",
+        label: "iNEWS 連接埠",
+        before: Number.isFinite(curPort) ? String(curPort) : "",
+        after: Number.isFinite(nextPort) ? String(nextPort) : "",
+      });
+    }
+    const curUrl = normalizeCollabUrl(cur?.collab_url);
+    const nextUrl = normalizeCollabUrl(next?.collab_url);
+    if (curUrl !== nextUrl) {
+      changes.push({ field: "collab_url", label: "協作網址", before: curUrl, after: nextUrl });
+    }
+    return changes;
+  }
+
+  function formatTemplateEndpointConfirm(changes) {
+    if (!changes?.length) return "";
+    const fmt = (v) => (v === "" || v == null ? "（預設）" : String(v));
+    const lines = changes.map((c) => `・${c.label}：${fmt(c.before)} → ${fmt(c.after)}`);
+    return `這份設定範本會變更以下連線設定：\n\n${lines.join("\n")}\n\n確定要套用並儲存這些設定嗎？`;
+  }
+
   function effectiveCollabRoom(raw) {
     return normalizeCollabRoom(raw) || DEFAULT_COLLAB_ROOM;
   }
@@ -258,6 +291,8 @@
     DEFAULT_COLLAB_ROOM,
     normalizeCollabRoom,
     normalizeCollabUrl,
+    templateEndpointChanges,
+    formatTemplateEndpointConfirm,
     effectiveCollabRoom,
     collabRoomLabel,
     suggestCollabRoom,

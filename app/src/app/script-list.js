@@ -202,23 +202,29 @@
     const noUpload = L.isNoUpload(item, S.noUploadLabel);
     const hold = L.holdLabel(item);
 
+    const safeId = escapeHtml(id);
+    const safeBucket = escapeHtml(bucket);
+    const safeMatchClass = escapeHtml(matchClass ?? "");
+    const safeBadgeLabel = escapeHtml(badgeLabel ?? "");
+
     const badges = `
-      <span class="badge ${bucket}">${badgeLabel}</span>
+      <span class="badge ${safeBucket}">${safeBadgeLabel}</span>
       ${marker ? `<span class="badge marker">${escapeHtml(marker)}</span>` : ""}
-      ${matchLabel ? `<span class="badge ${matchClass}" title="${escapeHtml(item.matchedLine ?? "")}">${matchLabel}</span>` : ""}
+      ${matchLabel ? `<span class="badge ${safeMatchClass}" title="${escapeHtml(item.matchedLine ?? "")}">${escapeHtml(matchLabel)}</span>` : ""}
       ${item.crossDay ? `<span class="badge marker" title="${escapeHtml(item.matchedLine ?? "")}">前一天已上傳的重播</span>` : ""}
-      ${hold ? `<span class="badge ${item.inews.hold === "suspect" ? "failed" : "marker"}">${hold}</span>` : ""}
+      ${hold ? `<span class="badge ${item.inews.hold === "suspect" ? "failed" : "marker"}">${escapeHtml(hold)}</span>` : ""}
       ${item.inews?.recheck ? `<span class="badge marker">複查補寫</span>` : ""}
       ${item.inews?.manual ? `<span class="badge manual-badge" title="從「搜尋 rundown」手動載入，換節次後清掉">手動載入</span>` : ""}`;
     const selected = id === selectedId;
     const tone = L.rowTone(item);
+    const safeTone = escapeHtml(tone);
 
     const row = `
-      <div class="card ${bucket} ${selected ? "selected" : ""} tone-${tone} ${item.inews?.manual ? "manual-loaded" : ""}" data-bucket="${bucket}" data-id="${id}">
+      <div class="card ${safeBucket} ${selected ? "selected" : ""} tone-${safeTone} ${item.inews?.manual ? "manual-loaded" : ""}" data-bucket="${safeBucket}" data-id="${safeId}">
         <div class="card-head">
           <span class="sel-mark" aria-hidden="true">${selected ? "▶" : ""}</span>
           <label class="include-toggle" title="輸出：勾了就會寫進協作文件">
-            <input type="checkbox" class="include-cb" data-id="${id}" ${item.included ? "checked" : ""} />
+            <input type="checkbox" class="include-cb" data-id="${safeId}" ${item.included ? "checked" : ""} />
             ${tone === "out" ? `<span class="send-arrow" role="img" aria-label="準備寫入" title="準備寫入"></span>` : ""}
           </label>
           <span class="c-time mono">${escapeHtml(fields.time)}</span>
@@ -239,34 +245,34 @@
         <div class="editor-meta"><span class="mono">${escapeHtml(fields.time)}</span><span>${escapeHtml(fields.style)}</span><span>${escapeHtml(fields.group)}</span>${badges}</div>
         ${item.matchedLine ? `<div class="editor-line mono" title="協作文件裡找到的那一行">${escapeHtml(item.matchedLine)}</div>` : ""}
         <div class="editor-file"><span class="file-name">${escapeHtml(fields.file_name)}</span>
-        ${hasDiff ? `<button class="diff-toggle" data-id="${id}">顯示轉換前後</button>` : ""}</div>
+        ${hasDiff ? `<button class="diff-toggle" data-id="${safeId}">顯示轉換前後</button>` : ""}</div>
       </div>
       <div class="editor-body">
         <div class="field">
           <label>標題</label>
-          <input type="text" class="edit-title" data-id="${id}" value="${escapeHtml(item.title)}" />
+          <input type="text" class="edit-title" data-id="${safeId}" value="${escapeHtml(item.title)}" />
         </div>
-        <div id="diff-title-${id}" class="diff-box hidden">${titleDiff ?? "（標點未變動）"}</div>
+        <div id="diff-title-${safeId}" class="diff-box hidden">${titleDiff ?? "（標點未變動）"}</div>
         <div class="field">
           <div class="field-label-row">
             <label>內文</label>
-            <button class="normalize-btn" data-id="${id}" ${item.normalizing ? "disabled" : ""}
+            <button class="normalize-btn" data-id="${safeId}" ${item.normalizing ? "disabled" : ""}
               title="匯入時的標點正規化只跑一次；這裡手動打的或貼上的字要自己按這個才會套用同一套規則（標題＋內文）。">
               ${item.normalizing ? "校正中…" : "校正標點"}
             </button>
           </div>
-          <textarea class="edit-body" data-id="${id}">${escapeHtml(item.body)}</textarea>
+          <textarea class="edit-body" data-id="${safeId}">${escapeHtml(item.body)}</textarea>
           ${item.normalizeWarnings && item.normalizeWarnings.length ? `
             <div class="warnings">
               ${item.normalizeWarnings.map((w) => `<div class="w">⚠ ${escapeHtml(w)}</div>`).join("")}
             </div>` : ""}
         </div>
-        <div id="diff-body-${id}" class="diff-box hidden">${bodyDiff ?? "（標點未變動）"}</div>
+        <div id="diff-body-${safeId}" class="diff-box hidden">${bodyDiff ?? "（標點未變動）"}</div>
         <div class="field">
           <label>關鍵字（空格分隔）</label>
           <div class="keywords-row">
-            <input type="text" class="edit-keywords" data-id="${id}" value="${escapeHtml(item.keywords)}" placeholder="#關鍵字1 #關鍵字2 #關鍵字3 #關鍵字4" />
-            <button class="gen-keywords-btn" data-id="${id}" ${!S.hasApiKey || item.keywordStatus === "loading" ? "disabled" : ""}>
+            <input type="text" class="edit-keywords" data-id="${safeId}" value="${escapeHtml(item.keywords)}" placeholder="#關鍵字1 #關鍵字2 #關鍵字3 #關鍵字4" />
+            <button class="gen-keywords-btn" data-id="${safeId}" ${!S.hasApiKey || item.keywordStatus === "loading" ? "disabled" : ""}>
               ${item.keywordStatus === "loading" ? "產生中…" : "產生關鍵字"}
             </button>
           </div>
@@ -338,7 +344,9 @@
     if (id === selectedId) return;
     selectedId = id;
     render();
-    if (scroll) document.querySelector(`#list .card[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" });
+    if (scroll) {
+      document.querySelector(`#list .card[data-id="${L.cssEscape(id)}"]`)?.scrollIntoView({ block: "nearest" });
+    }
   }
 
   function selectCardDirect(id) {
@@ -772,6 +780,7 @@
     markSortHeads,
     nextSort,
     isTypingInList,
+    selectCard,
     selectCardDirect,
     render,
     updateKeywordButton,

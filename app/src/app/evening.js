@@ -343,16 +343,16 @@
   }
 
   function eveningCardHtml(item) {
-    const statusLabel = item.status ? EV_STATUS_LABEL[item.status] : "尚未比對";
-    const statusClass =
-      ["note_no_upload", "style_excluded", "special_excluded"].includes(item.status) ? "no_online" : item.status ?? "pending";
+    const safeId = escapeHtml(item.id);
+    const statusLabel = EV_STATUS_LABEL[item.status] ?? "尚未比對";
+    const statusClass = escapeHtml(L.eveningStatusClass(item.status));
     const marker = (item.marker ?? "").trim();
     return `
-      <div class="card ${item.included ? "ev-hit" : "ev-miss"} ${item.collapsed === false ? "" : "collapsed"}" data-id="${item.id}">
+      <div class="card ${item.included ? "ev-hit" : "ev-miss"} ${item.collapsed === false ? "" : "collapsed"}" data-id="${safeId}">
         <div class="card-head">
-          <button class="collapse-toggle ev-collapse" data-id="${item.id}" title="展開／收合">${item.collapsed === false ? "▼" : "▶"}</button>
+          <button class="collapse-toggle ev-collapse" data-id="${safeId}" title="展開／收合">${item.collapsed === false ? "▼" : "▶"}</button>
           <label class="include-toggle">
-            <input type="checkbox" class="ev-include" data-id="${item.id}" ${item.included ? "checked" : ""} />
+            <input type="checkbox" class="ev-include" data-id="${safeId}" ${item.included ? "checked" : ""} />
             列入
           </label>
           <span class="c-time mono">${escapeHtml(item.time)}</span>
@@ -360,7 +360,7 @@
           <span class="c-style">${escapeHtml(item.style)}</span>
           <span class="c-group"></span>
           <span class="head-rest">
-          <span class="badge ${statusClass}" title="${escapeHtml(item.matchedLine ?? "")}">${statusLabel}</span>
+          <span class="badge ${statusClass}" title="${escapeHtml(item.matchedLine ?? "")}">${escapeHtml(statusLabel)}</span>
           ${marker ? `<span class="badge marker">${escapeHtml(marker)}</span>` : ""}
           ${item.collapsed === false ? "" : `<span class="peek">${escapeHtml(item.title)}</span>`}
           <span class="file-name">${escapeHtml(item.fileName)}</span>
@@ -369,13 +369,13 @@
         <div class="card-body">
           <div class="field">
             <label>標題</label>
-            <input type="text" class="ev-title" data-id="${item.id}" value="${escapeHtml(item.title)}" />
+            <input type="text" class="ev-title" data-id="${safeId}" value="${escapeHtml(item.title)}" />
           </div>
           <div class="field">
             <label>關鍵字（輔助用，不會進清單；清單的 hashtag 行由「產生關鍵字」逐組產生）</label>
             <div class="keywords-row">
-              <input type="text" class="ev-keywords" data-id="${item.id}" value="${escapeHtml(item.keywords)}" placeholder="#關鍵字1 #關鍵字2 #關鍵字3 #關鍵字4" />
-              <button class="ev-gen-one" data-id="${item.id}" ${!S.hasApiKey || item.keywordStatus === "loading" ? "disabled" : ""}>
+              <input type="text" class="ev-keywords" data-id="${safeId}" value="${escapeHtml(item.keywords)}" placeholder="#關鍵字1 #關鍵字2 #關鍵字3 #關鍵字4" />
+              <button class="ev-gen-one" data-id="${safeId}" ${!S.hasApiKey || item.keywordStatus === "loading" ? "disabled" : ""}>
                 ${item.keywordStatus === "loading" ? "產生中…" : "產生關鍵字"}
               </button>
             </div>

@@ -78,7 +78,7 @@ class BlankStyleInferenceTests(unittest.TestCase):
                             "1800": [
                                 {
                                     "slug": "合成尾牙宴18SL",
-                                    "id": "1D11CE33:0017BCB6",
+                                    "id": "0000ABCD:00001234",
                                     "style": "",
                                     "tape_seconds": 90,
                                     "bars": ["合成標題一"],

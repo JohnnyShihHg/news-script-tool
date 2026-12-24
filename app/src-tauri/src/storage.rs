@@ -144,7 +144,7 @@ pub fn get_config(window: tauri::Window, state: tauri::State<AppState>) -> Resul
     Ok(lock_or_recover(&state.config).clone())
 }
 
-fn save_config_inner(state: &tauri::State<AppState>, config: Config) -> Result<(), String> {
+pub(crate) fn validate_config(config: &Config) -> Result<(), String> {
     regex::Regex::new(&config.filter.title_tag_pattern)
         .map_err(|e| format!("標題標記樣式（regex）錯誤：{e}"))?;
     regex::Regex::new(&config.filter.title_tag_fallback_pattern)
@@ -152,6 +152,7 @@ fn save_config_inner(state: &tauri::State<AppState>, config: Config) -> Result<(
     if config.inews.server.trim().is_empty() {
         return Err("iNEWS 伺服器不能是空白".to_string());
     }
+    news_script_core::config::validate_endpoint_fields(config)?;
     crate::collab_bridge::validate_collab_url(&config.inews.collab_url)?;
     if config.inews.poll_seconds < 3 {
         return Err("iNEWS 自動刷新間隔至少 3 秒".to_string());
@@ -172,7 +173,11 @@ fn save_config_inner(state: &tauri::State<AppState>, config: Config) -> Result<(
             ));
         }
     }
+    Ok(())
+}
 
+fn save_config_inner(state: &tauri::State<AppState>, config: Config) -> Result<(), String> {
+    validate_config(&config)?;
     let path = config_file("config.toml").ok_or_else(|| "找不到設定檔存放路徑".to_string())?;
     news_script_core::config::save_to_path(&config, &path).map_err(|e| e.to_string())?;
     *lock_or_recover(&state.config) = config;
@@ -232,7 +237,8 @@ pub async fn export_config_template(
     Ok(Some(shown))
 }
 
-/// 匯入團隊共用設定範本（`.toml`）：合併共用規則，保留本機角色開關、單機路徑與現有憑證。
+/// 讀取並合併團隊共用設定範本（`.toml`）：保留本機角色開關、單機路徑與現有憑證。
+/// 本指令不直接寫入設定檔，交由前端在端點有變更時先請使用者確認，確認後再呼叫 `save_config`。
 #[tauri::command]
 pub async fn import_config_template(
     window: tauri::Window,
@@ -260,8 +266,7 @@ pub async fn import_config_template(
         .map_err(|e| format!("設定範本格式錯誤（未套用任何變更）：{e}"))?;
     let current = lock_or_recover(&state.config).clone();
     let merged = news_script_core::config::merge_imported_template(&current, &imported);
-    save_config_inner(&state, merged.clone())?;
-    log_decision(&format!("[設定] 已匯入設定範本：{}", path_buf.display()));
+    validate_config(&merged)?;
     Ok(Some(merged))
 }
 

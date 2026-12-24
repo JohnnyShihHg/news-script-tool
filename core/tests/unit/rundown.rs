@@ -1,8 +1,8 @@
 use super::*;
 use crate::inews::{parse_list_line, parse_nsml};
 
-/// 使用者給的真實稿件字卡。
-const SAMPLE: &str = "[雙框_記者右]\nT1黃文華\nT2繆孟潔\n\n[SUPER右]\nT1推播 繆孟潔\n\n[BAR_最新大]\nT2眼科醫轉戰奇美\"月薪被開5萬\" 拒去轟:污辱!\n\n[BAR_最新]\nT2奇美眼科醫\"滿一年變0底薪.抽成制\" 引熱議";
+/// 合成稿件字卡樣本。
+const SAMPLE: &str = "[雙框_記者右]\nT1合成主播甲\nT2合成記者乙\n\n[SUPER右]\nT1推播 合成記者乙\n\n[BAR_最新大]\nT2合成醫師轉職\"月薪開價爭議\" 引發議論!\n\n[BAR_最新]\nT2合成院所薪資\"滿一年改抽成制\" 引熱議";
 
 fn lines(text: &str) -> Vec<String> {
     text.lines().map(String::from).collect()
@@ -13,20 +13,20 @@ fn the_sample_cards_give_bars_credit_and_dual() {
     let info = parse_script(&lines(SAMPLE));
     assert_eq!(
         info.bars,
-        ["眼科醫轉戰奇美\"月薪被開5萬\" 拒去轟:污辱!", "奇美眼科醫\"滿一年變0底薪.抽成制\" 引熱議"]
+        ["合成醫師轉職\"月薪開價爭議\" 引發議論!", "合成院所薪資\"滿一年改抽成制\" 引熱議"]
     );
     // 推播跟記者一樣算署名。
-    assert_eq!(info.credit, "推播 繆孟潔");
+    assert_eq!(info.credit, "推播 合成記者乙");
     assert!(info.dual);
     assert_eq!(info.location, "");
 }
 
 #[test]
 fn cues_and_tags_ignore_case_and_only_bar_cards_give_bars() {
-    let text = "[bar_最新大]\nt2小寫標題\n\n[BAR]\nT2小寫標題\n\n[BAR_獨大]\nT2 獨家標題 \n\n[其他]\nT2不是標題\n\n[SUPER右]\nT1推播記者 傅詩涵";
+    let text = "[bar_最新大]\nt2小寫標題\n\n[BAR]\nT2小寫標題\n\n[BAR_獨大]\nT2 獨家標題 \n\n[其他]\nT2不是標題\n\n[SUPER右]\nT1推播記者 合成記者丙";
     let info = parse_script(&lines(text));
     assert_eq!(info.bars, ["小寫標題", "獨家標題"], "deduped, in order, T2 under other cues ignored");
-    assert_eq!(info.credit, "推播記者 傅詩涵");
+    assert_eq!(info.credit, "推播記者 合成記者丙");
     assert!(!info.dual);
 }
 
@@ -84,17 +84,17 @@ fn nsml(page: &str, title: &str, style: &str, tape: &str, modified: &str, script
 }
 
 fn entry() -> ListEntry {
-    parse_list_line("-f-------- 1 1     0 Oct 25 06:19  040CE84D:0044D4CD:6ADD2EE7 訊息框").unwrap()
+    parse_list_line("-f-------- 1 1     0 Oct 25 06:19  0000ABCD:00001234:00005678 訊息框").unwrap()
 }
 
 #[test]
 fn a_rundown_row_becomes_a_story_record() {
-    let story = nsml("A5", "推播繆孟潔眼科", "LIVE", "45", "1793499135", SAMPLE);
+    let story = nsml("A5", "推播合成記者醫療", "LIVE", "45", "1793499135", SAMPLE);
     let r = story_record(&entry(), &story).unwrap();
-    assert_eq!((r.slug.as_str(), r.id.as_str(), r.style.as_str()), ("推播繆孟潔眼科", "040CE84D:0044D4CD", "LIVE"));
+    assert_eq!((r.slug.as_str(), r.id.as_str(), r.style.as_str()), ("推播合成記者醫療", "0000ABCD:00001234", "LIVE"));
     assert_eq!(r.tape_seconds, 45);
     assert_eq!(r.bars.len(), 2);
-    assert_eq!(r.credit, "推播 繆孟潔");
+    assert_eq!(r.credit, "推播 合成記者乙");
     assert!(r.dual);
     assert_eq!(r.updated, "2026-11-01 10:12:15");
     // 帶長空白或不是數字：0。
@@ -139,18 +139,18 @@ fn merging_overwrites_by_slug_keeps_unseen_stories_and_counts_changes() {
 #[test]
 fn the_json_has_the_agreed_shape_and_round_trips() {
     let mut day = RundownDay::new("2026-11-01");
-    let story = nsml("A5", "推播繆孟潔眼科", "LIVE", "0", "1793499135", SAMPLE);
+    let story = nsml("A5", "推播合成記者醫療", "LIVE", "0", "1793499135", SAMPLE);
     day.merge("1000", vec![story_record(&entry(), &story).unwrap()]);
     let json = day.to_json();
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["date"], "2026-11-01");
     let s = &v["shows"]["1000"][0];
-    assert_eq!(s["slug"], "推播繆孟潔眼科");
-    assert_eq!(s["id"], "040CE84D:0044D4CD");
+    assert_eq!(s["slug"], "推播合成記者醫療");
+    assert_eq!(s["id"], "0000ABCD:00001234");
     assert_eq!(s["style"], "LIVE");
     assert_eq!(s["tape_seconds"], 0);
-    assert_eq!(s["bars"][1], "奇美眼科醫\"滿一年變0底薪.抽成制\" 引熱議");
-    assert_eq!(s["credit"], "推播 繆孟潔");
+    assert_eq!(s["bars"][1], "合成院所薪資\"滿一年改抽成制\" 引熱議");
+    assert_eq!(s["credit"], "推播 合成記者乙");
     assert_eq!(s["dual"], true);
     assert_eq!(s["location"], "");
     assert_eq!(s["version"], 1);

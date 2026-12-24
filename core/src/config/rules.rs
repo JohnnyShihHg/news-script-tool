@@ -24,7 +24,7 @@ pub struct FilterConfig {
     /// Ambiguous style resolution (`D` → `DLIVE` if slug/編輯備註 has `live_terms`, else `DRY`).
     #[serde(default = "default_ambiguous_styles")]
     pub ambiguous_styles: BTreeMap<String, AmbiguousStyle>,
-    /// Blank 樣式 + trailing 4-digit timecode (`北投強風垮1800`, excluding `=`) passes as news with blank style.
+    /// Blank 樣式 + trailing 4-digit timecode (`合成強風倒樹1800`, excluding `=`) passes as news with blank style.
     #[serde(default = "default_true")]
     pub blank_style_timecode_pass: bool,
     /// Blank 樣式 + slug term (`氣象`) + non-empty body passes as news (empty placeholders stay ParseFailed).

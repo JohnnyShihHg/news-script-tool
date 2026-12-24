@@ -223,8 +223,17 @@
     });
   }
 
+  const EVENING_STATUS_CLASSES = new Set(["hit", "no_online", "not_found", "pending"]);
+
+  /** 晚報卡片狀態 badge class 白名單：防止受污染狀態字串注入 HTML 屬性。 */
+  function eveningStatusClass(status) {
+    if (["note_no_upload", "style_excluded", "special_excluded"].includes(status)) return "no_online";
+    return EVENING_STATUS_CLASSES.has(status) ? status : "pending";
+  }
+
   return {
     eveningItemFromDto,
+    eveningStatusClass,
     isEveningHit,
     isEveningStyle,
     stripLeadingSlugTags,

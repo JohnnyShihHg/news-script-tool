@@ -1639,7 +1639,7 @@
     if (CONFIG.fixQuickPanelLayout) {
       // 2.1.2：Chrome 調大字級或啟用最小字級（含 80% 縮放觸發最小字級）時，右側快捷鍵面板出現三類跑版：
       //  1. .quick-insert-btn 未指定 font-size 直接繼承根字級（大字級可膨到 20–24px），且 .quick-insert-label 寫死
-      //     white-space:nowrap、.quick-insert-key 寫死寬 34px，導致「【東森深度報導】」「【健康管理師 珮薰】」撞上 F9/F12、
+      //     white-space:nowrap、.quick-insert-key 寫死寬 34px，導致「【合成深度報導】」「【健康管理師 合成甲】」撞上 F9/F12、
       //     F10–F12/TXT 撐破按鍵框；
       //  2. .quick-panel-footer 是 display:grid 卻沒寫 grid-template-columns:minmax(0,1fr)，內部 .auto-txt-panel
       //     （「自動載入 TXT」＋「更換資料夾」）min-content 寬度超過 226px，把整個 footer 欄撐出視窗右緣，連帶讓

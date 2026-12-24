@@ -157,9 +157,9 @@ fn a_version_6_config_loads_with_inews_defaults_and_keeps_its_settings() {
 
 #[test]
 fn a_partial_inews_section_keeps_what_is_there_and_defaults_the_rest() {
-    let s = format!("{}\n[inews]\nserver = \"10.3.125.2\"\ndivider_position = \"before\"\n", v6_toml());
+    let s = format!("{}\n[inews]\nserver = \"192.0.2.2\"\ndivider_position = \"before\"\n", v6_toml());
     let cfg = load_from_str(&s).unwrap();
-    assert_eq!(cfg.inews.server, "10.3.125.2");
+    assert_eq!(cfg.inews.server, "192.0.2.2");
     assert_eq!(cfg.inews.divider_position, DividerPosition::Before);
     assert_eq!(cfg.inews.queue, "ONAIR");
     assert_eq!(cfg.inews.lead_minutes, 5);
@@ -169,7 +169,7 @@ fn a_partial_inews_section_keeps_what_is_there_and_defaults_the_rest() {
 fn a_v030_inews_section_keeps_its_values_and_gains_the_v031_settings() {
     // A full [inews] section as v0.3.0 saved it: none of the v0.3.1 keys.
     let s = format!(
-        "{}\n[inews]\nserver = \"10.3.125.2\"\nport = 21\nroot = \"51新聞台.SHOWS\"\nqueue = \"ONAIR\"\n\
+        "{}\n[inews]\nserver = \"192.0.2.2\"\nport = 21\nroot = \"51新聞台.SHOWS\"\nqueue = \"ONAIR\"\n\
          poll_seconds = 15\nlead_minutes = 4\ninclude_floated = false\ncutoff_preview_keyword = \"預告\"\n\
          cutoff_page_prefix = \"=\"\ndivider_format = \"=== {{hh}} ===\"\ndivider_position = \"after\"\n\
          auto_write = true\nfill_computed_time = true\n",
@@ -292,7 +292,7 @@ fn a_version_7_config_gains_the_v032_styles_and_keeps_the_users_own() {
 fn a_version_10_config_gains_time_correction_and_keeps_its_settings() {
     let mut old = Config { config_version: 10, ..Default::default() };
     old.inews.poll_seconds = 30;
-    old.inews.server = "10.3.125.2".into();
+    old.inews.server = "192.0.2.2".into();
     old.filter.slug_style_terms.push("自訂詞".into());
     let s: String = toml::to_string_pretty(&old)
         .unwrap()
@@ -307,7 +307,7 @@ fn a_version_10_config_gains_time_correction_and_keeps_its_settings() {
     assert!(migrate(&mut cfg));
     assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
     assert_eq!(cfg.inews.poll_seconds, 30);
-    assert_eq!(cfg.inews.server, "10.3.125.2");
+    assert_eq!(cfg.inews.server, "192.0.2.2");
     assert!(cfg.filter.slug_style_terms.iter().any(|t| t == "自訂詞"));
     assert_eq!(cfg.filter.blank_style_body_pass_terms, vec!["氣象".to_string()]);
     assert_eq!(cfg.inews.correct_time_max_delta_minutes, 10);

@@ -12,8 +12,8 @@ fn leading_control_run_is_stripped_but_the_sentence_survives() {
 
 #[test]
 fn trailing_hash_goes_but_the_full_stop_stays() {
-    let out = strip_body_markers("連線記者 李允薰。##", &cfg());
-    assert_eq!(out, "連線記者 李允薰。");
+    let out = strip_body_markers("連線記者 合成記者甲。##", &cfg());
+    assert_eq!(out, "連線記者 合成記者甲。");
 }
 
 #[test]

@@ -42,15 +42,15 @@ fn list_lines_parse_folders_and_stories() {
     assert_eq!(folder.name, "SHOWS");
     assert!(!folder.floated);
 
-    let story = parse_list_line("-f-------- 1 1     0 Oct 25 06:19  040CE84D:0044D4CD:6ADD2EE7 訊息框\r").unwrap();
+    let story = parse_list_line("-f-------- 1 1     0 Oct 25 06:19  0000ABCD:00001234:00005678 訊息框\r").unwrap();
     assert_eq!(story.kind, ListKind::Story);
     assert!(story.floated);
-    assert_eq!(story.name, "040CE84D:0044D4CD:6ADD2EE7 訊息框");
-    assert_eq!(story.story_key(), "040CE84D:0044D4CD");
-    assert_eq!(story.version(), "6ADD2EE7");
+    assert_eq!(story.name, "0000ABCD:00001234:00005678 訊息框");
+    assert_eq!(story.story_key(), "0000ABCD:00001234");
+    assert_eq!(story.version(), "00005678");
     assert_eq!(story.slug(), "訊息框");
 
-    let plain = parse_list_line("---------- 1 1     0 Oct 25 06:19  040CE84D:0044D4CE:6ADD2EE8 颱風 陽台掉1800").unwrap();
+    let plain = parse_list_line("---------- 1 1     0 Oct 25 06:19  0000ABCD:00001235:00005679 颱風 陽台掉1800").unwrap();
     assert!(!plain.floated);
     assert_eq!(plain.slug(), "颱風 陽台掉1800");
 }
@@ -99,7 +99,7 @@ fn day() -> HashMap<String, Vec<RundownRow>> {
         row("=========", "=CM 3==", 305, Some(clock(9, 50, 0)), false),
         row("", "版型框", 999, None, true),
         styled("A1", "颱風陽台掉1800", 127, None),
-        styled("A2", "屋飛砸誰賠1800", 60, None),
+        styled("A2", "合成屋頂受損1800", 60, None),
     ]);
     d.insert("1000".to_string(), vec![
         row("", "! 09:55:05午安片頭", 10, Some(clock(9, 55, 5)), false),
@@ -531,7 +531,7 @@ fn cume_follows_hard_times_and_skips_floats() {
         row("=========", "=CM 3==", 305, Some(35400), false),
         row("", "版型框", 999, None, true),
         row("A1", "颱風陽台掉1800", 127, None, false),
-        row("A2", "屋飛砸誰賠1800", 60, None, false),
+        row("A2", "合成屋頂受損1800", 60, None, false),
     ];
     let cume = compute_cume(&rows);
     let clock: Vec<String> = cume.iter().map(|c| format_clock(c.unwrap())).collect();
@@ -578,9 +578,9 @@ fn live_show(new_hard: Option<u32>) -> HashMap<String, Vec<RundownRow>> {
     d.insert("1600".to_string(), vec![
         styled("", "片頭", 60, Some(clock(15, 55, 0))),
         styled("A1", "合成前稿1600", 180, None),
-        live("A2", "蔣萬安直進", "直進", None),
-        styled("A3", "木條擊落車1600", 60, new_hard),
-        styled("A4", "單車砸騎士1200", 120, None),
+        live("A2", "合成直進稿", "直進", None),
+        styled("A3", "合成落物砸車1600", 60, new_hard),
+        styled("A4", "合成單車事故1200", 120, None),
         styled("A5", "合成後稿1600", 60, None),
     ]);
     d.insert("1500".to_string(), vec![styled("", "片頭", 60, Some(clock(14, 55, 0)))]);
@@ -597,7 +597,7 @@ fn held_selection(d: &HashMap<String, Vec<RundownRow>>, now: u32) -> (Selection,
     (sel, holds)
 }
 
-/// 1400 節換節前的預告區（照 12/02 的 rundown 和 11/22 男追撞噴血1430 合成）：
+/// 1400 節換節前的預告區（照 12/02 的 rundown 和 11/22 合成預告露臉1430 合成）：
 /// @@預告 → 預告列 → 露臉的稿 0:00 → 空白列 → CM。
 fn preview_show() -> HashMap<String, Vec<RundownRow>> {
     let mut d = HashMap::new();
@@ -696,7 +696,7 @@ fn blank_style_timecode_teaser_under_preview_is_held_until_real_story_airs() {
 fn rows_after_an_open_live_wait_for_a_new_hard_time() {
     let d = live_show(None);
     let (sel, holds) = held_selection(&d, clock(16, 5, 0));
-    assert_eq!(titles(&d["1600"], &sel), ["片頭", "合成前稿1600", "蔣萬安直進"]);
+    assert_eq!(titles(&d["1600"], &sel), ["片頭", "合成前稿1600", "合成直進稿"]);
     assert_eq!(sel.fates[3], Some(RowFate::HeldByOpenLive));
     assert_eq!(sel.fates[5], Some(RowFate::HeldByOpenLive));
     assert_eq!(sel.held, 3);
@@ -712,7 +712,7 @@ fn a_new_hard_time_after_the_live_restores_the_normal_rule() {
     let d = live_show(Some(clock(16, 11, 0)));
     let (sel, holds) = held_selection(&d, clock(16, 13, 0));
     assert!(holds.is_empty());
-    assert_eq!(titles(&d["1600"], &sel), ["片頭", "合成前稿1600", "蔣萬安直進", "木條擊落車1600", "單車砸騎士1200"]);
+    assert_eq!(titles(&d["1600"], &sel), ["片頭", "合成前稿1600", "合成直進稿", "合成落物砸車1600", "合成單車事故1200"]);
     assert_eq!(sel.fates[5], Some(RowFate::Pending), "16:14:00 還沒播");
     // 硬時間設了但還沒到（16:10）：直進後面的列照樣是還沒播。
     let (sel, holds) = held_selection(&d, clock(16, 10, 0));

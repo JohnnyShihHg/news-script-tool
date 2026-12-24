@@ -305,8 +305,8 @@ pub async fn cut_runtime_install(window: tauri::Window, app: tauri::AppHandle) -
     Ok(())
 }
 
-/// 離線安裝剪輯元件：讓使用者從本機挑選預先保存的 `cutter-runtime-*.zip` 直接解壓安裝，
-/// 供無法連線 GitHub 的新環境交接使用。
+/// 離線安裝剪輯元件：讓使用者從本機挑選預先保存的 `cutter-runtime-*.zip`，
+/// 核對 `RUNTIME_SHA256` 後再解壓安裝（不刪除使用者挑選的檔案），供無法連線 GitHub 的新環境交接使用。
 #[tauri::command]
 pub async fn cut_runtime_install_from_file(
     window: tauri::Window,
@@ -347,7 +347,7 @@ pub async fn cut_runtime_install_from_file(
     std::fs::create_dir_all(&base).map_err(|e| format!("建立 {} 失敗：{e}", base.display()))?;
     let zip2 = zip.clone();
     let rt2 = rt.clone();
-    let warnings = tauri::async_runtime::spawn_blocking(move || extract_runtime_zip(&zip2, &rt2))
+    let warnings = tauri::async_runtime::spawn_blocking(move || verify_and_extract(&zip2, &rt2))
         .await
         .map_err(|e| e.to_string())??;
     for w in warnings {

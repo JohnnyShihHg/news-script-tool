@@ -887,6 +887,16 @@ ${sec("misc", "提醒、外觀與維護", `
         const prevCollabRoom = L.effectiveCollabRoom(S.inewsCfg.collab_room);
         const merged = await invoke("import_config_template");
         if (!merged) return;
+        const changes = L.templateEndpointChanges(S.inewsCfg, merged.inews);
+        if (changes.length > 0) {
+          if (!window.confirm(L.formatTemplateEndpointConfirm(changes))) {
+            out.textContent = "已取消匯入設定範本，未套用任何變更。";
+            out.style.color = "var(--muted)";
+            return;
+          }
+        }
+        await invoke("save_config", { config: merged });
+        logDecision("[設定] 已匯入設定範本");
         config.ui.theme = merged.ui.theme;
         applyAppConfig(merged);
         App.updateKeywordButton();

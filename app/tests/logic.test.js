@@ -220,16 +220,16 @@ test("ticking a filtered entry lets it be written out and get keywords", () => {
 test("the keyword line gets a comma-separated copy below it", () => {
   // v0.3.34：# 那行給手動剪輯上傳的人，逗號那行給公司另一套上傳系統。
   const base = {
-    bucket: "passed", included: true, slug: "亮槍嚇路人16", style: "SL", time: "15:23:23", group: "",
-    title: "最新》中和男突「亮槍」嚇路人！ 警查扣瓦斯槍.氣瓶", body: "新北市中和忠孝街…",
-    keywords: "#中和 #忠孝街 #瓦斯槍 #恐嚇危害安全罪",
+    bucket: "passed", included: true, slug: "合成街頭恐嚇16", style: "SL", time: "15:23:23", group: "",
+    title: "最新》合成街頭男子驚嚇路人！ 警查扣玩具槍.氣瓶", body: "合成街道現場…",
+    keywords: "#合成區 #合成街 #玩具槍 #恐嚇案",
   };
   assert.equal(
     L.buildOutputText([{ ...base, keywords_csv: true }]),
-    "亮槍嚇路人16 SL 15:23:23\n最新》中和男突「亮槍」嚇路人！ 警查扣瓦斯槍.氣瓶\n\n新北市中和忠孝街…\n#中和 #忠孝街 #瓦斯槍 #恐嚇危害安全罪\n\n中和,忠孝街,瓦斯槍,恐嚇危害安全罪"
+    "合成街頭恐嚇16 SL 15:23:23\n最新》合成街頭男子驚嚇路人！ 警查扣玩具槍.氣瓶\n\n合成街道現場…\n#合成區 #合成街 #玩具槍 #恐嚇案\n\n合成區,合成街,玩具槍,恐嚇案"
   );
   // 設定關掉、或沒有關鍵字（勿上網、TEL）就不加。
-  assert.ok(!L.buildOutputText([base]).includes("中和,"));
+  assert.ok(!L.buildOutputText([base]).includes("合成區,"));
   assert.equal(L.buildOutputText([{ ...base, keywords: "", keywords_csv: true }]).split("\n").pop(), "");
   assert.equal(L.keywordCsv("#a　#b,#c ＃d"), "a,b,c,d");
 });
@@ -274,10 +274,10 @@ test("a ticked 解析失敗 entry is written out; an unticked one is not", () =>
   // 解析失敗 now also holds rows that used to be dropped silently (a real SL story
   // went missing that way), so it has to be rescuable like 已濾除.
   const items = [
-    { bucket: "failed", included: true, slug: "孟潔連宜蘭21SL", style: "", time: "21:31:57", group: "", title: "t", body: "b", keywords: "" },
+    { bucket: "failed", included: true, slug: "合成連宜蘭21SL", style: "", time: "21:31:57", group: "", title: "t", body: "b", keywords: "" },
     { bucket: "failed", included: false, slug: "CM1", title: "", body: "", keywords: "" },
   ];
-  assert.equal(L.buildOutputText(items), "孟潔連宜蘭21SL 21:31:57\nt\n\nb\n");
+  assert.equal(L.buildOutputText(items), "合成連宜蘭21SL 21:31:57\nt\n\nb\n");
 });
 
 test("a 解析失敗 entry from the backend starts unticked but carries its fields", () => {
@@ -664,13 +664,13 @@ test("evening text: header, blank, titles, group hashtags; only ticked stories i
   ];
   const key = L.groupKey(L.eveningGroups(items)[0]);
   const groupTags = { [key]: { auto: ["#烏龜翻", "#牛肉麵", "#甲", "#乙"], manual: null } };
-  const text = L.buildEveningText(items, { date: "2026-10-17", anchor: "吳宇舒", groupTags });
+  const text = L.buildEveningText(items, { date: "2026-10-17", anchor: "合成主播甲", groupTags });
   assert.equal(
     text,
-    "獨家》合成牛肉麵  2026/10/17【吳宇舒晚報】\n\n合成烏龜翻落跑\n獨家》合成牛肉麵\n#烏龜翻#牛肉麵#甲#乙"
+    "獨家》合成牛肉麵  2026/10/17【合成主播甲晚報】\n\n合成烏龜翻落跑\n獨家》合成牛肉麵\n#烏龜翻#牛肉麵#甲#乙"
   );
   // Per-card keywords never leak into the list, and no tags yet means no tag line.
-  assert.ok(!L.buildEveningText(items, { date: "2026-10-17", anchor: "吳宇舒" }).includes("#"));
+  assert.ok(!L.buildEveningText(items, { date: "2026-10-17", anchor: "合成主播甲" }).includes("#"));
 });
 
 test("evening text: each group gets its own header and its own hashtag line", () => {
@@ -680,8 +680,8 @@ test("evening text: each group gets its own header and its own hashtag line", ()
     [L.groupKey(g1)]: { auto: ["#一組"], manual: null },
     [L.groupKey(g2)]: { auto: ["#二組"], manual: null },
   };
-  const text = L.buildEveningText(items, { date: "2026-10-17", anchor: "房業涵", groupTags });
-  assert.equal((text.match(/【房業涵晚報】/g) || []).length, 2);
+  const text = L.buildEveningText(items, { date: "2026-10-17", anchor: "合成主播乙", groupTags });
+  assert.equal((text.match(/【合成主播乙晚報】/g) || []).length, 2);
   assert.ok(text.includes("合成標題5\n#一組\n\n合成標題6  2026/10/17"));
   assert.ok(text.endsWith("合成標題10\n#二組"));
 });
@@ -695,7 +695,7 @@ test("a group's key follows its stories, not its position", () => {
 
 test("evening export puts the slugs at the bottom; copy text has none", () => {
   const items = [ev(1), ev(2)];
-  const opts = { date: "2026-10-17", anchor: "吳宇舒" };
+  const opts = { date: "2026-10-17", anchor: "合成主播甲" };
   assert.ok(!L.buildEveningText(items, opts).includes("合成稿11200"));
   const out = L.buildEveningExport(items, opts);
   assert.ok(out.endsWith("----- slug -----\n合成稿11200\n合成稿21200\n"));
@@ -839,7 +839,7 @@ test("evening groups match what the copied text is built from", () => {
   const items = Array.from({ length: 10 }, (_, k) => ev(k + 1));
   const groups = L.eveningGroups(items);
   assert.deepEqual(groups.map((g) => g.length), [5, 5]);
-  const opts = { date: "2026-10-17", anchor: "吳宇舒" };
+  const opts = { date: "2026-10-17", anchor: "合成主播甲" };
   assert.equal(groups.map((g) => L.buildEveningGroupText(g, opts)).join("\n\n"), L.buildEveningText(items, opts));
 });
 
@@ -1082,8 +1082,8 @@ test("after a restart the swept show with a program divider becomes the show bei
   L.noteInewsRound(closed, programs, meta);
   const lastShow = L.resumeShowForProgram("", meta);
   assert.equal(lastShow, "2000");
-  const r = L.composeInewsWrite([mk("出國更划算2100", "2000")], { lastShow, closed, programs }, BEFORE, toText);
-  assert.equal(r.text, "出國更划算2100\n\n==== 22 關鍵時刻 ====");
+  const r = L.composeInewsWrite([mk("合成旅遊話題2100", "2000")], { lastShow, closed, programs }, BEFORE, toText);
+  assert.equal(r.text, "合成旅遊話題2100\n\n==== 22 關鍵時刻 ====");
   // 已經寫過的不動；沒有節目分隔線的補掃、沒補掃的輪次都不改。
   assert.equal(L.resumeShowForProgram("1800", meta), "1800");
   assert.equal(L.resumeShowForProgram("", { show: "2200", closed_show: "2000" }), "");
@@ -1264,11 +1264,11 @@ test("written prints survive a restart on the same broadcast day only (v0.3.41)"
 });
 
 test("a released rewrite is ticked again so the auto write picks it up (v0.3.39)", () => {
-  // 11/20 龜殼花咬人1800：寫入時被設成不勾選、已在文件；[重寫] 只刪 writtenKeys 的話永遠不會再寫。
-  const c = rwCard("龜殼花咬人1800");
+  // 11/20 合成重寫測試1800：寫入時被設成不勾選、已在文件；[重寫] 只刪 writtenKeys 的話永遠不會再寫。
+  const c = rwCard("合成重寫測試1800");
   c.inews = { key: "K1", version: "V1", show: "0800", hold: null };
   c.matchStatus = "to_cut";
-  c.keywords = "#龜殼花";
+  c.keywords = "#合成重寫";
   c.included = false;
   c.defaultIncluded = false;
   c.alreadyInDoc = true;
@@ -1524,15 +1524,15 @@ test("a story found by the 定時複查 is written at the bottom without a divid
 
 test("疑似誤寫 lists written stories that the recheck no longer sees aired", () => {
   const written = new Map([
-    ["A:1", { slug: "記憶卡破萬1200", show: "1200" }],
-    ["A:2", { slug: "國安救台股1200", show: "1200" }],
+    ["A:1", { slug: "合成財經甲1200", show: "1200" }],
+    ["A:2", { slug: "合成財經乙1200", show: "1200" }],
     ["B:1", { slug: "早安稿0900", show: "0900" }],
   ]);
   const r = L.findMisfires(written, { shows: ["1100", "1200"], aired_keys: ["A:2"] });
-  assert.deepEqual(r, [{ key: "A:1", slug: "記憶卡破萬1200", show: "1200" }]);
+  assert.deepEqual(r, [{ key: "A:1", slug: "合成財經甲1200", show: "1200" }]);
   assert.deepEqual(L.findMisfires(written, null), []);
   // v0.3.35：存檔後 key 換了，但同一節還有同 slug 的已播出列 → 不算誤寫。
-  const resaved = L.findMisfires(written, { shows: ["1200"], aired_keys: ["A:9"], aired_slugs: ["1200|記憶卡破萬1200", "1200|國安救台股1200"] });
+  const resaved = L.findMisfires(written, { shows: ["1200"], aired_keys: ["A:9"], aired_slugs: ["1200|合成財經甲1200", "1200|合成財經乙1200"] });
   assert.deepEqual(resaved, []);
 });
 
@@ -1642,9 +1642,9 @@ test("a written story missing from the doc for 3 compares in a row is released f
 });
 
 test("a 重播-style card waits for the compare, then is skipped when today's doc already has the slug", () => {
-  // v0.3.31：11/11 竹山抓通緝1200 樣式「重播」，同 slug 12:01 已經寫過，不該跳審查。
+  // v0.3.31：11/11 合成重播審查1200 樣式「重播」，同 slug 12:01 已經寫過，不該跳審查。
   const cards = L.inewsItemsFromSummary(inewsSummary("1200", [
-    { slug: "竹山抓通緝1200", key: "R:1", version: "v1" },
+    { slug: "合成重播審查1200", key: "R:1", version: "v1" },
     { slug: "沒寫過的1200", key: "R:2", version: "v1" },
     { slug: "昨天的稿1200", key: "R:3", version: "v1" },
     { slug: "一般未知1200", key: "R:4", version: "v1" },
@@ -1657,7 +1657,7 @@ test("a 重播-style card waits for the compare, then is skipped when today's do
   assert.deepEqual(L.unknownReviewTargets(cards, new Set()).map((t) => t.key), ["R:4|v1"]);
   // 比對後：今天有 → 略過；今天沒有 → 審查；只有前一天有 → 審查。
   cards[0].matchStatus = "to_cut";
-  cards[0].matchedLine = "竹山抓通緝1200 sot 11:59:53";
+  cards[0].matchedLine = "合成重播審查1200 sot 11:59:53";
   cards[1].matchStatus = "to_cut";
   cards[1].matchedLine = null;
   cards[2].matchStatus = "removed";
@@ -1670,14 +1670,14 @@ test("a 重播-style card waits for the compare, then is skipped when today's do
   ]);
   // 邏輯同一般 SOT：文件是抓新行、要重抓（不同節）→ 照抓新寫入，不審查。
   cards[0].matchStatus = "keep_refresh";
-  cards[0].matchedLine = "(抓新)竹山抓通緝1200 sot 09:59:53";
+  cards[0].matchedLine = "(抓新)合成重播審查1200 sot 09:59:53";
   assert.deepEqual(L.unknownReviewTargets([cards[0]], new Set()), [{ key: "R:1|v1", id: "inews-R:1", skip: true, write: true }]);
   // 抓新但同一節（後端判成 in_doc）、或有其他標記 → 略過。
   cards[0].matchStatus = "in_doc";
-  cards[0].matchedLine = "(抓新)竹山抓通緝1200 sot 11:59:53";
+  cards[0].matchedLine = "(抓新)合成重播審查1200 sot 11:59:53";
   assert.deepEqual(L.unknownReviewTargets([cards[0]], new Set()), [{ key: "R:1|v1", id: "inews-R:1", skip: true }]);
   cards[0].matchStatus = "removed";
-  cards[0].matchedLine = "03 竹山抓通緝1200 sot 11:59:53";
+  cards[0].matchedLine = "03 合成重播審查1200 sot 11:59:53";
   assert.deepEqual(L.unknownReviewTargets([cards[0]], new Set()), [{ key: "R:1|v1", id: "inews-R:1", skip: true }]);
 });
 
@@ -1789,16 +1789,16 @@ test("write start per show: 0600 waits, 0700 and the midnight shows of the day b
 
 test("auto refresh drops pre-start shows once the show moves on (12/01: 0600 cards sat at the bottom all morning)", () => {
   const card = (slug, show, extra = {}) => ({ id: slug, slug, inews: { show, ...extra } });
-  const list = [card("依臻氣象", "0600"), card("專住都愛山林0600", "0600"), card("手動0600", "0600", { manual: true }), card("小黃亂切嗆0730", "0900")];
+  const list = [card("合成氣象甲", "0600"), card("專合成早班0600", "0600"), card("手動0600", "0600", { manual: true }), card("合成交通糾紛0730", "0900")];
   const slugs = (xs) => xs.map((x) => x.slug);
   // 換到 0900 之後：0600 的 iNEWS 卡不再帶著，手動載入的照留。
-  assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, START_CFG, "0900")), ["手動0600", "小黃亂切嗆0730"]);
+  assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, START_CFG, "0900")), ["手動0600", "合成交通糾紛0730"]);
   // 正在播 0600：照樣列出（偶爾要手動寫）。
   assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, START_CFG, "0600")), slugs(list));
   // 沒設開始寫入時間：什麼都不拿掉。
   assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, { ...START_CFG, write_start: "" }, "0900")), slugs(list));
   // 重開 App：設定重新讀進來，結果一樣。
-  assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, JSON.parse(JSON.stringify(START_CFG)), "0900")), ["手動0600", "小黃亂切嗆0730"]);
+  assert.deepEqual(slugs(L.dropBeforeWriteStartShows(list, JSON.parse(JSON.stringify(START_CFG)), "0900")), ["手動0600", "合成交通糾紛0730"]);
   assert.deepEqual(L.dropBeforeWriteStartShows(null, START_CFG, "0900"), []);
 });
 
@@ -1934,7 +1934,7 @@ test("recordAutoWrite skips dropped items from own-written state so next round l
 
 test("a story released for rewrite is fresh again, so its show can close (11/21 1400 stall, v0.3.45)", () => {
   const rec = { writtenKeys: new Set(), writtenSlugs: new Set(), writtenStories: new Map(), writtenPrints: new Set() };
-  // 12:03 寫了 1200 的 (寰)川逼烏俄和1100。
+  // 12:03 寫了 1200 的 (寰)合成國際1100。
   const [old] = L.inewsItemsFromSummary(inewsSummary("1200", [{ slug: "(寰)合成國際1100", key: "A:1", version: "v1" }]));
   old.matchStatus = "to_cut";
   old.keywords = "#國際";
@@ -2092,7 +2092,7 @@ test("row look: ready-to-write gets the arrow and matches the funnel, written is
   assert.equal(all.filter((i) => L.rowTone(i) === "out").length, L.computeFunnel(all).outgoing);
 });
 
-// v0.3.55（使用者 11/28）：11/22 專麗文挺宗憲1600 有人刪了三次、工具三次寫回去。已經推上伺服器才消失的
+// v0.3.55（使用者 11/28）：11/22 合成專題刪除1600 有人刪了三次、工具三次寫回去。已經推上伺服器才消失的
 // 當作有人刪掉，不重寫；從沒推上去就消失的（11/17 淑麗報氣象，同步弄丟）照舊重寫。
 test("a write that vanishes after it synced is treated as deleted, not rewritten (v0.3.55)", () => {
   const cards = L.inewsItemsFromSummary(inewsSummary("1600", [
@@ -4522,6 +4522,204 @@ test("P1-4: isCollabRoomSwitchBlocked and blocked message track openFailed and l
   assert.equal(L.isCollabRoomSwitchBlocked(sw), false);
   assert.equal(sw.lastError, "");
   assert.equal(L.collabRoomSwitchBlockedMessage(sw), "");
+});
+
+test("P1-20: templateEndpointChanges detects server, port, and collab_url changes and formats confirm text", () => {
+  assert.equal(typeof L.templateEndpointChanges, "function", "templateEndpointChanges must be exported");
+  assert.equal(typeof L.formatTemplateEndpointConfirm, "function", "formatTemplateEndpointConfirm must be exported");
+
+  const base = { server: "old-host.example", port: 21, collab_url: "https://old.example.com/doc" };
+  assert.deepEqual(L.templateEndpointChanges(base, { ...base }), []);
+  assert.equal(L.formatTemplateEndpointConfirm([]), "");
+
+  const chAll = L.templateEndpointChanges(base, {
+    server: "new-host.example",
+    port: 2121,
+    collab_url: "https://new.example.com/doc",
+  });
+  assert.equal(chAll.length, 3);
+  const msg = L.formatTemplateEndpointConfirm(chAll);
+  assert.ok(msg.includes("old-host.example") && msg.indexOf("old-host.example") < msg.lastIndexOf("new-host.example"));
+  assert.ok(msg.includes("21") && msg.indexOf("21") < msg.lastIndexOf("2121"));
+  assert.ok(msg.includes("https://old.example.com/doc") && msg.indexOf("https://old.example.com/doc") < msg.lastIndexOf("https://new.example.com/doc"));
+
+  // 空白 ↔ 有值（改回預設或從預設改自訂）都算變更
+  const toCustom = L.templateEndpointChanges({ ...base, collab_url: "" }, { ...base, collab_url: "https://new.example.com/doc" });
+  assert.equal(toCustom.length, 1);
+  assert.ok(L.formatTemplateEndpointConfirm(toCustom).includes("https://new.example.com/doc"));
+
+  const toDefault = L.templateEndpointChanges(base, { ...base, collab_url: "" });
+  assert.equal(toDefault.length, 1);
+  assert.ok(L.formatTemplateEndpointConfirm(toDefault).includes("https://old.example.com/doc"));
+});
+
+test("P2-17: escapeHtml handles non-string inputs and special characters without throwing", () => {
+  assert.equal(typeof L.escapeHtml, "function", "escapeHtml must be exported");
+  assert.equal(L.escapeHtml(null), "");
+  assert.equal(L.escapeHtml(undefined), "");
+  assert.equal(L.escapeHtml(42), "42");
+  assert.equal(L.escapeHtml(false), "false");
+  assert.equal(L.escapeHtml({ toString: () => '<a "x">' }), "&lt;a &quot;x&quot;&gt;");
+  assert.equal(L.escapeHtml(`&<>"'`), "&amp;&lt;&gt;&quot;&#39;");
+});
+
+test("P2-17: eveningStatusClass whitelists status classes and cssEscape safely escapes special selector chars", () => {
+  assert.equal(typeof L.eveningStatusClass, "function", "eveningStatusClass must be exported");
+  assert.equal(typeof L.cssEscape, "function", "cssEscape must be exported");
+
+  assert.equal(L.eveningStatusClass("hit"), "hit");
+  assert.equal(L.eveningStatusClass("not_found"), "not_found");
+  assert.equal(L.eveningStatusClass("no_online"), "no_online");
+  assert.equal(L.eveningStatusClass("note_no_upload"), "no_online");
+  assert.equal(L.eveningStatusClass("style_excluded"), "no_online");
+  assert.equal(L.eveningStatusClass("special_excluded"), "no_online");
+  assert.equal(L.eveningStatusClass(null), "pending");
+  assert.equal(L.eveningStatusClass(`"><img src=x onerror=alert(1)>`), "pending");
+
+  const tricky = `inews-a"b\\c]d'e`;
+  const escaped = L.cssEscape(tricky);
+  assert.ok(!escaped.includes(`"`) || escaped.includes(`\\"`), `雙引號未跳脫：${escaped}`);
+  assert.ok(escaped.includes(`\\\\`), `反斜線未跳脫：${escaped}`);
+});
+
+test("P2-17: script-list.js and evening.js escape id/statusClass in HTML and handle quotes in selector", () => {
+  const vm = require("node:vm");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const srcDir = path.join(__dirname, "..", "src");
+
+  const byId = new Map();
+  const queriedSelectors = [];
+  class FakeEl {
+    constructor(id = "") {
+      this.id = id;
+      this.innerHTML = "";
+      this.textContent = "";
+      this.value = "";
+      this.disabled = false;
+      this.dataset = {};
+      this.style = { setProperty() {} };
+      this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+    }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    addEventListener() {}
+    setAttribute() {}
+    contains() { return false; }
+  }
+  const doc = {
+    getElementById(id) {
+      if (!byId.has(id)) byId.set(id, new FakeEl(id));
+      return byId.get(id);
+    },
+    querySelector(sel) {
+      queriedSelectors.push(sel);
+      return { scrollIntoView() {} };
+    },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    documentElement: new FakeEl(),
+    body: new FakeEl(),
+    activeElement: null,
+  };
+  const evilId = `id"><img src=x onerror=alert(1)>'`;
+  const evilEvening = [
+    {
+      id: evilId,
+      slug: "合成晚報1800",
+      fileName: "ev.txt",
+      style: "SOT",
+      time: "18:10:00",
+      group: "",
+      marker: "",
+      title: "合成晚報標題",
+      body: "合成晚報內文",
+      keywords: "",
+      status: `"><svg onload=alert(1)>`,
+      matchedLine: null,
+      included: true,
+      collapsed: false,
+      keywordStatus: "idle",
+      keywordError: "",
+    },
+  ];
+  const cssEscapeCalls = [];
+  const ctx = {
+    document: doc,
+    console,
+    Date,
+    setTimeout,
+    clearTimeout,
+    matchMedia: () => ({ matches: true }),
+    getComputedStyle: (e) => e.style,
+    CSS: { escape: (s) => { cssEscapeCalls.push(s); return String(s).replace(/([^a-zA-Z0-9_-])/g, "\\$1"); } },
+    __TAURI__: {
+      core: {
+        invoke: async (cmd) => {
+          if (cmd === "load_evening_state") {
+            const d = new Date();
+            const pad = (n) => String(n).padStart(2, "0");
+            const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+            return JSON.stringify({ version: 1, date: today, anchor: "", itemsDate: today, items: evilEvening, groupTags: {} });
+          }
+          return null;
+        },
+        convertFileSrc: (p) => p,
+      },
+      event: { listen() {} },
+    },
+  };
+  ctx.window = ctx.self = ctx;
+  vm.createContext(ctx);
+  for (const f of ["logic/script.js", "logic/evening.js", "logic/inews.js", "logic/cut.js", "logic/collab.js", "logic.js", "app/shared.js", "app/script-list.js", "app/evening.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(srcDir, f), "utf8"), ctx, { filename: f });
+  }
+
+  // shared.js escapeHtml 非字串輸入不拋錯
+  assert.equal(ctx.App.escapeHtml(12345), "12345");
+
+  // script-list.js：含引號與標籤的 id 不得注入屬性或標籤，且 selectCard 用 CSS.escape 組選擇器
+  ctx.App.state.items = [
+    {
+      id: evilId,
+      kind: "Passed",
+      bucket: "passed",
+      included: true,
+      defaultIncluded: true,
+      title: "合成標題",
+      body: "合成內文",
+      keywords: "",
+      keywordStatus: "idle",
+      keywordError: "",
+      time: "09:10:00",
+      dto: { Passed: { slug: "合成甲0900", style: "SOT", time: "09:10:00", group: "", file_name: "a.txt", raw_title: "a", raw_body: "b" } },
+    },
+  ];
+  ctx.App.render();
+  const listHtml = doc.getElementById("listRows").innerHTML;
+  const editorHtml = doc.getElementById("editor").innerHTML;
+  assert.ok(!listHtml.includes("<img"), `listRows 發生 HTML 注入：${listHtml}`);
+  assert.ok(!editorHtml.includes("<img"), `editor 發生 HTML 注入：${editorHtml}`);
+  assert.ok(listHtml.includes("&quot;&gt;&lt;img"), `id 未被跳脫：${listHtml}`);
+
+  // 換選另一個含特殊字元的 id 並捲動，確認 selector 使用跳脫後字串且不留裸引號
+  ctx.App.state.items.push({ ...ctx.App.state.items[0], id: `second"id]`, time: "09:12:00" });
+  ctx.App.render();
+  // 透過鍵盤下移或直接呼叫 selectCard（若匯出）或模擬點擊觸發 scroll
+  // 檢查 script-list.js 原始碼中 querySelector 路徑由 CSS.escape / L.cssEscape 保護，並直接觸發 keydown ArrowDown 走 selectCard(..., { scroll: true })
+  assert.equal(typeof ctx.App.selectCard, "function", "selectCard 應可測試或以事件驗證");
+  ctx.App.selectCard(evilId, { scroll: true });
+  assert.ok(cssEscapeCalls.includes(evilId), `selectCard 應透過 CSS.escape 跳脫 id，實際呼叫：${JSON.stringify(cssEscapeCalls)}`);
+  assert.ok(queriedSelectors.some((s) => !s.includes(`data-id="${evilId}"`) && s.includes(`data-id="`)), `選擇器含未跳脫引號：${JSON.stringify(queriedSelectors)}`);
+
+  // evening.js：id 與 statusClass 均須跳脫（statusClass 加白名單）
+  return ctx.App.loadEvening().then(() => {
+    const evHtml = doc.getElementById("evList").innerHTML;
+    assert.ok(evHtml.includes("合成晚報1800"), `evList 應渲染晚報卡片：${evHtml}`);
+    assert.ok(!evHtml.includes("<img"), `evList id 發生 HTML 注入：${evHtml}`);
+    assert.ok(!evHtml.includes("<svg"), `evList statusClass 發生 HTML 注入：${evHtml}`);
+    assert.ok(evHtml.includes(`class="badge pending"`), `非法 statusClass 應回退白名單 pending：${evHtml}`);
+  });
 });
 
 

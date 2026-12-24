@@ -327,6 +327,49 @@
     };
   }
 
+  /** 跳脫 HTML 特殊字元（任何型別皆先轉字串，避免非字串拋錯）。 */
+  function escapeHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+  }
+
+  /** CSS 選擇器字元跳脫：優先用瀏覽器原生 CSS.escape，無 DOM 環境退回 CSSOM 相容實作。 */
+  function cssEscape(value) {
+    const str = String(value ?? "");
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      return CSS.escape(str);
+    }
+    let out = "";
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code === 0x0000) {
+        out += "\uFFFD";
+      } else if (
+        (code >= 0x0001 && code <= 0x001f) ||
+        code === 0x007f ||
+        (i === 0 && code >= 0x0030 && code <= 0x0039) ||
+        (i === 1 && code >= 0x0030 && code <= 0x0039 && str.charCodeAt(0) === 0x002d)
+      ) {
+        out += `\\${code.toString(16)} `;
+      } else if (i === 0 && str.length === 1 && code === 0x002d) {
+        out += `\\${str[i]}`;
+      } else if (
+        code >= 0x0080 ||
+        code === 0x002d ||
+        code === 0x005f ||
+        (code >= 0x0030 && code <= 0x0039) ||
+        (code >= 0x0041 && code <= 0x005a) ||
+        (code >= 0x0061 && code <= 0x007a)
+      ) {
+        out += str[i];
+      } else {
+        out += `\\${str[i]}`;
+      }
+    }
+    return out;
+  }
+
   /** 卡片的 slug（與 DTO 欄位同源）。 */
   function cardSlug(item) {
     return String(fieldsOf(item).slug ?? item?.slug ?? "").trim();
@@ -364,6 +407,8 @@
     kindOf,
     bucketOf,
     itemFromDto,
+    escapeHtml,
+    cssEscape,
     cardSlug,
   };
 });
