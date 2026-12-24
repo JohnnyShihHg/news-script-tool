@@ -4460,6 +4460,71 @@ test("P1-16: formatEveningCutSummary surfaces 還沒錄完 warning on evening pa
   assert.match(partial, /⚠/);
 });
 
+test("P1-4: resolveObservedCollabRoom blocks stale old room forever while allowing subsequent genuine moves", () => {
+  assert.equal(typeof L.beginCollabRoomSwitch, "function", "beginCollabRoomSwitch must be exported");
+  assert.equal(typeof L.markCollabRoomSwitchResult, "function", "markCollabRoomSwitchResult must be exported");
+  assert.equal(typeof L.resolveObservedCollabRoom, "function", "resolveObservedCollabRoom must be exported");
+
+  // 匯入範本 roomA → roomB，視窗正忙換不過去（openFailed: true）
+  let sw = L.beginCollabRoomSwitch(null, "roomA", "roomB", { openFailed: true });
+  for (let i = 0; i < 10; i++) {
+    const r = L.resolveObservedCollabRoom("roomB", "roomA", sw);
+    assert.equal(r.syncTo, null, "視窗換不過去時，舊房間不可改回設定");
+    assert.ok(r.nextState, "未到達目標房前持續保持保護狀態");
+    sw = r.nextState;
+  }
+  // 即使舊視窗自己跳去別間，在 openFailed 狀態下也不覆蓋使用者新設的 roomB
+  assert.equal(L.resolveObservedCollabRoom("roomB", "roomOldMoved", sw).syncTo, null);
+
+  // 切房成功後，尚未載完前若仍回報舊房 roomA，仍擋下
+  sw = L.markCollabRoomSwitchResult(sw, true);
+  assert.equal(L.resolveObservedCollabRoom("roomB", "roomA", sw).syncTo, null);
+
+  // 協作視窗回報已到達 roomB → 確認完成並解除等待狀態
+  const confirmed = L.resolveObservedCollabRoom("roomB", "roomB", sw);
+  assert.equal(confirmed.syncTo, null);
+  assert.equal(confirmed.nextState, null);
+
+  // 之後新房間 roomB 再自行搬家到 roomC（或回 roomA），照常跟隨
+  assert.deepEqual(L.resolveObservedCollabRoom("roomB", "roomC", confirmed.nextState), {
+    syncTo: "roomC",
+    nextState: null,
+  });
+  assert.deepEqual(L.resolveObservedCollabRoom("roomB", "roomA", confirmed.nextState), {
+    syncTo: "roomA",
+    nextState: null,
+  });
+
+  // 預設房（""）↔ 指定房正規化一致
+  let swDef = L.beginCollabRoomSwitch(null, "roomA", "", { openFailed: false });
+  assert.equal(L.resolveObservedCollabRoom("", "roomA", swDef).syncTo, null);
+  const doneDef = L.resolveObservedCollabRoom("", L.DEFAULT_COLLAB_ROOM, swDef);
+  assert.equal(doneDef.syncTo, null);
+  assert.equal(doneDef.nextState, null);
+});
+
+test("P1-4: isCollabRoomSwitchBlocked and blocked message track openFailed and lastError", () => {
+  assert.equal(typeof L.isCollabRoomSwitchBlocked, "function", "isCollabRoomSwitchBlocked must be exported");
+  assert.equal(typeof L.collabRoomSwitchBlockedMessage, "function", "collabRoomSwitchBlockedMessage must be exported");
+
+  assert.equal(L.isCollabRoomSwitchBlocked(null), false);
+  let sw = L.beginCollabRoomSwitch(null, "roomA", "roomB", { openFailed: true });
+  assert.equal(L.isCollabRoomSwitchBlocked(sw), true);
+
+  sw = L.markCollabRoomSwitchResult(sw, false, "等鎖 30 秒逾時");
+  assert.equal(L.isCollabRoomSwitchBlocked(sw), true);
+  assert.equal(sw.lastError, "等鎖 30 秒逾時");
+  const msg = L.collabRoomSwitchBlockedMessage(sw);
+  assert.match(msg, /roomB/);
+  assert.match(msg, /等鎖 30 秒逾時/);
+
+  sw = L.markCollabRoomSwitchResult(sw, true);
+  assert.equal(L.isCollabRoomSwitchBlocked(sw), false);
+  assert.equal(sw.lastError, "");
+  assert.equal(L.collabRoomSwitchBlockedMessage(sw), "");
+});
+
+
 
 
 

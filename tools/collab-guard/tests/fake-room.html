@@ -6,7 +6,11 @@
      ?mode=layout    模擬真實小幫手 CSS 與 Chrome 大字級／最小字級（根字級 24px＋小字 16px）：驗證文字大小輸入框（- 24 +）不爆框、站內搜尋列計數不撞鈕、右側快捷鍵（「【東森深度報導】 F9」「【健康管理師 珮薰】 F12」「threads/社群/勿上網 F4」）不撞按鍵標記、右下角自動載入／匯入記事本 TXT／在線人數不溢出右緣且捲動不遮蓋「分隔線」、四種面板收合組合皆正確
      ?mode=migrate   新空房（updates:[], nextCursor:0）自動帶入暫存的 Quill Delta 與便條紙、清除草稿、顯示步驟 2 橫幅
      ?mode=stay      偵測到 [MOVED:helper4-20261217] 出現視覺化倒數橫幅，按「先留在舊房查看」不跳轉，按「解除搬家通知」清掉標記
-     ?mode=nonempty  目標房已有內容時拒絕覆蓋並顯示警告 -->
+     ?mode=nonempty  目標房已有內容時拒絕覆蓋並顯示警告
+     ?mode=moveloop  A↔B 互相標記搬家時只跟過去一次就停下並顯示循環警告，不無限來回跳轉
+     ?mode=moveloop11m A↔B 互相標記時虛擬時間走滿 11 分鐘，總共只能跳一次（不可因 5 分鐘過期重跳）
+     ?mode=moveloopclear 驗證循環停住後重整仍維持停住、未冷補完不誤解除、改指未去過的房或冷補完標記消失才解除
+     ?mode=movewaitcold 開頁補讀尚未完成（coldBackfillDone=false）時不提前自動跟隨搬家 -->
 <style>
   body { margin: 0; font-family: "Microsoft JhengHei", system-ui, sans-serif; }
   .topbar { display: none; }
@@ -149,13 +153,64 @@
   const params = new URLSearchParams(location.search);
   const mode = params.get("mode") || "drawer";
   if (mode === "layout") document.body.classList.add("mode-layout");
-  const roomName = params.get("room") || (mode === "migrate" || mode === "nonempty" ? "helper4-20261217" : "helper4-blank-room-20260724");
+  const roomName =
+    params.get("room") ||
+    (mode === "migrate" || mode === "nonempty"
+      ? "helper4-20261217"
+      : mode === "moveloop" || mode === "moveloop11m" || mode === "moveloopclear" || mode === "movewaitcold"
+        ? "roomA"
+        : "helper4-blank-room-20260724");
   localStorage.setItem("collabWordRoom", roomName);
+  const loopClearStage = mode === "moveloopclear" ? sessionStorage.getItem("fakeLoopClearStage") || "" : "";
+  const loopClearReloadRoomB = mode === "moveloopclear" && roomName === "roomB" && loopClearStage === "reloaded";
   window.__collabGuardTestConfig = {
-    coldBackfill: mode === "migrate",
+    coldBackfill: mode === "migrate" || mode === "movewaitcold" || loopClearReloadRoomB,
     roomMoveCountdownSeconds: 4,
-    backfillTimeoutSeconds: 2,
+    backfillTimeoutSeconds: 10,
+    staleReload: false,
   };
+  if (mode === "moveloop" || mode === "moveloop11m" || mode === "moveloopclear" || mode === "movewaitcold") {
+    window.__collabGuardConfig = { backfillWhenHidden: true, autoFollowRoomMove: true };
+  }
+  if (mode === "moveloop" || mode === "moveloop11m") {
+    const hopKey = mode === "moveloop11m" ? "fakeRoomMoveHops11m" : "fakeRoomMoveHops";
+    const hops = JSON.parse(sessionStorage.getItem(hopKey) || "[]");
+    hops.push(roomName);
+    sessionStorage.setItem(hopKey, JSON.stringify(hops));
+    // 若迴圈失控超過 5 次即不再放 [MOVED]，讓 headless 測試立刻判 FAIL 而不無限導向卡死。
+    if (hops.length <= 5) {
+      const target = roomName === "roomA" ? "roomB" : "roomA";
+      document.getElementById("documentTitle").value = `小幫手4號 [MOVED:${target}]`;
+      document.title = `小幫手4號 [MOVED:${target}]`;
+    }
+  }
+  if (mode === "moveloopclear") {
+    const hops = JSON.parse(sessionStorage.getItem("fakeLoopClearHops") || "[]");
+    hops.push(loopClearReloadRoomB ? `${roomName}(reload)` : roomName);
+    sessionStorage.setItem("fakeLoopClearHops", JSON.stringify(hops));
+    if (hops.length <= 6) {
+      if (roomName === "roomA") {
+        document.getElementById("documentTitle").value = "小幫手4號 [MOVED:roomB]";
+        document.title = "小幫手4號 [MOVED:roomB]";
+      } else if (roomName === "roomB" && loopClearStage !== "reloaded") {
+        document.getElementById("documentTitle").value = "小幫手4號 [MOVED:roomA]";
+        document.title = "小幫手4號 [MOVED:roomA]";
+      } else if (roomName === "roomB" && loopClearStage === "reloaded") {
+        // 剛重整尚未冷補完時標題暫無 [MOVED] 標記，冷補完後才出現 [MOVED:roomA]。
+        document.getElementById("documentTitle").value = "小幫手4號";
+        document.title = "小幫手4號";
+      } else if (roomName === "roomC") {
+        document.getElementById("documentTitle").value = "小幫手4號";
+        document.title = "小幫手4號";
+      }
+    }
+  }
+  if (mode === "movewaitcold") {
+    if (roomName === "roomA") {
+      document.getElementById("documentTitle").value = "小幫手4號 [MOVED:roomB]";
+      document.title = "小幫手4號 [MOVED:roomB]";
+    }
+  }
   window.confirm = () => true;
   window.alert = (m) => { window.__alerts = (window.__alerts || []).concat(m); };
 
@@ -208,6 +263,20 @@
   window.fetch = async (input) => {
     const url = String(input);
     if (url.includes("/api/sync")) {
+      if (mode === "movewaitcold" && /after=0\b/.test(url)) {
+        await new Promise((r) => setTimeout(r, 2500));
+        // 模擬開頁補讀完成後伺服器已清掉過期的 [MOVED:...] 標記
+        document.getElementById("documentTitle").value = "小幫手4號";
+        document.title = "小幫手4號";
+        window.__coldResolved = true;
+      }
+      if (loopClearReloadRoomB && /after=0\b/.test(url)) {
+        await new Promise((r) => setTimeout(r, 1500));
+        // 冷補完後才收到伺服器的 [MOVED:roomA] 標題，此時循環停住狀態不可在冷補前被清掉。
+        document.getElementById("documentTitle").value = "小幫手4號 [MOVED:roomA]";
+        document.title = "小幫手4號 [MOVED:roomA]";
+        window.__loopClearColdResolved = true;
+      }
       // 模擬全新空白房間回應：updates 空、nextCursor=0、snapshotCursor=0
       return new Response(
         JSON.stringify({ updates: [], nextCursor: 0, snapshotCursor: 0, hasMore: false }),
@@ -216,9 +285,12 @@
     }
     return new Response("{}", { status: 200 });
   };
-  setInterval(() => {
-    window.fetch(`/api/sync?room=x&after=0`).catch((e) => console.warn(e));
-  }, 500);
+  if (mode !== "moveloop11m") {
+    setInterval(() => {
+      const after = mode === "movewaitcold" || loopClearReloadRoomB ? 1 : 0;
+      window.fetch(`/api/sync?room=x&after=${after}`).catch((e) => console.warn(e));
+    }, 500);
+  }
 </script>
 <script src="../collab-guard.user.js"></script>
 <pre id="verdict">judging…</pre>
@@ -417,6 +489,107 @@
         checks.push([!window.__setContentsCalls, "已有內容的目標房絕不覆蓋"]);
         checks.push([fakeQuill.getText().includes("既有重要新聞內容"), "原本內容完好保留"]);
         checks.push([!!banner && /已經有內容/.test(banner.textContent), "顯示不覆蓋警告橫幅"]);
+      } else if (mode === "moveloop") {
+        const hopsNow = JSON.parse(sessionStorage.getItem("fakeRoomMoveHops") || "[]");
+        if (hopsNow.length > 3) {
+          show(`FAIL moveloop：A↔B 無限來回切換（已跳轉 ${hopsNow.join("→")}）`);
+          return;
+        }
+        if (roomName === "roomA") {
+          await wait(4500);
+          show(`FAIL moveloop：沒有從 roomA 跟隨到 roomB（hops=${hopsNow.join("→")}）`);
+          return;
+        }
+        await wait(3500);
+        const hopsAfter = JSON.parse(sessionStorage.getItem("fakeRoomMoveHops") || "[]");
+        const banner = document.getElementById("collabGuardRoomBanner");
+        checks.push([hopsAfter.join("→") === "roomA→roomB", `只跟過去一次就停在 roomB（實際 ${hopsAfter.join("→")}）`]);
+        checks.push([!!banner && /循環/.test(banner.textContent), "顯示偵測到互相搬家循環的警告橫幅"]);
+      } else if (mode === "moveloop11m") {
+        const hopsNow = JSON.parse(sessionStorage.getItem("fakeRoomMoveHops11m") || "[]");
+        if (hopsNow.length > 2) {
+          show(`FAIL moveloop11m：超過 5 分鐘後又繼續跳轉（hops=${hopsNow.join("→")}）`);
+          return;
+        }
+        if (roomName === "roomA") {
+          await wait(4500);
+          show(`FAIL moveloop11m：沒有從 roomA 跟隨到 roomB（hops=${hopsNow.join("→")}）`);
+          return;
+        }
+        // 虛擬時間走滿 11 分鐘（660 秒），確認不會在 5 分鐘過期後再次跳轉。
+        await wait(660_000);
+        const hopsAfter = JSON.parse(sessionStorage.getItem("fakeRoomMoveHops11m") || "[]");
+        const banner = document.getElementById("collabGuardRoomBanner");
+        checks.push([hopsAfter.join("→") === "roomA→roomB", `11 分鐘內總共只能跳一次（實際 ${hopsAfter.join("→")}）`]);
+        checks.push([!!banner && /循環/.test(banner.textContent), "11 分鐘後仍維持顯示循環停住警告"]);
+      } else if (mode === "moveloopclear") {
+        const hopsNow = JSON.parse(sessionStorage.getItem("fakeLoopClearHops") || "[]");
+        if (hopsNow.length > 5) {
+          show(`FAIL moveloopclear：跳轉失控（hops=${hopsNow.join("→")}）`);
+          return;
+        }
+        if (roomName === "roomA") {
+          await wait(4500);
+          show(`FAIL moveloopclear：沒有從 roomA 跟隨到 roomB（hops=${hopsNow.join("→")}）`);
+          return;
+        }
+        if (roomName === "roomB" && loopClearStage !== "reloaded") {
+          // 剛停住循環後觸發重整，驗證重整＋冷補前無標題都不會誤解除循環停住。
+          await wait(1200);
+          const banner = document.getElementById("collabGuardRoomBanner");
+          if (!banner || !/循環/.test(banner.textContent)) {
+            show(`FAIL moveloopclear：roomB 尚未進入循環停住狀態`);
+            return;
+          }
+          sessionStorage.setItem("fakeLoopClearStage", "reloaded");
+          window.__collabGuardAllowUnload?.(5000);
+          location.reload();
+          return;
+        }
+        if (roomName === "roomB" && loopClearStage === "reloaded") {
+          // 等冷補完成並確認重整後仍停在 roomB（沒跳回 roomA）
+          await wait(2500);
+          if (!window.__loopClearColdResolved || window.__collabGuard.coldBackfillDone !== true) {
+            show(`FAIL moveloopclear：重整後冷補未完成`);
+            return;
+          }
+          const bannerAfterReload = document.getElementById("collabGuardRoomBanner");
+          if (!bannerAfterReload || !/循環/.test(bannerAfterReload.textContent)) {
+            show(`FAIL moveloopclear：重整後循環停住狀態被誤解除（banner=${bannerAfterReload?.textContent || ""}）`);
+            return;
+          }
+          // 驗證 1：冷補完後標記消失 → 解除循環停住
+          document.getElementById("documentTitle").value = "小幫手4號";
+          document.title = "小幫手4號";
+          await wait(1500);
+          const haltCleared = sessionStorage.getItem("collabGuardRoomMoveHalt") === null;
+          sessionStorage.setItem("fakeLoopClearHaltCleared", String(haltCleared));
+          // 再放回 [MOVED:roomA] 重新進入循環停住，再改指向沒去過的 roomC 驗證解除並跟隨
+          sessionStorage.setItem(
+            "collabGuardRoomMoveHalt",
+            JSON.stringify({ room: "roomB", target: "roomA", visited: ["roomA", "roomB"], reason: "cycle", chain: "roomA→roomB→roomA", at: Date.now() }),
+          );
+          document.getElementById("documentTitle").value = "小幫手4號 [MOVED:roomC]";
+          document.title = "小幫手4號 [MOVED:roomC]";
+          await wait(4500);
+          show(`FAIL moveloopclear：改指向未去過的 roomC 後沒有跟隨過去`);
+          return;
+        }
+        if (roomName === "roomC") {
+          const hopsFinal = JSON.parse(sessionStorage.getItem("fakeLoopClearHops") || "[]");
+          checks.push([hopsFinal.join("→") === "roomA→roomB→roomB(reload)→roomC", `完整路徑正確（實際 ${hopsFinal.join("→")}）`]);
+          checks.push([sessionStorage.getItem("fakeLoopClearHaltCleared") === "true", "冷補完後標記消失有解除循環停住狀態"]);
+        }
+      } else if (mode === "movewaitcold") {
+        if (roomName !== "roomA") {
+          show(`FAIL movewaitcold：開頁補讀未完成就提前跳往 ${roomName}`);
+          return;
+        }
+        checks.push([window.__collabGuard.coldBackfillDone === false, "開頁補讀回傳前 coldBackfillDone 為 false 且尚未跳轉"]);
+        await wait(3500);
+        checks.push([window.__coldResolved === true, "開頁補讀已回傳並清除舊標題標記"]);
+        checks.push([window.__collabGuard.coldBackfillDone === true, "開頁補讀完成"]);
+        checks.push([roomName === "roomA", "開頁補讀期間沒有因過期快取誤跳到 roomB"]);
       }
       const bad = checks.filter(([ok]) => !ok).map(([, what]) => what);
       show(bad.length ? `FAIL ${mode}：${bad.join("、")}` : `PASS ${mode}`);

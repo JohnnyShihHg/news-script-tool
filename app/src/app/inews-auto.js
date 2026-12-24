@@ -354,6 +354,15 @@
         return;
       }
 
+      if (L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+        const switched = await App.retryPendingCollabRoomSwitch();
+        if (!switched) {
+          hideInewsConfirm();
+          App.renderCutWatch?.();
+          return;
+        }
+      }
+
       if (!isObserveMode() && S.inewsCfg.correct_time !== false && S.collabDocReady && S.compareTimeoutStreak === 0) {
         await correctCollabTimes(meta.time_rows ?? []);
       }
@@ -398,17 +407,30 @@
     const now = Date.now();
     let busy = S.reviewing !== null || now - lastMainActivityAt < PAUSE_IDLE_MS;
     try {
+      const roomGen = S.collabRoomGen;
       const r = await invoke("collab_idle_seconds");
       if (r?.syncedAt || r?.pushedAt) S.guardSync = { syncedAt: r.syncedAt ?? 0, pushedAt: r.pushedAt ?? 0 };
-      const syncedRoom =
-        Date.now() - S.collabRoomChangedAt > 15_000
-          ? L.syncObservedCollabRoom(S.inewsCfg.collab_room, r?.room)
-          : null;
-      if (syncedRoom !== null) {
-        try {
-          await App.persistCollabRoom(syncedRoom, `[協作] 偵測到協作視窗已跟隨搬家至「${r.room}」，已同步更新房間設定`);
-        } catch (syncErr) {
-          logDecision(`[協作] 同步更新房間設定失敗：${syncErr}`);
+      if (S.collabRoomGen === roomGen) {
+        const wasBlocked = L.isCollabRoomSwitchBlocked(S.collabRoomSwitch);
+        const resolved = L.resolveObservedCollabRoom(S.inewsCfg.collab_room, r?.room, S.collabRoomSwitch);
+        S.collabRoomSwitch = resolved.nextState;
+        if (wasBlocked && !L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+          S.collabDocReady = false;
+          S.hasCompared = false;
+          App.renderCollabRoomSwitchAlert?.();
+          noteOnce("collab-room-switch-blocked", "");
+          logDecision(`[協作] 偵測到協作視窗已在目標房間「${r.room}」，恢復比對、寫入與時間校正`);
+        }
+        if (resolved.syncTo !== null) {
+          try {
+            await App.persistCollabRoom(
+              resolved.syncTo,
+              `[協作] 偵測到協作視窗已跟隨搬家至「${r.room}」，已同步更新房間設定`,
+              { expectedGen: roomGen },
+            );
+          } catch (syncErr) {
+            logDecision(`[協作] 同步更新房間設定失敗：${syncErr}`);
+          }
         }
       }
       if (!busy) busy = r?.idle != null && r.idle * 1000 < PAUSE_IDLE_MS;
@@ -434,6 +456,11 @@
   }
 
   async function correctCollabTimes(rows) {
+    if (L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+      App.renderCollabRoomSwitchAlert?.();
+      noteOnce("collab-room-switch-blocked", `[協作] ${L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch)}`);
+      return;
+    }
     const node = el("inewsStatus");
     try {
       const r = await invoke("correct_collab_times", { rows });
@@ -695,6 +722,12 @@
   }
 
   async function writeInewsItems(ready) {
+    if (L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+      App.renderCollabRoomSwitchAlert?.();
+      noteOnce("collab-room-switch-blocked", `[協作] ${L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch)}`);
+      hideInewsConfirm();
+      return;
+    }
     const fresh = L.freshForWrite(ready, S.writtenKeys, S.writtenSlugs, slugOf);
     noteOnce("slug-guard", L.slugGuardReport(ready, fresh, S.writtenPrints, slugOf));
     const { text, pieces, lastShow, written, held, dividers } = inewsWriteText(fresh);

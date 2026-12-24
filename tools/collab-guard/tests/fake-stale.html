@@ -20,6 +20,7 @@
      ?mode=snapshotgap 伺服器已壓縮快照（updates 空但 snapshotCursor > after，1.9.0）→ 立即補讀且帶 cache: no-store
      ?mode=snapshotok 新房間頻繁快照但 updates 銜接沒漏號（cursor = after+1 且 snapshotCursor = after+1，2.0.2）→ 不補讀、不重整
      ?mode=reloadbypass 頁面有註冊 beforeunload（2.0.2）→ 手動觸發仍會攔截，但守門員主動重整時放行不跳彈窗
+     ?mode=unloadbypass App 切房前呼叫 __collabGuardAllowUnload（2.1.4）→ 手動觸發仍攔截、放行期間不攔截、逾時後自動恢復攔截
      ?mode=tabreturn 背景分頁停超過門檻後切回前景（1.9.0）→ 沒新更新也主動補讀一次
      ?mode=stalenopush 開頁補讀尚未完成時（1.9.0）→ 不主動觸發 pagehide 推送，避免舊快取污染伺服器
      ?mode=alertguard 接收停擺時送合成 input／合成按鍵／修飾鍵／搜尋框打字（2.1.3）→ 紅框全程不亮
@@ -132,7 +133,7 @@
     const isSnapshot = p.updates[0]?.update.length > 1000;
     const fixable = mode === "stale" || mode === "gap" || mode === "toolwrite";
     const shows =
-      mode === "ok" || mode === "gapok" || mode === "bigpush" || mode === "cold" || mode === "coldhidden" || mode === "coldhang" || mode === "snapshotok" ||
+      mode === "ok" || mode === "gapok" || mode === "bigpush" || mode === "cold" || mode === "coldhidden" || mode === "coldhang" || mode === "snapshotok" || mode === "unloadbypass" ||
       (isSnapshot && fixable) ||
       (fixable && window.__fixed);
     if (isSnapshot && fixable) window.__fixed = true;
@@ -238,6 +239,30 @@
         sessionStorage.setItem("buManualPrevented", String(manualEv.defaultPrevented));
       }
     }
+    const unloadDiag = {};
+    if (mode === "unloadbypass") {
+      unloadDiag.fired = 0;
+      window.addEventListener("beforeunload", (e) => {
+        unloadDiag.fired += 1;
+        e.preventDefault();
+        e.returnValue = "";
+      });
+      const ev1 = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(ev1);
+      unloadDiag.manualPrevented = ev1.defaultPrevented;
+      unloadDiag.hasHelper = typeof window.__collabGuardAllowUnload === "function";
+      if (unloadDiag.hasHelper) {
+        window.__collabGuardAllowUnload(500);
+        const ev2 = new Event("beforeunload", { cancelable: true });
+        window.dispatchEvent(ev2);
+        unloadDiag.bypassAllowed = !ev2.defaultPrevented;
+        setTimeout(() => {
+          const ev3 = new Event("beforeunload", { cancelable: true });
+          window.dispatchEvent(ev3);
+          unloadDiag.restoredAfterExpiry = ev3.defaultPrevented;
+        }, 800);
+      }
+    }
     const expect = {
       ok: () => [[backfills().length === 0, "不補讀"]],
       stale: () => [
@@ -302,6 +327,13 @@
         [loads === 2, "重整剛好一次"],
         [sessionStorage.getItem("buManualPrevented") === "true", "手動觸發 beforeunload 仍維持原本防誤關保護"],
         [Number(sessionStorage.getItem("buFired") || 0) === 1, `守門員主動重整時放行不觸發 beforeunload（實際觸發 ${sessionStorage.getItem("buFired")} 次）`],
+      ],
+      unloadbypass: () => [
+        [unloadDiag.hasHelper === true, "提供 window.__collabGuardAllowUnload 供 App 切房放行 beforeunload"],
+        [unloadDiag.manualPrevented === true, "手動觸發 beforeunload 仍維持原本防誤關保護"],
+        [unloadDiag.bypassAllowed === true, "呼叫 __collabGuardAllowUnload 後放行 beforeunload 不跳原生彈窗"],
+        [unloadDiag.restoredAfterExpiry === true, "放行時間結束後自動恢復 beforeunload 保護"],
+        [unloadDiag.fired === 2, `只在手動與逾時恢復後觸發共 2 次（實際 ${unloadDiag.fired} 次）`],
       ],
       tabreturn: () => [
         [backfills().length >= 1, `背景切回前景後主動補讀一次（實際 ${backfills().length} 次、events=${events().join("/") || "無"}）`],

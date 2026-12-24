@@ -66,6 +66,8 @@
     prelistAttemptFor: "",
     collabRoomSaving: false,
     collabRoomChangedAt: 0,
+    collabRoomGen: 0,
+    collabRoomSwitch: null,
     cutObserveActive: false,
     cutObserveCollabOpened: false,
     observeCompareError: "",

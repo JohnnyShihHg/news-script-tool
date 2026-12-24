@@ -1,8 +1,8 @@
 //! 協作視窗生命週期、房間 URL、IPC / Hash 通道與健康診斷。
 
 use crate::collab_scripts::{
-    COLLAB_ACTIVITY_SCRIPT, COLLAB_CLEAR_CACHE_SCRIPT, COLLAB_GUARD_CONFIG_SCRIPT,
-    COLLAB_GUARD_SCRIPT, COLLAB_IDLE_SCRIPT, SCRAPE_SCRIPT,
+    build_room_switch_prepare_script, COLLAB_ACTIVITY_SCRIPT, COLLAB_CLEAR_CACHE_SCRIPT,
+    COLLAB_GUARD_CONFIG_SCRIPT, COLLAB_GUARD_SCRIPT, COLLAB_IDLE_SCRIPT, SCRAPE_SCRIPT,
 };
 use crate::storage::{log_decision, state_file};
 use crate::{lock_or_recover, require_main_window, AppState, PendingScrape};
@@ -262,10 +262,11 @@ pub(crate) async fn collab_turn<'a>(
 }
 
 /// 執行協作視窗腳本並等待 IPC 回覆（呼叫前必須已持有 `collab_turn`）。
-pub(crate) async fn eval_in_collab_locked(
+async fn eval_in_collab_locked_timeout(
     app: &tauri::AppHandle,
     state: &tauri::State<'_, AppState>,
     script: &str,
+    timeout: std::time::Duration,
 ) -> Result<String, String> {
     let collab = app
         .get_webview_window(COLLAB_WINDOW_LABEL)
@@ -279,7 +280,7 @@ pub(crate) async fn eval_in_collab_locked(
         .eval(format!("window.__nstReqId = {id};\n{script}"))
         .map_err(|e| e.to_string())?;
 
-    match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+    match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(Ok(text))) => Ok(text),
         Ok(Ok(Err(e))) => Err(e),
         Ok(Err(_)) => Err("與協作工具溝通時發生內部錯誤（channel closed）。".to_string()),
@@ -288,6 +289,15 @@ pub(crate) async fn eval_in_collab_locked(
             Err(COLLAB_EVAL_TIMEOUT.to_string())
         }
     }
+}
+
+/// 執行協作視窗腳本並等待 IPC 回覆（預設 10 秒逾時；呼叫前必須已持有 `collab_turn`）。
+pub(crate) async fn eval_in_collab_locked(
+    app: &tauri::AppHandle,
+    state: &tauri::State<'_, AppState>,
+    script: &str,
+) -> Result<String, String> {
+    eval_in_collab_locked_timeout(app, state, script, std::time::Duration::from_secs(10)).await
 }
 
 pub(crate) async fn eval_in_collab_and_wait(
@@ -353,33 +363,44 @@ pub async fn open_collab_window(
     let target_url = build_collab_url(&configured_url, &configured_room)?;
     let target_room = collab_url_room(&target_url);
     if let Some(w) = app.get_webview_window(COLLAB_WINDOW_LABEL) {
-        let current_url = w.url().ok();
-        let current_room = current_url.as_ref().map(collab_url_room).unwrap_or_default();
-        let base_changed = current_url
-            .as_ref()
-            .is_none_or(|u| collab_url_origin_path(u) != collab_url_origin_path(&target_url));
-        if base_changed || current_room != target_room {
-            let display = if target_room.is_empty() {
-                DEFAULT_COLLAB_ROOM
-            } else {
-                target_room.as_str()
-            };
-            if base_changed {
-                log_decision(&format!("[協作] 協作視窗切換網址 → {target_url}"));
-            } else {
-                log_decision(&format!("[協作] 協作視窗切換房間 → {display}"));
-            }
-            let persist_js = if target_room.is_empty() {
-                "try { localStorage.removeItem('collabWordRoom'); } catch (e) { console.warn(e); }"
-                    .to_string()
-            } else {
-                format!(
-                    "try {{ localStorage.setItem('collabWordRoom', {}); }} catch (e) {{ console.warn(e); }}",
-                    serde_json::to_string(&target_room).unwrap_or_else(|_| "\"\"".into())
+        let needs_switch = |win: &tauri::WebviewWindow| {
+            let current_url = win.url().ok();
+            let current_room = current_url.as_ref().map(collab_url_room).unwrap_or_default();
+            let base_changed = current_url
+                .as_ref()
+                .is_none_or(|u| collab_url_origin_path(u) != collab_url_origin_path(&target_url));
+            (base_changed, current_room != target_room)
+        };
+        let (base_changed, room_changed) = needs_switch(&w);
+        if base_changed || room_changed {
+            // 僅在真的要切房／換網址時才非同步等待 collab_turn 鎖一次，避免與進行中的寫入／校正互撞，
+            // 且絕不在持鎖內再呼叫會重取 collab_turn 的函式。
+            let _turn = collab_turn(&state).await?;
+            let (base_changed, room_changed) = needs_switch(&w);
+            if base_changed || room_changed {
+                let display = if target_room.is_empty() {
+                    DEFAULT_COLLAB_ROOM
+                } else {
+                    target_room.as_str()
+                };
+                if base_changed {
+                    log_decision(&format!("[協作] 協作視窗切換網址 → {target_url}"));
+                } else {
+                    log_decision(&format!("[協作] 協作視窗切換房間 → {display}"));
+                }
+                let prepare_js = build_room_switch_prepare_script(&target_room);
+                if let Err(e) = eval_in_collab_locked_timeout(
+                    &app,
+                    &state,
+                    &prepare_js,
+                    std::time::Duration::from_secs(2),
                 )
-            };
-            let _ = w.eval(&persist_js);
-            w.navigate(target_url).map_err(|e| e.to_string())?;
+                .await
+                {
+                    log_decision(&format!("[協作] 切房前放行腳本未於 2 秒內回應，仍繼續切換：{e}"));
+                }
+                w.navigate(target_url).map_err(|e| e.to_string())?;
+            }
         }
         w.show().map_err(|e| e.to_string())?;
         w.set_focus().map_err(|e| e.to_string())?;

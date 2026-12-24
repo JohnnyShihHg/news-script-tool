@@ -883,11 +883,14 @@ ${sec("misc", "提醒、外觀與維護", `
     el("importConfigTemplateBtn").addEventListener("click", async () => {
       const out = el("configTemplateStatus");
       try {
+        const prevCollabUrl = L.normalizeCollabUrl(S.inewsCfg.collab_url);
+        const prevCollabRoom = L.effectiveCollabRoom(S.inewsCfg.collab_room);
         const merged = await invoke("import_config_template");
         if (!merged) return;
         config.ui.theme = merged.ui.theme;
         applyAppConfig(merged);
         App.updateKeywordButton();
+        await App.syncCollabWindowIfChanged(prevCollabUrl, prevCollabRoom, "匯入設定範本");
         await App.syncInewsRefreshLoop("已匯入設定範本");
         await reopenSettings();
         const after = el("configTemplateStatus");
@@ -904,9 +907,12 @@ ${sec("misc", "提醒、外觀與維護", `
     el("resetConfigBtn").addEventListener("click", async () => {
       const status = el("settingsStatus");
       try {
+        const prevCollabUrl = L.normalizeCollabUrl(S.inewsCfg.collab_url);
+        const prevCollabRoom = L.effectiveCollabRoom(S.inewsCfg.collab_room);
         const reset = await invoke("reset_config");
         config.ui.theme = reset.ui.theme;
         applyAppConfig(reset);
+        await App.syncCollabWindowIfChanged(prevCollabUrl, prevCollabRoom, "還原預設設定");
         await App.syncInewsRefreshLoop("設定已還原預設");
         App.updateKeywordButton();
         await reopenSettings();
@@ -919,26 +925,15 @@ ${sec("misc", "提醒、外觀與維護", `
     el("saveConfigBtn").addEventListener("click", async () => {
       const status = el("settingsStatus");
       try {
+        const prevCollabUrl = L.normalizeCollabUrl(S.inewsCfg.collab_url);
+        const prevCollabRoom = L.effectiveCollabRoom(S.inewsCfg.collab_room);
         const updated = readConfigFromForm(config);
         await invoke("save_config", { config: updated });
         config.ui.theme = updated.ui.theme;
         const newFolder = updated.import?.default_folder ?? "";
-        const prevCollabUrl = String(S.inewsCfg.collab_url).trim();
-        const prevCollabRoom = L.normalizeCollabRoom(S.inewsCfg.collab_room);
         applyAppConfig(updated);
         App.updateKeywordButton();
-        const nextCollabUrl = String(S.inewsCfg.collab_url).trim();
-        const nextCollabRoom = L.normalizeCollabRoom(S.inewsCfg.collab_room);
-        if (nextCollabUrl !== prevCollabUrl || nextCollabRoom !== prevCollabRoom) {
-          S.collabRoomChangedAt = Date.now();
-          if (nextCollabUrl !== prevCollabUrl) {
-            logDecision(`[協作] 設定變更協作網址 → ${nextCollabUrl || "預設網址"}`);
-          }
-          if (nextCollabRoom !== prevCollabRoom) {
-            logDecision(`[協作] 設定變更協作房間 → ${nextCollabRoom || L.DEFAULT_COLLAB_ROOM}`);
-          }
-          await App.openCollab();
-        }
+        await App.syncCollabWindowIfChanged(prevCollabUrl, prevCollabRoom, "設定");
         await App.syncInewsRefreshLoop("設定已更新");
         if (!S.currentFolder && newFolder) await App.importFolder(newFolder);
         else if (newFolder !== S.currentFolder) App.setCurrentFolder(newFolder);

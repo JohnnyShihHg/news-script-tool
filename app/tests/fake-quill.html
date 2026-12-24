@@ -12,6 +12,7 @@
 
      用法：check.ps1 會用 Edge headless 開這一頁；手動的話先 cargo test，再用 http 或直接開檔。 -->
 <pre id="out">running…</pre>
+<div id="extraDom"></div>
 <div id="editor"></div>
 <script src="generated/collab-cases.js"></script>
 <script>
@@ -23,8 +24,9 @@
   }
 
   class FakeQuill {
-    constructor(doc, headers) {
+    constructor(doc, headers, inheritHeader = false) {
       this.text = doc + "\n"; // Quill 的文件永遠以換行結尾
+      this.inheritHeader = !!inheritHeader;
       this.headers = this.lineTexts().map((t) => headers.includes(t));
       this.sources = [];
     }
@@ -38,13 +40,18 @@
     lineOf(index) { return this.text.slice(0, index).split("\n").length - 1; }
     line(n) { const len = this.lineTexts()[n].length + 1; return { n, length: () => len }; }
     getLength() { return this.text.length; }
-    getText(index = 0, length = this.text.length - index) { return this.text.substr(index, length); }
+    getText(index = 0, length = this.text.length - index) { return this.text.substr(index, length).replaceAll("\uFFFC", ""); }
+    getFormat(index = 0) {
+      const i = typeof index === "object" ? index.index : index;
+      return this.headers[this.lineOf(i)] ? { header: 1 } : {};
+    }
     insertText(index, str, source) {
       this.sources.push(source);
       const at = this.lineOf(index);
       this.text = this.text.slice(0, index) + str + this.text.slice(index);
       const added = (str.match(/\n/g) || []).length;
-      this.headers.splice(at + 1, 0, ...Array(added).fill(false));
+      const fill = this.inheritHeader ? this.headers[at] : false;
+      this.headers.splice(at + 1, 0, ...Array(added).fill(fill));
     }
     getLines(index, length) {
       const lines = this.lineTexts().map((_, n) => this.line(n));
@@ -82,7 +89,9 @@
 
   function runCase(c) {
     const container = document.getElementById("editor");
-    const q = new FakeQuill(c.doc, c.headers || []);
+    const extraDom = document.getElementById("extraDom");
+    extraDom.innerHTML = c.html || "";
+    const q = new FakeQuill(c.doc, c.headers || [], !!c.inheritHeader);
     const replies = [];
     let pagehide = 0;
     const onPagehide = () => pagehide++;
@@ -104,6 +113,7 @@
       (0, eval)(c.script);
     } finally {
       window.removeEventListener("pagehide", onPagehide);
+      extraDom.innerHTML = "";
     }
 
     const problems = [];
@@ -117,7 +127,7 @@
     if (r && !same(r.args.text, c.expectReply)) problems.push(`回覆不同\n  實際：${JSON.stringify(r.args.text)}\n  預期：${JSON.stringify(c.expectReply)}`);
     if (pagehide !== c.expectPagehide) problems.push(`pagehide 補送 ${pagehide} 次（預期 ${c.expectPagehide}）`);
     if (q.sources.some((s) => s !== "user")) problems.push(`有改動不是 source "user"（Yjs 不會同步）：${JSON.stringify(q.sources)}`);
-    if (!c.noQuill && !(window.__collabGuardIgnoreDomUntil >= before)) problems.push("沒有先告訴守門員接下來的畫面變動是 App 寫的（__collabGuardIgnoreDomUntil）");
+    if (!c.noQuill && !c.isScrape && !(window.__collabGuardIgnoreDomUntil >= before)) problems.push("沒有先告訴守門員接下來的畫面變動是 App 寫的（__collabGuardIgnoreDomUntil）");
     return problems;
   }
 

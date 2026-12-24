@@ -327,6 +327,7 @@ if ($node) {
 
   Step "JS 純邏輯測試（node --test）"
   Check-NodeTest "logic.test.js" "app\tests\logic.test.js"
+  Check-NodeTest "room-switch.test.js" "app\tests\room-switch.test.js"
   Check-NodeTest "lookup.test.js（collab-marker）" "tools\collab-marker\tests\lookup.test.js"
 
   Step "logic.js 測試涵蓋率（只報數字，不擋）"
@@ -392,7 +393,7 @@ if (-not $browser) {
   $guardConcurrency = if ($env:GITHUB_ACTIONS -eq "true") { 2 } else { [Math]::Min(4, [Math]::Max(1, [int]([Environment]::ProcessorCount / 2))) }
 
   Step "守門員 fake-stale.html 每個 mode"
-  $staleModes = @("ok", "stale", "gap", "gapok", "hard", "typing", "hidden", "echo", "cold", "coldhidden", "toolwrite", "coldhang", "nochange", "bigpush", "snapshotgap", "snapshotok", "reloadbypass", "tabreturn", "stalenopush", "alertguard", "alerttyping")
+  $staleModes = @("ok", "stale", "gap", "gapok", "hard", "typing", "hidden", "echo", "cold", "coldhidden", "toolwrite", "coldhang", "nochange", "bigpush", "snapshotgap", "snapshotok", "reloadbypass", "unloadbypass", "tabreturn", "stalenopush", "alertguard", "alerttyping")
   $staleSpecs = @($staleModes | ForEach-Object { @{ RelPath = "tools\collab-guard\tests\fake-stale.html"; Query = "?mode=$_"; BudgetMs = 40000 } })
   $staleDoms = Open-PagesBatch $staleSpecs $guardConcurrency
   for ($i = 0; $i -lt $staleModes.Count; $i++) {
@@ -420,10 +421,11 @@ if (-not $browser) {
                   "fake-pending.html?mode=pending", "fake-pending.html?mode=connecting", "fake-pending.html?mode=ignoredom",
                   "fake-pending.html?mode=typing", "fake-pending.html?mode=brief",
                   "fake-autotxt.html?mode=on", "fake-autotxt.html?mode=off", "fake-autotxt.html?mode=nofolder", "fake-autotxt.html?mode=fake",
-                  "fake-room.html?mode=drawer", "fake-room.html?mode=layout", "fake-room.html?mode=migrate", "fake-room.html?mode=stay", "fake-room.html?mode=nonempty")
+                  "fake-room.html?mode=drawer", "fake-room.html?mode=layout", "fake-room.html?mode=migrate", "fake-room.html?mode=stay", "fake-room.html?mode=nonempty", "fake-room.html?mode=moveloop", "fake-room.html?mode=moveloop11m", "fake-room.html?mode=moveloopclear", "fake-room.html?mode=movewaitcold")
   $otherSpecs = @($otherPages | ForEach-Object {
     $file, $query = $_.Split("?", 2)
-    @{ RelPath = "tools\collab-guard\tests\$file"; Query = "?$query"; BudgetMs = 40000 }
+    $budget = if ($query -eq "mode=moveloop11m") { 720000 } else { 40000 }
+    @{ RelPath = "tools\collab-guard\tests\$file"; Query = "?$query"; BudgetMs = $budget }
   })
   $otherDoms = Open-PagesBatch $otherSpecs $guardConcurrency
   for ($i = 0; $i -lt $otherPages.Count; $i++) {

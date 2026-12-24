@@ -82,7 +82,7 @@ pub(crate) const SCRAPE_SCRIPT: &str = r#"
     var nodes = document.querySelectorAll('span, div, small, p');
     for (var i = 0; i < nodes.length; i++) {
       var n = nodes[i];
-      if (n.children.length || (n.closest && n.closest('.ql-editor'))) continue;
+      if (n.children.length || (n.closest && n.closest('.ql-editor, .outline-list'))) continue;
       var t = (n.textContent || '').trim();
       for (var j = 0; j < notReady.length; j++) {
         if (t.indexOf(notReady[j]) === 0) {
@@ -165,21 +165,43 @@ pub(crate) fn build_append_script(text: &str) -> String {
         var insertIndex = Math.max(0, q.getLength() - 1);
         var existingText = q.getText(0, insertIndex);
         var separator = existingText.trim() ? '\n\n' : '';
+        var prevHeader = (separator && typeof q.getFormat === 'function')
+          ? ((q.getFormat(insertIndex) || {{}}).header || null)
+          : null;
         var textToInsert = separator + importedText;
         q.insertText(insertIndex, textToInsert, 'user');
 
         // 對齊協作頁「自動標題」規則，將時間行與分隔線設為 h1 以出現在側欄大綱。
+        // 末尾若是標題行，Quill 插入換行可能讓空白分隔行與新內文繼承標題格式；
+        // 先核對原末尾標題未遺失，再只清除實際繼承到 header 的新行。
         var timecodePattern = /\d{{1,3}}\s*[:：]\s*[0-5]\d\s*[:：]\s*[0-5]\d/;
         var separatorPattern = /(?:[=＝]\s*){{3,}}/;
         var headingCount = 0;
         try {{
+          var hasHeaderAt = function (pos) {{
+            if (typeof q.getFormat !== 'function') return true;
+            var fmt = q.getFormat(pos);
+            return !!(fmt && fmt.header);
+          }};
+          if (prevHeader && typeof q.getFormat === 'function') {{
+            var afterPrev = q.getFormat(insertIndex);
+            if (!afterPrev || afterPrev.header !== prevHeader) {{
+              q.formatLine(insertIndex, 1, 'header', prevHeader, 'user');
+            }}
+          }}
+          if (separator && hasHeaderAt(insertIndex + 1)) {{
+            q.formatLine(insertIndex + 1, 1, 'header', false, 'user');
+          }}
           var lines = q.getLines(insertIndex + separator.length, importedText.length);
           lines.forEach(function (line) {{
             var lineStart = q.getIndex(line);
             var lineText = q.getText(lineStart, line.length()).replace(/\n$/, '');
-            if (!timecodePattern.test(lineText) && !separatorPattern.test(lineText)) return;
-            q.formatLine(lineStart, Math.max(1, lineText.length), 'header', 1, 'user');
-            headingCount += 1;
+            if (timecodePattern.test(lineText) || separatorPattern.test(lineText)) {{
+              q.formatLine(lineStart, Math.max(1, lineText.length), 'header', 1, 'user');
+              headingCount += 1;
+            }} else if (hasHeaderAt(lineStart)) {{
+              q.formatLine(lineStart, Math.max(1, lineText.length), 'header', false, 'user');
+            }}
           }});
         }} catch (fmtErr) {{
           console.error('[news-script-tool] heading formatting failed', fmtErr);
@@ -194,6 +216,41 @@ pub(crate) fn build_append_script(text: &str) -> String {
     }})();
     "#,
         prelude = COLLAB_EDIT_PRELUDE
+    )
+}
+
+/// 切換協作視窗房間／網址前的準備腳本：
+/// 放行守門員的 `beforeunload` 攔截（避免原生「要離開網站嗎？」彈窗卡住 `navigate`），
+/// 同步更新 `localStorage.collabWordRoom`，並立即回報完成。
+pub(crate) fn build_room_switch_prepare_script(target_room: &str) -> String {
+    let persist_stmt = if target_room.is_empty() {
+        "localStorage.removeItem('collabWordRoom');".to_string()
+    } else {
+        format!(
+            "localStorage.setItem('collabWordRoom', {});",
+            serde_json::to_string(target_room).unwrap_or_else(|_| "\"\"".into())
+        )
+    };
+    format!(
+        r#"
+(function () {{
+  try {{
+    if (typeof window.__collabGuardAllowUnload === 'function') window.__collabGuardAllowUnload(10000);
+    window.onbeforeunload = null;
+  }} catch (e) {{
+    console.warn('[news-script-tool] allow unload failed', e);
+  }}
+  try {{
+    {persist_stmt}
+  }} catch (e) {{
+    console.warn('[news-script-tool] persist collabWordRoom failed', e);
+  }}
+  if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {{
+    window.__TAURI__.core.invoke('receive_scraped_text', {{ text: {{ Ok: 'ok' }}, id: window.__nstReqId }})
+      .catch(function (e) {{ console.warn('[news-script-tool] room switch ack failed', e); }});
+  }}
+}})();
+"#
     )
 }
 
@@ -214,15 +271,20 @@ pub(crate) fn build_correct_script(fixes: &[news_script_core::doc_match::TimeCor
             var line = q.getLines()[f.line];
             if (!line) return {{ ok: false, reason: '文件沒有第 ' + (f.line + 1) + ' 行了' }};
             var start = q.getIndex(line);
-            var text = q.getText(start, Math.max(0, line.length() - 1));
+            var lineLen = Math.max(0, line.length() - 1);
+            var text = q.getText(start, lineLen);
             if (text !== f.line_text) return {{ ok: false, reason: '該行內容已變動：' + text }};
             if (text.substr(f.offset, f.old_time.length) !== f.old_time) return {{ ok: false, reason: '舊時間不在原位' }};
+            if (q.getText(start, f.offset) !== text.slice(0, f.offset)) return {{ ok: false, reason: '時間前方含非文字元素，無法精準定位' }};
             var at = start + f.offset;
+            if (q.getText(at, f.old_time.length) !== f.old_time) return {{ ok: false, reason: '實際位置文字與舊時間不符' }};
             var ops = q.getContents(at, f.old_time.length).ops;
             var attrs = (ops[0] && ops[0].attributes) || {{}};
             q.updateContents(new Delta().retain(at).delete(f.old_time.length).insert(f.new_time, attrs), 'user');
             var expected = text.slice(0, f.offset) + f.new_time + text.slice(f.offset + f.old_time.length);
-            if (q.getText(start, expected.length) !== expected) return {{ ok: false, reason: '改完後內容跟預期不同' }};
+            var updatedLine = q.getLines()[f.line];
+            var afterLen = updatedLine ? Math.max(0, updatedLine.length() - 1) : expected.length;
+            if (q.getText(start, afterLen) !== expected) return {{ ok: false, reason: '改完後內容跟預期不同' }};
             return {{ ok: true }};
           }} catch (e) {{
             return {{ ok: false, reason: String(e) }};

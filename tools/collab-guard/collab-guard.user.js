@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.1.3
+// @version      2.1.4
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -33,6 +33,20 @@
   // 時保留原保護；只有守門員自己執行 safeReload() 或 goToRoom() 切換房間時才暫時放行，
   // 避免無人看守的 App 協作視窗被「要重新載入網站嗎？」原生彈窗卡死、導致自動刷新逾時停止。
   let allowProgrammaticUnload = false;
+  let allowProgrammaticUnloadUntil = 0;
+  function isProgrammaticUnloadAllowed() {
+    return allowProgrammaticUnload || Date.now() < allowProgrammaticUnloadUntil;
+  }
+  function allowNextUnload(ms = 5000) {
+    const duration = Number(ms) > 0 ? Number(ms) : 5000;
+    allowProgrammaticUnloadUntil = Math.max(allowProgrammaticUnloadUntil, Date.now() + duration);
+    try {
+      window.onbeforeunload = null;
+    } catch (e) {
+      /* 忽略部分環境對 onbeforeunload 的限制 */
+    }
+  }
+  window.__collabGuardAllowUnload = allowNextUnload;
   const originalAddEventListener = window.addEventListener;
   const originalRemoveEventListener = window.removeEventListener;
   const beforeUnloadWrappers = new WeakMap();
@@ -44,7 +58,7 @@
       let wrapped = beforeUnloadWrappers.get(listener);
       if (!wrapped) {
         wrapped = function (event) {
-          if (allowProgrammaticUnload) return undefined;
+          if (isProgrammaticUnloadAllowed()) return undefined;
           if (typeof listener === "function") return listener.call(this, event);
           return listener.handleEvent(event);
         };
@@ -140,6 +154,10 @@
   const BOUNCE_NOTIFY_KEY = "collabGuardBounceNotify";
   const STAY_ROOM_KEY = "collabGuardStayRoom";
   const LAST_MIGRATION_KEY = "collabGuardLastMigration";
+  const ROOM_MOVE_TRAIL_KEY = "collabGuardRoomMoveTrail";
+  const ROOM_MOVE_HALT_KEY = "collabGuardRoomMoveHalt";
+  const ROOM_MOVE_LOOP_WINDOW_MS = 5 * 60_000;
+  const ROOM_MOVE_MAX_HOPS = 5;
 
   function normalizeRoomName(value) {
     return String(value || "")
@@ -184,7 +202,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.1.3", room: currentRoom, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "2.1.4", room: currentRoom, allowUnload: allowNextUnload, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -2185,6 +2203,7 @@
     const base = stripMovedTag(titleEl.value);
     applyTitleInDoc(document, window, base);
     setStayRoom("");
+    clearRoomMoveLoopState();
     logStaleEvent("已解除此房間的搬家跳轉通知", { room: currentRoom });
     showRoomBanner("ok", `已解除「${currentRoom}」的搬家跳轉通知。`, [
       { label: "關閉", onClick: hideRoomBanner },
@@ -2272,6 +2291,7 @@
       alert("暫存搬家內容失敗（可能超出瀏覽器暫存空間），請改用手動複製貼上。");
       return;
     }
+    clearRoomMoveLoopState();
     goToRoom(targetRoom, { persist: true });
   }
 
@@ -2376,11 +2396,86 @@
     }
   }
 
+  function readRoomMoveHalt() {
+    const raw = readSessionJson(ROOM_MOVE_HALT_KEY);
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.visited)) return null;
+    return raw;
+  }
+
+  function writeRoomMoveHalt(info) {
+    writeSessionJson(ROOM_MOVE_HALT_KEY, info);
+  }
+
+  function readRoomMoveTrail(now = Date.now()) {
+    const raw = readSessionJson(ROOM_MOVE_TRAIL_KEY);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (e) =>
+        e &&
+        typeof e.from === "string" &&
+        typeof e.to === "string" &&
+        Number.isFinite(e.at) &&
+        now - e.at >= 0 &&
+        now - e.at < ROOM_MOVE_LOOP_WINDOW_MS,
+    );
+  }
+
+  function clearRoomMoveLoopState() {
+    writeSessionJson(ROOM_MOVE_TRAIL_KEY, null);
+    writeSessionJson(ROOM_MOVE_HALT_KEY, null);
+  }
+
+  function detectRoomMoveLoop(fromRoom, toRoom, now = Date.now()) {
+    // 已判定循環的停住狀態不過期（重整頁面也維持停住），只有標記改指向未去過的房間、
+    // 冷補完後標記消失、或使用者手動前往才會解除。
+    const halt = readRoomMoveHalt();
+    if (halt) {
+      if (halt.visited.includes(fromRoom) && halt.visited.includes(toRoom)) {
+        return {
+          reason: halt.reason || "cycle",
+          visited: halt.visited,
+          chain: halt.chain || `${fromRoom}→${toRoom}`,
+          persisted: true,
+        };
+      }
+      clearRoomMoveLoopState();
+    }
+    const trail = readRoomMoveTrail(now);
+    const visited = new Set([fromRoom]);
+    for (const e of trail) {
+      visited.add(e.from);
+      visited.add(e.to);
+    }
+    const isCycle = visited.has(toRoom);
+    const tooManyHops = trail.length >= ROOM_MOVE_MAX_HOPS;
+    if (!isCycle && !tooManyHops) return null;
+    const reason = isCycle ? "cycle" : "max_hops";
+    const chain = [...trail.map((e) => e.from), fromRoom, toRoom].join("→");
+    const visitedList = [...visited];
+    writeRoomMoveHalt({ room: fromRoom, target: toRoom, visited: visitedList, reason, chain, at: now });
+    return { reason, visited: visitedList, trail, chain };
+  }
+
+  function recordRoomMoveHop(fromRoom, toRoom, now = Date.now()) {
+    const trail = readRoomMoveTrail(now);
+    trail.push({ from: fromRoom, to: toRoom, at: now });
+    writeSessionJson(ROOM_MOVE_TRAIL_KEY, trail.slice(-ROOM_MOVE_MAX_HOPS));
+  }
+
+  function followRoomMove(target) {
+    recordRoomMoveHop(currentRoom, target);
+    goToRoom(target, { replace: true, persist: true });
+  }
+
   function watchRoomMovedBanner() {
     if (!CONFIG.enableRoomTools) return;
     if (readSessionJson(BOUNCE_NOTIFY_KEY)) return;
     const target = readMovedTargetFromPage();
     if (!target || target === currentRoom) {
+      // 標記消失須等開頁補讀完成才解除循環停住，避免重整剛載入尚未拿到標題就誤解除。
+      if ((!CONFIG.coldBackfill || publicState.coldBackfillDone) && readRoomMoveHalt()) {
+        clearRoomMoveLoopState();
+      }
       if (moveState.target) {
         clearMoveCountdown();
         moveState.target = "";
@@ -2395,9 +2490,52 @@
         moveState.target = target;
         moveState.renderedMode = `stay:${target}`;
         showRoomBanner("stay", `目前停留在舊房間「${currentRoom}」（已搬家至「${target}」）`, [
-          { label: `前往新房「${target}」`, primary: true, onClick: () => goToRoom(target, { replace: true, persist: true }) },
+          {
+            label: `前往新房「${target}」`,
+            primary: true,
+            onClick: () => {
+              clearRoomMoveLoopState();
+              goToRoom(target, { replace: true, persist: true });
+            },
+          },
           { label: "解除搬家通知", onClick: clearMoveNoticeInCurrentRoom },
         ]);
+      }
+      return;
+    }
+
+    // 2.1.4：開頁補讀尚未完成時，頁面標題可能是本機舊快取的過期 [MOVED:...] 標記，
+    // 等 coldBackfillDone 確認拿到最新狀態後再決定是否跟隨搬家。
+    if (CONFIG.coldBackfill && !publicState.coldBackfillDone) return;
+
+    // 2.1.4：用 sessionStorage 追蹤近期自動跟隨路徑，擋下 A↔B 或 A→B→C→A 循環與過多連續跳轉；
+    // 判定循環後持久化停住（不因時間過期恢復），正常搬家（A→B、A→B→C）不受影響。
+    const loopInfo = detectRoomMoveLoop(currentRoom, target);
+    if (loopInfo) {
+      clearMoveCountdown();
+      if (moveState.renderedMode !== `loop:${target}`) {
+        moveState.target = target;
+        moveState.renderedMode = `loop:${target}`;
+        logStaleEvent("偵測到房間搬家循環，停止自動跳轉", {
+          fromRoom: currentRoom,
+          toRoom: target,
+          reason: loopInfo.reason,
+          chain: loopInfo.chain,
+        });
+        showRoomBanner(
+          "warn",
+          `偵測到房間互相搬家循環（${loopInfo.chain}），已停止自動跳轉並停留在「${currentRoom}」`,
+          [
+            {
+              label: `手動前往「${target}」`,
+              onClick: () => {
+                clearRoomMoveLoopState();
+                goToRoom(target, { replace: true, persist: true });
+              },
+            },
+            { label: "解除搬家通知", onClick: clearMoveNoticeInCurrentRoom },
+          ],
+        );
       }
       return;
     }
@@ -2411,7 +2549,7 @@
     if (CONFIG.autoFollowRoomMove) {
       if (!busy) {
         logStaleEvent("App 協作視窗自動跟隨房間搬家", { fromRoom: currentRoom, toRoom: target });
-        goToRoom(target, { replace: true, persist: true });
+        followRoomMove(target);
       }
       return;
     }
@@ -2435,6 +2573,7 @@
             primary: true,
             onClick: () => {
               clearMoveCountdown();
+              clearRoomMoveLoopState();
               goToRoom(target, { replace: true, persist: true });
             },
           },
@@ -2466,7 +2605,11 @@
         moveState.countdown -= 1;
         if (moveState.countdown <= 0) {
           clearMoveCountdown();
-          goToRoom(target, { replace: true, persist: true });
+          if (detectRoomMoveLoop(currentRoom, target)) {
+            watchRoomMovedBanner();
+            return;
+          }
+          followRoomMove(target);
           return;
         }
         renderCountdown();
@@ -2597,7 +2740,10 @@
           backBtn.type = "button";
           backBtn.className = "cg-btn";
           backBtn.textContent = `回舊房查看（${lastMig.fromRoom}）`;
-          backBtn.addEventListener("click", () => goToRoom(lastMig.fromRoom, { stay: true, persist: false }));
+          backBtn.addEventListener("click", () => {
+            clearRoomMoveLoopState();
+            goToRoom(lastMig.fromRoom, { stay: true, persist: false });
+          });
           copyRow.appendChild(backBtn);
         }
 

@@ -166,13 +166,84 @@
     return base;
   }
 
+  function normalizeCollabUrl(raw) {
+    return String(raw ?? "").trim();
+  }
+
+  function effectiveCollabRoom(raw) {
+    return normalizeCollabRoom(raw) || DEFAULT_COLLAB_ROOM;
+  }
+
+  function beginCollabRoomSwitch(prevState, fromRoom, toRoom, { openFailed = false, lastError = "" } = {}) {
+    const fromEff = effectiveCollabRoom(fromRoom);
+    const toEff = effectiveCollabRoom(toRoom);
+    const ignored = new Set(prevState?.ignored ?? []);
+    if (fromEff !== toEff) ignored.add(fromEff);
+    ignored.delete(toEff);
+    return {
+      awaiting: toEff,
+      ignored: [...ignored],
+      openFailed: Boolean(openFailed),
+      lastError: openFailed ? String(lastError ?? "").trim() : "",
+    };
+  }
+
+  function markCollabRoomSwitchResult(switchState, openedOk, error = "") {
+    if (!switchState) return null;
+    return {
+      ...switchState,
+      openFailed: !openedOk,
+      lastError: openedOk ? "" : String(error ?? "").trim(),
+    };
+  }
+
+  function isCollabRoomSwitchBlocked(switchState) {
+    return Boolean(switchState && switchState.openFailed);
+  }
+
+  function collabRoomSwitchBlockedMessage(switchState) {
+    if (!isCollabRoomSwitchBlocked(switchState)) return "";
+    const reason = switchState.lastError ? `（${switchState.lastError}）` : "";
+    return `協作視窗尚未切換到新房間「${switchState.awaiting}」${reason}，已暫停比對、寫入與時間校正（避免寫進舊房間）；自動刷新每輪會自動重試換房，也可按「開啟協作工具」手動重試。`;
+  }
+
   function syncObservedCollabRoom(configuredRoom, observedRoom) {
     const obs = normalizeCollabRoom(observedRoom);
     if (!obs) return null;
-    const cfgNorm = normalizeCollabRoom(configuredRoom);
-    const cfgEffective = cfgNorm || DEFAULT_COLLAB_ROOM;
+    const cfgEffective = effectiveCollabRoom(configuredRoom);
     if (obs === cfgEffective) return null;
     return obs === DEFAULT_COLLAB_ROOM ? "" : obs;
+  }
+
+  /**
+   * 決定協作視窗回報的房間名是否應寫回設定：
+   * - App 主動切房（匯入範本／還原預設／改設定／快速切換）後，在視窗真正抵達新房間前，
+   *   一律忽略舊房間回報（不依賴固定秒數窗）；若切房當下視窗正忙而失敗（openFailed），
+   *   在視窗到達目標房或切房成功前忽略任何非目標房回報，避免舊視窗把設定改回去。
+   * - 一旦視窗回報抵達目標房即解除等待，之後新房間自行跟隨搬家仍照常同步。
+   */
+  function resolveObservedCollabRoom(configuredRoom, observedRoom, switchState) {
+    const obs = normalizeCollabRoom(observedRoom);
+    if (!obs) return { syncTo: null, nextState: switchState ?? null };
+    if (switchState) {
+      if (obs === switchState.awaiting) {
+        return { syncTo: null, nextState: null };
+      }
+      if (switchState.openFailed) {
+        return { syncTo: null, nextState: switchState };
+      }
+      if ((switchState.ignored ?? []).includes(obs)) {
+        return { syncTo: null, nextState: switchState };
+      }
+      return {
+        syncTo: syncObservedCollabRoom(configuredRoom, obs),
+        nextState: null,
+      };
+    }
+    return {
+      syncTo: syncObservedCollabRoom(configuredRoom, obs),
+      nextState: null,
+    };
   }
 
   return {
@@ -186,8 +257,15 @@
     anyBackdropShown,
     DEFAULT_COLLAB_ROOM,
     normalizeCollabRoom,
+    normalizeCollabUrl,
+    effectiveCollabRoom,
     collabRoomLabel,
     suggestCollabRoom,
+    beginCollabRoomSwitch,
+    markCollabRoomSwitchResult,
+    isCollabRoomSwitchBlocked,
+    collabRoomSwitchBlockedMessage,
     syncObservedCollabRoom,
+    resolveObservedCollabRoom,
   };
 });

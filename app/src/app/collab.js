@@ -30,11 +30,20 @@
     }
   }
 
-  async function persistCollabRoom(nextVal, logLine) {
+  function renderCollabRoomSwitchAlert() {
+    if (L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+      setBanner("collabRoomSwitchAlert", `⚠ ${L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch)}`, "error");
+    } else {
+      setBanner("collabRoomSwitchAlert", "");
+    }
+  }
+
+  async function persistCollabRoom(nextVal, logLine, { expectedGen } = {}) {
     if (S.collabRoomSaving) return false;
     S.collabRoomSaving = true;
     try {
       const cfg = await invoke("get_config");
+      if (expectedGen !== undefined && S.collabRoomGen !== expectedGen) return false;
       cfg.inews.collab_room = nextVal;
       await invoke("save_config", { config: cfg });
       applyInewsConfig(cfg);
@@ -45,17 +54,107 @@
     }
   }
 
+  async function syncCollabWindowIfChanged(prevUrl, prevRoom, sourceLabel) {
+    const nextUrl = L.normalizeCollabUrl(S.inewsCfg.collab_url);
+    const nextRoom = L.effectiveCollabRoom(S.inewsCfg.collab_room);
+    const urlChanged = nextUrl !== L.normalizeCollabUrl(prevUrl);
+    const roomChanged = nextRoom !== L.effectiveCollabRoom(prevRoom);
+    if (!urlChanged && !roomChanged) return false;
+
+    const gen = ++S.collabRoomGen;
+    S.collabRoomChangedAt = Date.now();
+    if (roomChanged) {
+      S.collabRoomSwitch = L.beginCollabRoomSwitch(S.collabRoomSwitch, prevRoom, nextRoom, { openFailed: true });
+      S.collabDocReady = false;
+      S.hasCompared = false;
+    }
+    if (urlChanged) {
+      logDecision(`[協作] ${sourceLabel}變更協作網址 → ${nextUrl || "預設網址"}`);
+    }
+    if (roomChanged) {
+      logDecision(`[協作] ${sourceLabel}變更協作房間 → ${nextRoom}`);
+    }
+    const res = await openCollabDetailed(el("compareStatus"), { manageSwitchState: false });
+    if (S.collabRoomGen === gen && S.collabRoomSwitch) {
+      S.collabRoomSwitch = L.markCollabRoomSwitchResult(S.collabRoomSwitch, res.ok, res.error);
+    }
+    renderCollabRoomSwitchAlert();
+    if (!res.ok && L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+      App.noteOnce("collab-room-switch-blocked", `[協作] ${L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch)}`);
+    } else {
+      App.noteOnce("collab-room-switch-blocked", "");
+    }
+    return true;
+  }
+
+  async function retryPendingCollabRoomSwitch() {
+    if (!L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) return true;
+    const gen = S.collabRoomGen;
+    const target = S.collabRoomSwitch.awaiting;
+    const res = await openCollabDetailed(null, { manageSwitchState: false });
+    if (S.collabRoomGen !== gen) return !L.isCollabRoomSwitchBlocked(S.collabRoomSwitch);
+    if (S.collabRoomSwitch) {
+      S.collabRoomSwitch = L.markCollabRoomSwitchResult(S.collabRoomSwitch, res.ok, res.error);
+    }
+    renderCollabRoomSwitchAlert();
+    if (res.ok) {
+      S.collabDocReady = false;
+      S.hasCompared = false;
+      App.noteOnce("collab-room-switch-blocked", "");
+      logDecision(`[協作] 重試切換協作視窗至「${target}」成功，恢復比對、寫入與時間校正`);
+      return true;
+    }
+    if (L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+      App.noteOnce("collab-room-switch-blocked", `[協作] ${L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch)}`);
+    }
+    return false;
+  }
+
   async function applyCollabRoomChange(rawRoom, openAfter) {
+    const prevRoom = L.effectiveCollabRoom(S.inewsCfg.collab_room);
+    const prevSwitch = S.collabRoomSwitch;
     const norm = L.normalizeCollabRoom(rawRoom);
     const nextVal = norm === L.DEFAULT_COLLAB_ROOM ? "" : norm;
+    const nextRoom = L.effectiveCollabRoom(nextVal);
     const display = nextVal || L.DEFAULT_COLLAB_ROOM;
+    const gen = ++S.collabRoomGen;
+    const rollback = () => {
+      if (S.collabRoomGen === gen) {
+        S.collabRoomSwitch = prevSwitch;
+        renderCollabRoomSwitchAlert();
+      }
+    };
     try {
-      if (!(await persistCollabRoom(nextVal, `[協作] 設定協作工具房間 → ${display}`))) return;
+      if (nextRoom !== prevRoom) {
+        S.collabRoomSwitch = L.beginCollabRoomSwitch(S.collabRoomSwitch, prevRoom, nextRoom, { openFailed: true });
+      }
+      if (!(await persistCollabRoom(nextVal, `[協作] 設定協作工具房間 → ${display}`))) {
+        rollback();
+        return;
+      }
       S.collabRoomChangedAt = Date.now();
+      if (nextRoom !== prevRoom) {
+        S.collabDocReady = false;
+        S.hasCompared = false;
+      }
       el("collabRoomMenu").open = false;
       App.inewsStatus(`已切換協作工具房間為「${L.collabRoomLabel(nextVal)}」（${display}）。`);
-      if (openAfter) await openCollab();
+      if (openAfter) {
+        const res = await openCollabDetailed(el("compareStatus"), { manageSwitchState: false });
+        if (S.collabRoomGen === gen && S.collabRoomSwitch) {
+          S.collabRoomSwitch = L.markCollabRoomSwitchResult(S.collabRoomSwitch, res.ok, res.error);
+        }
+        renderCollabRoomSwitchAlert();
+        if (!res.ok && L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+          App.noteOnce("collab-room-switch-blocked", `[協作] ${L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch)}`);
+        } else {
+          App.noteOnce("collab-room-switch-blocked", "");
+        }
+      } else {
+        renderCollabRoomSwitchAlert();
+      }
     } catch (err) {
+      rollback();
       App.inewsStatus(`⚠ 切換協作房間失敗：${err}`, "error");
     }
   }
@@ -100,14 +199,39 @@
     }
   }
 
-  async function openCollab(status = el("compareStatus")) {
+  async function openCollabDetailed(status = el("compareStatus"), { manageSwitchState = true } = {}) {
+    const wasBlocked = L.isCollabRoomSwitchBlocked(S.collabRoomSwitch);
+    const target = S.collabRoomSwitch?.awaiting ?? "";
     try {
       const created = await invoke("open_collab_window");
       if (created) scheduleCollabHealth(0);
+      if (manageSwitchState && wasBlocked && S.collabRoomSwitch) {
+        S.collabRoomSwitch = L.markCollabRoomSwitchResult(S.collabRoomSwitch, true);
+        S.collabDocReady = false;
+        S.hasCompared = false;
+        renderCollabRoomSwitchAlert();
+        App.noteOnce("collab-room-switch-blocked", "");
+        logDecision(`[協作] 協作視窗已切換至「${target}」，恢復比對、寫入與時間校正`);
+      }
+      return { ok: true, error: "" };
     } catch (err) {
-      status.textContent = `⚠ 開啟協作工具視窗失敗：${err}`;
-      status.className = "compare-status error";
+      const error = String(err);
+      if (status) {
+        status.textContent = `⚠ 開啟協作工具視窗失敗：${error}`;
+        status.className = "compare-status error";
+      }
+      if (manageSwitchState && wasBlocked && S.collabRoomSwitch) {
+        S.collabRoomSwitch = L.markCollabRoomSwitchResult(S.collabRoomSwitch, false, error);
+        renderCollabRoomSwitchAlert();
+        App.noteOnce("collab-room-switch-blocked", `[協作] ${L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch)}`);
+      }
+      return { ok: false, error };
     }
+  }
+
+  async function openCollab(status = el("compareStatus")) {
+    const res = await openCollabDetailed(status, { manageSwitchState: true });
+    return res.ok;
   }
 
   function scheduleCollabHealth(step) {
@@ -243,6 +367,12 @@
   }
 
   async function compareWithCollabDoc({ silent = false, skipUnknownReview = false } = {}) {
+    if (L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+      const msg = L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch);
+      renderCollabRoomSwitchAlert();
+      App.noteOnce("collab-room-switch-blocked", `[協作] ${msg}`);
+      return;
+    }
     setBanner("compareStatus", "比對中…");
     S.hasCompared = false;
 
@@ -343,7 +473,10 @@
 
   Object.assign(App, {
     renderCollabRoomUi,
+    renderCollabRoomSwitchAlert,
     persistCollabRoom,
+    syncCollabWindowIfChanged,
+    retryPendingCollabRoomSwitch,
     exportCollabText,
     diagnoseCollab,
     openCollab,

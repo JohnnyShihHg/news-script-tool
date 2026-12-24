@@ -526,6 +526,12 @@
   }
 
   async function writeBackToCollab() {
+    if (L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+      const msg = L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch);
+      App.renderCollabRoomSwitchAlert?.();
+      App.noteOnce("collab-room-switch-blocked", `[協作] ${msg}`);
+      return;
+    }
     const outgoing = outgoingItems();
     if (outgoing.length === 0) {
       window.alert("目前沒有勾選任何要輸出的稿件。");

@@ -77,6 +77,19 @@ mod idle_reply_tests {
     }
 
     #[test]
+    fn room_switch_prepare_script_releases_beforeunload_and_updates_storage() {
+        let custom = crate::collab_scripts::build_room_switch_prepare_script("roomB");
+        assert!(custom.contains("__collabGuardAllowUnload"), "{custom}");
+        assert!(custom.contains("window.onbeforeunload = null"), "{custom}");
+        assert!(custom.contains("localStorage.setItem('collabWordRoom', \"roomB\")"), "{custom}");
+        assert!(custom.contains("receive_scraped_text"), "{custom}");
+
+        let def = crate::collab_scripts::build_room_switch_prepare_script("");
+        assert!(def.contains("__collabGuardAllowUnload"), "{def}");
+        assert!(def.contains("localStorage.removeItem('collabWordRoom')"), "{def}");
+    }
+
+    #[test]
     fn the_idle_reply_carries_the_guard_sync_times() {
         // 守門員 1.6.0：秒數後面接「已同步時間,推送時間」，可能再接自動重整紀錄。
         let (idle, report) = split_idle_reply("7,1795000001000,1795000000500");
@@ -160,7 +173,7 @@ mod lock_tests {
 /// 跑每一個腳本，比對文件文字、標題行、回覆。完全不碰真的協作文件。
 /// `check.ps1` 先跑 cargo test（產生檔案）再開那一頁。
 mod collab_script_cases {
-    use crate::collab_scripts::{build_append_script, build_correct_script};
+    use crate::collab_scripts::{build_append_script, build_correct_script, SCRAPE_SCRIPT};
     use news_script_core::doc_match::{plan_time_corrections, TimeRow};
     use serde_json::{json, Value};
 
@@ -183,6 +196,19 @@ mod collab_script_cases {
         let plan = plan_time_corrections(DOC, "1120", &[row("合成掃街0800", "08:01:51")], &["抓新".to_string()], 10);
         assert_eq!(plan.corrections.len(), 1, "樣本文件要剛好有一行要校正");
         let fixed_doc = DOC.replace("合成掃街0800 SOT 08:05:52 社會", "合成掃街0800 SOT 08:01:51 社會");
+        let doc_embed_before = DOC.replace(
+            "合成掃街0800 SOT 08:05:52 社會",
+            "\u{fffc}合成掃街0800 SOT 08:05:52 社會",
+        );
+        let doc_embed_after = DOC.replace(
+            "合成掃街0800 SOT 08:05:52 社會",
+            "合成掃街0800 SOT 08:05:52 社會\u{fffc}",
+        );
+        let fixed_doc_embed_after = DOC.replace(
+            "合成掃街0800 SOT 08:05:52 社會",
+            "合成掃街0800 SOT 08:01:51 社會\u{fffc}",
+        );
+        let doc_end_heading = format!("{DOC}\n\n==== 09 ====");
         vec![
             json!({
                 "name": "append：文件最下方空一行接上，時間行和分隔線設成標題",
@@ -252,6 +278,82 @@ mod collab_script_cases {
                 "expectHeaders": [],
                 "expectReply": { "Ok": "[{\"ok\":false,\"reason\":\"該行內容已變動：合成掃街0800 SOT 08:05:52 社會(勿上網)\"}]" },
                 "expectPagehide": 1,
+            }),
+            // --- P1-1：末尾標題行格式保護 ---
+            json!({
+                "name": "P1-1 append：文件末尾是標題行且換行繼承標題時，新內文與空行不繼承標題",
+                "doc": doc_end_heading,
+                "headers": ["==== 09 ===="],
+                "inheritHeader": true,
+                "script": build_append_script(write),
+                "expectDoc": format!("{doc_end_heading}\n\n{write}"),
+                "expectHeaders": ["==== 09 ====", "==== 08 ====", "合成颱風0900 SOT 09:01:00 生活"],
+                "expectReply": { "Ok": "已寫入 6 行到文件最下方（其中 2 行設為標題）。" },
+                "expectPagehide": 1,
+            }),
+            json!({
+                "name": "P1-1 append：文件末尾是標題行且換行不繼承時，維持原有與新標題正確",
+                "doc": doc_end_heading,
+                "headers": ["==== 09 ===="],
+                "inheritHeader": false,
+                "script": build_append_script(write),
+                "expectDoc": format!("{doc_end_heading}\n\n{write}"),
+                "expectHeaders": ["==== 09 ====", "==== 08 ====", "合成颱風0900 SOT 09:01:00 生活"],
+                "expectReply": { "Ok": "已寫入 6 行到文件最下方（其中 2 行設為標題）。" },
+                "expectPagehide": 1,
+            }),
+            // --- P1-2：改寫前核對實際位置文字 ---
+            json!({
+                "name": "P1-2 correct：時間前方含非文字 embed 元素時略過、不動文件",
+                "doc": doc_embed_before,
+                "script": build_correct_script(&plan.corrections),
+                "expectDoc": doc_embed_before,
+                "expectHeaders": [],
+                "expectReply": { "Ok": "[{\"ok\":false,\"reason\":\"時間前方含非文字元素，無法精準定位\"}]" },
+                "expectPagehide": 1,
+            }),
+            json!({
+                "name": "P1-2 correct：時間後方含非文字 embed 元素時仍正常校正且保留 embed",
+                "doc": doc_embed_after,
+                "script": build_correct_script(&plan.corrections),
+                "expectDoc": fixed_doc_embed_after,
+                "expectHeaders": [],
+                "expectReply": { "Ok": "[{\"ok\":true}]" },
+                "expectPagehide": 1,
+            }),
+            // --- P1-3：SCRAPE_SCRIPT 排除側欄大綱 ---
+            json!({
+                "name": "P1-3 scrape：側欄大綱含「連線中斷1800」「離線示威1800」不誤報未就緒",
+                "doc": DOC,
+                "isScrape": true,
+                "html": "<header><span id=\"statusText\">已同步</span></header><aside class=\"outline-panel\"><div class=\"outline-list\"><div class=\"outline-item\"><span class=\"outline-item-label\">連線中斷1800 SOT 18:05:00</span><span class=\"outline-item-label\">離線示威1800 SOT 18:10:00</span><span class=\"outline-item-label\">正在載入共同文章1800</span></div></div></aside>",
+                "script": SCRAPE_SCRIPT,
+                "expectDoc": DOC,
+                "expectHeaders": [],
+                "expectReply": { "Ok": format!("{DOC}\n") },
+                "expectPagehide": 0,
+            }),
+            json!({
+                "name": "P1-3 scrape：狀態區顯示「正在載入共同文章」仍回 [未就緒]",
+                "doc": DOC,
+                "isScrape": true,
+                "html": "<main><p>正在載入共同文章…</p></main>",
+                "script": SCRAPE_SCRIPT,
+                "expectDoc": DOC,
+                "expectHeaders": [],
+                "expectReply": { "Err": "[未就緒] 協作工具顯示「正在載入共同文章…」，文件還沒讀完或沒連上，這一輪先不比對、不寫入。" },
+                "expectPagehide": 0,
+            }),
+            json!({
+                "name": "P1-3 scrape：狀態區顯示「連線中」仍回 [未就緒]",
+                "doc": DOC,
+                "isScrape": true,
+                "html": "<aside class=\"outline-panel\"><div class=\"outline-list\"><span class=\"outline-item-label\">一般標題</span></div></aside><header><span id=\"statusText\">連線中…</span></header>",
+                "script": SCRAPE_SCRIPT,
+                "expectDoc": DOC,
+                "expectHeaders": [],
+                "expectReply": { "Err": "[未就緒] 協作工具顯示「連線中…」，文件還沒讀完或沒連上，這一輪先不比對、不寫入。" },
+                "expectPagehide": 0,
             }),
         ]
     }
