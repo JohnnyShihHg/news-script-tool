@@ -1681,6 +1681,44 @@ test("a 重播-style card waits for the compare, then is skipped when today's do
   assert.deepEqual(L.unknownReviewTargets([cards[0]], new Set()), [{ key: "R:1|v1", id: "inews-R:1", skip: true }]);
 });
 
+test("a 預錄-style card follows the same rerun rules as 重播 without triggering unknown review", () => {
+  const cards = L.inewsItemsFromSummary(inewsSummary("1200", [
+    { slug: "合成預錄甲1200", key: "P:1", version: "v1" },
+    { slug: "合成預錄新稿1200", key: "P:2", version: "v1" },
+    { slug: "合成預錄昨日1200", key: "P:3", version: "v1" },
+    { slug: "合成預錄預列1200", key: "P:4", version: "v1" },
+  ]));
+  for (const c of cards) {
+    c.bucket = "unknown";
+    c.dto[c.kind].style = "預錄";
+  }
+  assert.equal(L.isRerunStyle(cards[0]), true);
+  assert.equal(L.isRerunStyle({ style: " 預錄 " }), true);
+  // 還沒比對：預錄先等比對，不進未知樣式審查。
+  assert.deepEqual(L.unknownReviewTargets(cards, new Set()), []);
+  // 比對後：今天已有 → 略過不審查；今天沒有／跨日／預列 → 照舊審查。
+  cards[0].matchStatus = "in_doc";
+  cards[0].matchedLine = "合成預錄甲1200 sot 11:59:53";
+  cards[1].matchStatus = "to_cut";
+  cards[1].matchedLine = null;
+  cards[2].matchStatus = "removed";
+  cards[2].matchedLine = "03 合成預錄昨日1200";
+  cards[2].crossDay = true;
+  cards[3].matchStatus = "keep_refresh";
+  cards[3].matchedLine = "(X)合成預錄預列1200\tsot";
+  cards[3].prelisted = true;
+  assert.deepEqual(L.unknownReviewTargets(cards, new Set()), [
+    { key: "P:1|v1", id: "inews-P:1", skip: true },
+    { key: "P:2|v1", id: "inews-P:2" },
+    { key: "P:3|v1", id: "inews-P:3" },
+    { key: "P:4|v1", id: "inews-P:4" },
+  ]);
+  // 文件是抓新行（非預列）→ 照抓新寫入，不跳審查。
+  cards[0].matchStatus = "keep_refresh";
+  cards[0].matchedLine = "(抓新)合成預錄甲1200 sot 09:59:53";
+  assert.deepEqual(L.unknownReviewTargets([cards[0]], new Set()), [{ key: "P:1|v1", id: "inews-P:1", skip: true, write: true }]);
+});
+
 // --- 手動勾選記憶（v0.3.15）---
 
 test("a manual tick survives the next compare, even on 已剔除 and 已在文件中 cards", () => {
@@ -4583,6 +4621,8 @@ test("P2-17: eveningStatusClass whitelists status classes and cssEscape safely e
 });
 
 test("P2-17: script-list.js and evening.js escape id/statusClass in HTML and handle quotes in selector", () => {
+  // browser-harness.html（無 Node 的電腦退回模式）沒有 vm／fs／__dirname；此測試在 Node（含 CI）執行。
+  if (typeof __dirname === "undefined") return;
   const vm = require("node:vm");
   const fs = require("node:fs");
   const path = require("node:path");

@@ -894,14 +894,14 @@
     return { parts, eventMetas, items };
   }
 
-  const RERUN_STYLES = ["重播"];
+  const RERUN_STYLES = ["重播", "預錄"];
 
   function isRerunStyle(item) {
     const f = fieldsOf(item);
     return RERUN_STYLES.includes(String(f.style ?? item?.style ?? "").trim());
   }
 
-  /** 未知樣式待審查佇列（重播樣式且今天文件已有同 slug 者依抓新或略過處理，不彈審查）。 */
+  /** 未知樣式待審查佇列（重播／預錄樣式且今天文件已有同 slug 者依抓新或略過處理，不彈審查）。 */
   function unknownReviewTargets(items, seen) {
     const out = [];
     for (const i of items ?? []) {
