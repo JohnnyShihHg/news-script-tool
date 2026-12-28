@@ -242,10 +242,22 @@ fn evening_from_records(
     };
     let search_day = news_script_core::search::SearchDay::from_json(&text)
         .map_err(|e| format!("讀不懂 {}：{e}", path.display()))?;
-    let picked = news_script_core::search::stories_in_window(&search_day, from, to);
+    let show = cfg.evening.inews_show.trim();
+    let show_filter = (!show.is_empty()).then_some(show);
+    let picked = news_script_core::search::stories_in_window_for_show(
+        &search_day,
+        from,
+        to,
+        show_filter,
+    );
     if picked.is_empty() {
+        let scope = if show.is_empty() {
+            String::new()
+        } else {
+            format!("{show} 節 ")
+        };
         return Ok(Err(format!(
-            "這台電腦 {date} 的本地紀錄裡沒有 {from}～{to} 播出的稿（那段時間 App 可能沒開著）"
+            "這台電腦 {date} 的本地紀錄裡沒有 {scope}{from}～{to} 播出的稿（那段時間 App 可能沒開著）"
         )));
     }
     let mut files = Vec::new();
@@ -271,7 +283,59 @@ fn evening_from_records(
     )))
 }
 
-/// 依序從本地紀錄、今日 iNEWS 晚報節次抓晚報稿，並走與資料夾匯入相同流程。
+async fn evening_from_inews(
+    cfg: &Config,
+    state: &tauri::State<'_, AppState>,
+    from: &str,
+    to: &str,
+) -> Result<(Vec<(String, String)>, usize, String), String> {
+    let creds = inews_credentials().map_err(|e| format!("沒辦法連 iNEWS（{e}）"))?;
+    let show = cfg.evening.inews_show.trim().to_string();
+    let shared = state.inews.clone();
+    let inews_cfg = cfg.inews.clone();
+    let show2 = show.clone();
+    let rows = tauri::async_runtime::spawn_blocking(move || {
+        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
+        st.read_show_with_air_times(&inews_cfg, &creds, &show2)
+    })
+    .await
+    .map_err(|e| format!("讀 iNEWS {show} 節時出錯（{e}）"))?
+    .map_err(|e| format!("讀 iNEWS {show} 節失敗（{e}）"))?;
+    let bds = parse_broadcast_day_start_secs(&cfg.inews.broadcast_day_start);
+    let shift = |s: i64| if s < bds { s + 86_400 } else { s };
+    let now_adj = shift(i64::from(inews::taipei_seconds_of_day()));
+    // 同 slug 保留 rundown 順序最後一筆，避免重複出現在晚報清單
+    let mut picked: Vec<(String, i64, news_script_core::inews::NsmlStory)> = Vec::new();
+    for (t, secs, story) in rows {
+        if !(news_script_core::search::air_time_in_window(&t, from, to) && shift(secs) <= now_adj) {
+            continue;
+        }
+        let key = news_script_core::search::fold_lower_ws(story.title());
+        if !key.is_empty() {
+            picked.retain(|(_, _, prev)| {
+                news_script_core::search::fold_lower_ws(prev.title()) != key
+            });
+        }
+        picked.push((t, secs, story));
+    }
+    if picked.is_empty() {
+        return Err(format!(
+            "iNEWS {show} 節裡目前沒有 {from}～{to} 已播出的稿"
+        ));
+    }
+    let mut files = Vec::new();
+    let mut names = Vec::new();
+    for (t, _, story) in &picked {
+        let fill = cfg.inews.fill_computed_time.then_some(t.as_str());
+        files.push(news_script_core::inews::story_to_text(story, fill));
+        names.push(story.title().to_string());
+    }
+    let file_names = news_script_core::inews::unique_file_names(&names);
+    let count = picked.len();
+    Ok((file_names.into_iter().zip(files).collect(), count, show))
+}
+
+/// 今天優先直讀 iNEWS 晚報節次（確保各台結果一致），離線或過去日期自動改讀本地紀錄。
 #[tauri::command]
 pub async fn load_evening_from_records(
     window: tauri::Window,
@@ -286,90 +350,60 @@ pub async fn load_evening_from_records(
         cfg.evening.window_start.trim().to_string(),
         cfg.evening.window_end.trim().to_string(),
     );
+    let now = inews::taipei_now();
+    let today = inews::broadcast_date(now, &cfg.inews.broadcast_day_start);
 
-    let reason = match evening_from_records(&cfg, day, &from, &to)? {
+    let fallback_reason = if day == today {
+        match evening_from_inews(&cfg, &state, &from, &to).await {
+            Ok((files, picked, show)) => {
+                let summary = import_texts(&files, &cfg).await;
+                log_decision(&format!(
+                    "[晚報] 直接讀 iNEWS {show} 節抓 {date} {from}～{to} 已播出的稿：{picked} 則"
+                ));
+                return Ok(EveningRecordsDto {
+                    summary,
+                    picked,
+                    missing: Vec::new(),
+                    from,
+                    to,
+                    source: format!("iNEWS {show} 節"),
+                    fallback_reason: String::new(),
+                });
+            }
+            Err(reason) => reason,
+        }
+    } else {
+        format!(
+            "iNEWS 上只有今天（{}）的 rundown，讀不到 {date} 的稿",
+            today.format("%Y-%m-%d")
+        )
+    };
+
+    match evening_from_records(&cfg, day, &from, &to)? {
         Ok((files, picked, missing)) => {
             let summary = import_texts(&files, &cfg).await;
             log_decision(&format!(
-                "[晚報] 從紀錄抓 {date} {from}～{to}：{picked} 則，缺原文 {} 則",
+                "[晚報] {fallback_reason}，改從本地紀錄抓 {date} {from}～{to}：{picked} 則，缺原文 {} 則",
                 missing.len()
             ));
-            return Ok(EveningRecordsDto {
+            Ok(EveningRecordsDto {
                 summary,
                 picked,
                 missing,
                 from,
                 to,
                 source: "本地紀錄".into(),
-                fallback_reason: String::new(),
-            });
+                fallback_reason,
+            })
         }
-        Err(reason) => reason,
-    };
-
-    let fail = |why: String| {
-        let msg = format!("{reason}；{why}。請改用「更多 → 匯入資料夾」匯入從 iNEWS 匯出的晚報稿。");
-        log_decision(&format!("[晚報] {date} 抓不到：{msg}"));
-        msg
-    };
-    let now = inews::taipei_now();
-    let today = inews::broadcast_date(now, &cfg.inews.broadcast_day_start);
-    if day != today {
-        return Err(fail(format!(
-            "iNEWS 上只有今天（{}）的 rundown，讀不到 {date} 的稿",
-            today.format("%Y-%m-%d")
-        )));
+        Err(local_err) => {
+            let msg = format!(
+                "{fallback_reason}；{local_err}。請改用「更多 → 匯入資料夾」匯入從 iNEWS 匯出的晚報稿。"
+            );
+            log_decision(&format!("[晚報] {date} 抓不到：{msg}"));
+            Err(msg)
+        }
     }
-    let creds = inews_credentials().map_err(|e| fail(format!("也沒辦法連 iNEWS（{e}）")))?;
-    let show = cfg.evening.inews_show.trim().to_string();
-    let shared = state.inews.clone();
-    let inews_cfg = cfg.inews.clone();
-    let show2 = show.clone();
-    let rows = tauri::async_runtime::spawn_blocking(move || {
-        let mut st = shared.lock().unwrap_or_else(|p| p.into_inner());
-        st.read_show_with_air_times(&inews_cfg, &creds, &show2)
-    })
-    .await
-    .map_err(|e| fail(format!("讀 iNEWS {show} 節時出錯（{e}）")))?
-    .map_err(|e| fail(format!("讀 iNEWS {show} 節失敗（{e}）")))?;
-    let bds = parse_broadcast_day_start_secs(&cfg.inews.broadcast_day_start);
-    let shift = |s: i64| if s < bds { s + 86_400 } else { s };
-    let now_adj = shift(i64::from(inews::taipei_seconds_of_day()));
-    let picked: Vec<_> = rows
-        .into_iter()
-        .filter(|(t, secs, _)| {
-            news_script_core::search::air_time_in_window(t, &from, &to)
-                && shift(*secs) <= now_adj
-        })
-        .collect();
-    if picked.is_empty() {
-        return Err(fail(format!(
-            "iNEWS {show} 節裡也還沒有 {from}～{to} 已播出的稿"
-        )));
-    }
-    let mut files = Vec::new();
-    let mut names = Vec::new();
-    for (t, _, story) in &picked {
-        let fill = cfg.inews.fill_computed_time.then_some(t.as_str());
-        files.push(news_script_core::inews::story_to_text(story, fill));
-        names.push(story.title().to_string());
-    }
-    let file_names = news_script_core::inews::unique_file_names(&names);
-    let files: Vec<(String, String)> = file_names.into_iter().zip(files).collect();
-    let summary = import_texts(&files, &cfg).await;
-    log_decision(&format!(
-        "[晚報] {reason}，改從 iNEWS {show} 節抓 {date} {from}～{to} 已播出的稿：{} 則",
-        picked.len()
-    ));
-    Ok(EveningRecordsDto {
-        summary,
-        picked: picked.len(),
-        missing: Vec::new(),
-        from,
-        to,
-        source: format!("iNEWS {show} 節"),
-        fallback_reason: reason,
-    })
 }
 
 #[derive(Serialize)]

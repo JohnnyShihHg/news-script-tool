@@ -24,7 +24,7 @@ pub(crate) fn fold_lower(s: &str) -> String {
 }
 
 /// Fold fullwidth ASCII/space, lowercase, and collapse whitespace (for search matching).
-pub(crate) fn fold_lower_ws(s: &str) -> String {
+pub fn fold_lower_ws(s: &str) -> String {
     let folded: String = s.chars().map(fold_char).flat_map(char::to_lowercase).collect();
     folded.split_whitespace().collect::<Vec<_>>().join(" ")
 }

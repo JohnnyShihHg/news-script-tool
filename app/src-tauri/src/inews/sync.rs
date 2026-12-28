@@ -33,6 +33,10 @@ pub struct InewsState {
     guard: Guard,
     guard_day: String,
     followed: HashSet<String>,
+    /// 本播出日已補掃但尚未完成協作文件比對的節次（跨重開保留，防止 `[未就緒]` 時重開漏掉補掃）。
+    uncompared_sweeps: HashSet<String>,
+    /// 目前這個前端實例已從 `import_inews` 收到、待比對完成後清除的補掃節次（僅存記憶體）。
+    delivered_sweeps: HashSet<String>,
     confirm_prev: HashMap<String, String>,
     confirm_show: String,
     last_obs: Vec<RowObs>,
@@ -294,11 +298,18 @@ impl InewsState {
         // 區域暫存至所有 FTP 讀取成功後才寫回 self，避開斷線重試遺失換節狀態。
         let mut next_last_show = self.last_show.clone();
         let mut next_swept_for = self.swept_for.clone();
+        let mut next_uncompared_sweeps = self.uncompared_sweeps.clone();
+        let mut next_delivered_sweeps = self.delivered_sweeps.clone();
+        let mut reswept_windows: Vec<inews::Window> = Vec::new();
         if let FetchMode::Auto { session_start } = mode {
             if self.guard_day != today {
                 self.guard.new_day();
                 self.seen_slugs.clear();
                 self.followed.clear();
+                self.uncompared_sweeps.clear();
+                self.delivered_sweeps.clear();
+                next_uncompared_sweeps.clear();
+                next_delivered_sweeps.clear();
                 self.confirm_prev.clear();
                 self.last_obs.clear();
                 self.guard_day = today.clone();
@@ -313,11 +324,18 @@ impl InewsState {
             if session_start {
                 next_last_show = None;
                 next_swept_for = None;
+                next_uncompared_sweeps.clear();
+                next_delivered_sweeps.clear();
                 self.followed.clear();
                 if let Some(saved) = self.resume.clone() {
                     for show in &saved.followed {
                         if !show.is_empty() {
                             self.followed.insert(show.clone());
+                        }
+                    }
+                    for show in &saved.uncompared_sweeps {
+                        if !show.is_empty() && show != &cur.slot.show {
+                            next_uncompared_sweeps.insert(show.clone());
                         }
                     }
                     let prev = plan.previous.as_ref().map(|p| p.slot.show.as_str());
@@ -407,6 +425,8 @@ impl InewsState {
                         .map(|&i| Pick::new(&w.slot.show, i, s.cume[i])),
                 );
                 closed_show = Some(w.slot.show.clone());
+                next_uncompared_sweeps.insert(w.slot.show.clone());
+                next_delivered_sweeps.insert(w.slot.show.clone());
                 if let Some(name) = &program {
                     program_divider = Some(
                         cfg.program_divider_format
@@ -416,6 +436,87 @@ impl InewsState {
                     );
                 }
                 next_swept_for = Some(cur.slot.show.clone());
+            }
+            let pending_resweeps: Vec<String> = {
+                let mut v: Vec<String> = next_uncompared_sweeps
+                    .iter()
+                    .filter(|s| !next_delivered_sweeps.contains(*s))
+                    .cloned()
+                    .collect();
+                v.sort();
+                v
+            };
+            if !pending_resweeps.is_empty() {
+                let day_start = cfg.broadcast_day_start.as_str();
+                let mut earlier: Option<Vec<inews::Window>> = None;
+                for show in pending_resweeps {
+                    if show == cur.slot.show {
+                        next_uncompared_sweeps.remove(&show);
+                        continue;
+                    }
+                    let matched = if let Some(prev) =
+                        plan.previous.as_ref().filter(|p| p.slot.show == show)
+                    {
+                        Some(prev.clone())
+                    } else {
+                        if earlier.is_none() {
+                            let mut err: Option<FtpError> = None;
+                            let ws = {
+                                let mut probe = |s: &str| {
+                                    self.probe_show(
+                                        cfg,
+                                        creds,
+                                        s,
+                                        &mut rundowns,
+                                        &mut retrieved,
+                                        &mut err,
+                                    )
+                                };
+                                inews::earlier_windows(
+                                    &names,
+                                    now,
+                                    &cfg.slot_spans,
+                                    cfg.lead_minutes,
+                                    cfg.off_air_on_empty,
+                                    &mut probe,
+                                    24,
+                                )
+                            };
+                            if let Some(e) = err {
+                                return Err(e);
+                            }
+                            earlier = Some(ws);
+                        }
+                        earlier
+                            .as_ref()
+                            .and_then(|ws| ws.iter().find(|w| w.slot.show == show).cloned())
+                    };
+                    let Some(w) = matched.filter(|w| {
+                        !w.slot.off_air
+                            && day_order(day_start, w.slot.nominal)
+                                < day_order(day_start, cur.slot.nominal)
+                    }) else {
+                        next_uncompared_sweeps.remove(&show);
+                        continue;
+                    };
+                    rundown_of(self, &mut rundowns, &w.slot.show, &mut retrieved)?;
+                    let rows = rows_of(&rundowns, &w.slot.show);
+                    let s = select_aired(cfg, &rows, &w, marker);
+                    events.push(format!(
+                        "補回未完成比對的補掃 {}：範圍 {}，納入 {} 則",
+                        w.slot.show,
+                        describe_window(&w),
+                        s.rows.len(),
+                    ));
+                    extra.retain(|p| p.show != w.slot.show);
+                    extra.extend(
+                        s.rows
+                            .iter()
+                            .map(|&i| Pick::new(&w.slot.show, i, s.cume[i])),
+                    );
+                    reswept_windows.push(w);
+                    next_delivered_sweeps.insert(show);
+                }
             }
             next_last_show = Some(cur.slot.show.clone());
         }
@@ -453,6 +554,9 @@ impl InewsState {
                 let mut candidates = HashSet::new();
                 let mut shows = Vec::new();
                 for w in windows {
+                    if reswept_windows.iter().any(|rw| rw.slot.show == w.slot.show) {
+                        continue;
+                    }
                     if second && !self.recheck.shows.contains(&w.slot.show) {
                         continue;
                     }
@@ -538,9 +642,11 @@ impl InewsState {
                 rundown_of(self, &mut rundowns, &prev.slot.show, &mut retrieved)?;
             }
         }
-        // 所有 FTP rundown 讀取均成功後才提交這輪的 last_show / swept_for。
+        // 所有 FTP rundown 讀取均成功後才提交這輪的 last_show / swept_for / uncompared_sweeps。
         self.last_show = next_last_show;
         self.swept_for = next_swept_for;
+        self.uncompared_sweeps = next_uncompared_sweeps;
+        self.delivered_sweeps = next_delivered_sweeps;
 
         let gcfg = GuardConfig::from_inews(cfg);
         let mut holds: HashMap<String, Hold> = HashMap::new();
@@ -919,6 +1025,7 @@ impl InewsState {
             .previous
             .iter()
             .chain(std::iter::once(&cur))
+            .chain(reswept_windows.iter())
             .chain(recheck_sels.iter().map(|(w, _)| w))
             .filter(|w| !w.slot.off_air)
             .map(|w| w.show_range(&names))
@@ -1036,14 +1143,30 @@ impl InewsState {
         self.resume = saved;
     }
 
+    pub fn mark_sweeps_compared(&mut self, day: &str) -> bool {
+        if self.guard_day != day || self.delivered_sweeps.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for show in self.delivered_sweeps.drain() {
+            if self.uncompared_sweeps.remove(&show) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn saved(&self, day: &str) -> SavedSession {
         let mut followed: Vec<String> = self.followed.iter().cloned().collect();
         followed.sort();
+        let mut uncompared_sweeps: Vec<String> = self.uncompared_sweeps.iter().cloned().collect();
+        uncompared_sweeps.sort();
         SavedSession {
             day: day.to_string(),
             last_show: self.last_show.clone(),
             swept_for: self.swept_for.clone(),
             followed,
+            uncompared_sweeps,
         }
     }
 

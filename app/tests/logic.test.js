@@ -843,6 +843,34 @@ test("evening groups match what the copied text is built from", () => {
   assert.equal(groups.map((g) => L.buildEveningGroupText(g, opts)).join("\n\n"), L.buildEveningText(items, opts));
 });
 
+test("buildEveningGroupText combines titles and hashtags and findEveningGroupByKey locates a group", () => {
+  const items = Array.from({ length: 10 }, (_, k) => ev(k + 1));
+  const [g1, g2] = L.eveningGroups(items);
+  const k1 = L.groupKey(g1);
+  const k2 = L.groupKey(g2);
+
+  assert.equal(L.findEveningGroupByKey(items, k1)?.length, 5);
+  assert.deepEqual(L.findEveningGroupByKey(items, k2)?.map((i) => i.slug), g2.map((i) => i.slug));
+  assert.equal(L.findEveningGroupByKey(items, "missing-key"), null);
+
+  const baseOpts = { date: "2026-10-17", anchor: "合成主播甲" };
+  const noTags = L.buildEveningGroupText(g1, baseOpts);
+  assert.equal(noTags, L.buildEveningGroupHead(g1, baseOpts));
+  assert.equal(noTags.endsWith("\n"), false);
+
+  const autoTags = L.buildEveningGroupText(g1, {
+    ...baseOpts,
+    groupTags: { [k1]: { auto: ["烏龜翻", "牛肉麵"], manual: null } },
+  });
+  assert.equal(autoTags, `${L.buildEveningGroupHead(g1, baseOpts)}\n#烏龜翻#牛肉麵`);
+
+  const manualTags = L.buildEveningGroupText(g1, {
+    ...baseOpts,
+    groupTags: { [k1]: { auto: ["烏龜翻", "牛肉麵"], manual: "#手改標籤 測試" } },
+  });
+  assert.equal(manualTags, `${L.buildEveningGroupHead(g1, baseOpts)}\n#手改標籤#測試`);
+});
+
 // --- 從 iNEWS 自動匯入 ---
 
 function inewsSummary(show, stories) {
@@ -3027,15 +3055,33 @@ test("otherWrittenEntries 與 otherWrittenLogLine：跨節同 slug 不誤取舊�
   assert.equal(L.otherWrittenLogLine([], slugOf, timeOf), "");
 });
 
-test("mergeInewsItems：observe 模式（carryPending: false）跨節不累積舊節次未寫卡片", () => {
+test("mergeInewsItems：observe 模式（carryPending: false）跨節不累積已比對舊稿，但保留尚未比對的輸出稿", () => {
   const prev = L.inewsItemsFromSummary(inewsSummary("1400", [{ slug: "舊節未寫1400", key: "A:1", version: "v1" }]));
   prev[0].matchStatus = "to_cut";
   prev[0].included = true;
   const fresh = L.inewsItemsFromSummary(inewsSummary("1500", [{ slug: "新節1500", key: "B:1", version: "v1" }]));
   // full 模式（預設）：保留舊節次待寫卡片
   assert.deepEqual(L.mergeInewsItems(prev, fresh, new Set()).map((i) => i.id), ["inews-A:1", "inews-B:1"]);
-  // observe 模式：不跨節累積
+  // observe 模式：已比對過（matchStatus != null）不跨節累積
   assert.deepEqual(L.mergeInewsItems(prev, fresh, new Set(), { carryPending: false }).map((i) => i.id), ["inews-B:1"]);
+
+  // observe 模式：尚未比對（matchStatus == null）的輸出稿必須保留到比對完成，避免漏記 [別台寫入]
+  const uncompared = L.inewsItemsFromSummary(inewsSummary("1400", [{ slug: "舊節未比1400", key: "A:2", version: "v1" }]));
+  assert.equal(uncompared[0].matchStatus, undefined);
+  assert.deepEqual(
+    L.mergeInewsItems(uncompared, fresh, new Set(), { carryPending: false }).map((i) => i.id),
+    ["inews-A:2", "inews-B:1"],
+  );
+  // 一旦完成比對（in_doc / to_cut / removed），下一輪換節即清除
+  for (const st of ["in_doc", "to_cut", "removed"]) {
+    const done = L.inewsItemsFromSummary(inewsSummary("1400", [{ slug: "舊節已比1400", key: "A:3", version: "v1" }]));
+    done[0].matchStatus = st;
+    assert.deepEqual(
+      L.mergeInewsItems(done, fresh, new Set(), { carryPending: false }).map((i) => i.id),
+      ["inews-B:1"],
+      `observe 模式下 matchStatus=${st} 應可清除`,
+    );
+  }
 });
 
 test("statusBarView、cutRefreshNote 與 cutWatchView：僅比對模式與異常提示", () => {
@@ -3096,12 +3142,16 @@ test("statusBarView、cutRefreshNote 與 cutWatchView：僅比對模式與異常
   assert.equal(L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", show: "1500" }), "iNEWS 僅比對中（1500）");
   assert.equal(L.cutRefreshNote({ cutWatchRunning: true, mode: "full", show: "1500" }), "iNEWS 自動刷新中（1500）");
   assert.equal(
-    L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", credError: "缺帳密", compareError: "失敗" }),
+    L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", credError: "缺帳密", compareError: "失敗", notReady: "載入中" }),
     "⚠ 缺帳密"
   );
   assert.equal(
-    L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", compareError: "未登入" }),
+    L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", compareError: "未登入", notReady: "載入中" }),
     "⚠ 協作比對失敗（將自動重試）"
+  );
+  assert.equal(
+    L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", show: "1800", notReady: "協作工具顯示「正在載入共同文章」" }),
+    "⏳ 協作視窗尚未就緒，暫停比對"
   );
 
   const w = L.cutWatchView(
@@ -4760,6 +4810,41 @@ test("P2-17: script-list.js and evening.js escape id/statusClass in HTML and han
     assert.ok(!evHtml.includes("<svg"), `evList statusClass 發生 HTML 注入：${evHtml}`);
     assert.ok(evHtml.includes(`class="badge pending"`), `非法 statusClass 應回退白名單 pending：${evHtml}`);
   });
+});
+
+test("evening: resolveEveningTitle, dedupeEveningItems, and cancelled summary", () => {
+  // 空標題自動退回協作文件標題；已有標題則保留原值
+  assert.equal(L.resolveEveningTitle("", "協作補回標題"), "協作補回標題");
+  assert.equal(L.resolveEveningTitle("   ", " 協作補回標題 "), "協作補回標題");
+  assert.equal(L.resolveEveningTitle("原標題", "協作補回標題"), "原標題");
+
+  // 1700 空標題草稿 vs 1800 有標題正稿：去重保留有標題那筆；皆有標題則保留較晚出現者
+  const deduped = L.dedupeEveningItems([
+    { slug: "合成小吃1800", title: "", time: "18:53:50" },
+    { slug: "合成小吃1800", title: "獨家》合成小吃標題", time: "19:21:53" },
+    { slug: "合成政壇1800", title: "合成政壇標題", time: "17:43:30" },
+    { slug: "合成政壇1800", title: "", time: "18:33:57" },
+    { slug: "合成股市1800", title: "舊版標題", time: "18:37:35" },
+    { slug: "合成股市1800", title: "新版標題", time: "18:38:40" },
+  ]);
+  assert.deepEqual(
+    deduped.map((i) => [i.slug, i.title, i.time]),
+    [
+      ["合成小吃1800", "獨家》合成小吃標題", "19:21:53"],
+      ["合成政壇1800", "合成政壇標題", "17:43:30"],
+      ["合成股市1800", "新版標題", "18:38:40"],
+    ],
+  );
+
+  // 緊急停止摘要格式
+  assert.equal(
+    L.formatEveningCutSummary({ cancelled: true, output_dir: "D:\\自動剪輯\\1228\\晚報" }),
+    "⏹ 已緊急停止晚報剪輯（未完成的暫存檔已清理，已完成的前幾支會保留），輸出：D:\\自動剪輯\\1228\\晚報。",
+  );
+  assert.equal(
+    L.formatEveningCutSummary({ cancelled: true }),
+    "⏹ 已緊急停止晚報剪輯（未完成的暫存檔已清理，已完成的前幾支會保留）。",
+  );
 });
 
 

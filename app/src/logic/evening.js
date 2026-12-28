@@ -155,6 +155,10 @@
     return splitIntoGroups(eveningOutgoing(items));
   }
 
+  function findEveningGroupByKey(items, key) {
+    return eveningGroups(items).find((g) => groupKey(g) === key) ?? null;
+  }
+
   function buildEveningGroupHead(group, { date, anchor, exclusivePrefix, latestPrefix } = {}) {
     const head = pickHeadline(group, { exclusivePrefix, latestPrefix });
     if (!head) return "";
@@ -174,7 +178,43 @@
       .join("\n\n");
   }
 
+  function resolveEveningTitle(itemTitle, docTitle) {
+    const cur = String(itemTitle ?? "");
+    return cur.trim() !== "" ? cur : String(docTitle ?? "").trim();
+  }
+
+  /** 晚報清單依 slug 去重：保留有標題的那筆，都有標題則留較晚出現者（避免草稿撞名）。 */
+  function dedupeEveningItems(items) {
+    const out = [];
+    const indexBySlug = new Map();
+    for (const item of items ?? []) {
+      const key = foldStyle(item?.slug);
+      if (!key) {
+        out.push(item);
+        continue;
+      }
+      if (!indexBySlug.has(key)) {
+        indexBySlug.set(key, out.length);
+        out.push(item);
+        continue;
+      }
+      const prevIdx = indexBySlug.get(key);
+      const prevHasTitle = String(out[prevIdx]?.title ?? "").trim() !== "";
+      const curHasTitle = String(item?.title ?? "").trim() !== "";
+      if (!prevHasTitle && curHasTitle) {
+        out[prevIdx] = item;
+      } else if (prevHasTitle === curHasTitle) {
+        out[prevIdx] = item;
+      }
+    }
+    return out;
+  }
+
   function formatEveningCutSummary(res) {
+    const dir = res?.output_dir ? `，輸出：${res.output_dir}` : "";
+    if (res?.cancelled) {
+      return `⏹ 已緊急停止晚報剪輯（未完成的暫存檔已清理，已完成的前幾支會保留）${dir}。`;
+    }
     const groups = Array.isArray(res?.groups) ? res.groups : [];
     const parts = groups.map((g) => {
       const sec = Math.max(0, Math.round(Number(g?.seconds) || 0));
@@ -186,7 +226,6 @@
         ? `第 ${g.group} 支（還沒錄完，未輸出）`
         : `第 ${g.group} 支（${g.located}/${g.total} 則，${mm}:${ss}${thumb}）`;
     });
-    const dir = res?.output_dir ? `，輸出：${res.output_dir}` : "";
     const warn = String(res?.warning || "").trim();
     const still = Array.isArray(res?.still_recording) ? res.still_recording : [];
     if (warn || still.length > 0) {
@@ -250,11 +289,14 @@
     mmddOf,
     buildEveningText,
     eveningGroups,
+    findEveningGroupByKey,
     buildEveningGroupHead,
     buildEveningGroupText,
     buildEveningSlugList,
     buildEveningExport,
     formatEveningCutSummary,
     mergeEveningEdits,
+    resolveEveningTitle,
+    dedupeEveningItems,
   };
 });

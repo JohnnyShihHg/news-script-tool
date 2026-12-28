@@ -1,9 +1,110 @@
 //! 呼叫 Python `news_cut` 進行預覽片段、鏡頭切點與波形、縮圖、健檢與晚報剪輯。
 
-use super::{cut_config, read_json, valid_day, valid_name};
-use crate::{require_main_window, AppState};
+use super::{cut_config, cut_root, read_json, valid_day, valid_name};
+use crate::{lock_or_recover, require_main_window, AppState};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::{Emitter, Manager};
+
+struct EveningCutJob {
+    pid: u32,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// 追蹤進行中的晚報剪輯行程樹，供「緊急停止」與關閉主視窗時一併中止 Python／ffmpeg。
+#[derive(Default)]
+pub(crate) struct EveningCutState {
+    active: Option<EveningCutJob>,
+}
+
+impl EveningCutState {
+    pub(super) fn register(&mut self, pid: u32, cancelled: Arc<AtomicBool>) -> Result<(), String> {
+        if self.active.is_some() {
+            return Err("晚報剪輯已經在進行中".to_string());
+        }
+        self.active = Some(EveningCutJob { pid, cancelled });
+        Ok(())
+    }
+
+    pub(super) fn take_for_cancel(&mut self) -> Option<u32> {
+        let job = self.active.as_ref()?;
+        job.cancelled.store(true, Ordering::SeqCst);
+        Some(job.pid)
+    }
+
+    pub(super) fn clear_if_pid(&mut self, pid: u32) {
+        if self.active.as_ref().is_some_and(|j| j.pid == pid) {
+            self.active = None;
+        }
+    }
+}
+
+struct ClearEveningCutGuard {
+    app: tauri::AppHandle,
+    pid: u32,
+}
+
+impl Drop for ClearEveningCutGuard {
+    fn drop(&mut self) {
+        lock_or_recover(&self.app.state::<AppState>().evening_cut).clear_if_pid(self.pid);
+    }
+}
+
+/// 清理晚報輸出資料夾中未完成轉檔留下的 `*.part.mp4`（不碰正式成品與封面／計畫檔）。
+pub(crate) fn cleanup_part_mp4s(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_part = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.ends_with(".part.mp4"));
+        if is_part && path.is_file() && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn kill_process_tree(pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        crate::cutter::no_window(&mut cmd);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("中止晚報剪輯行程失敗：{e}"))?;
+        // 128 代表行程在 taskkill 前已自行結束
+        if out.status.success() || out.status.code() == Some(128) {
+            Ok(())
+        } else {
+            Err(format!(
+                "中止晚報剪輯行程失敗（code {:?}）：{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        Ok(())
+    }
+}
+
+pub(crate) fn cancel_evening_cut_state(state: &AppState) -> Result<bool, String> {
+    let pid = lock_or_recover(&state.evening_cut).take_for_cancel();
+    let Some(pid) = pid else {
+        return Ok(false);
+    };
+    kill_process_tree(pid)?;
+    Ok(true)
+}
 
 /// ch04 一格（29.97），須與剪輯程式 `recording.FRAME` 一致。
 pub(super) const FRAME: f64 = 1001.0 / 30000.0;
@@ -165,14 +266,20 @@ pub async fn cut_evening(
 
     require_main_window(&window)?;
     let iso = valid_iso_day(&date)?;
+    if lock_or_recover(&state.evening_cut).active.is_some() {
+        return Err("晚報剪輯已經在進行中".to_string());
+    }
     let cfg = cut_config(&state);
     let mut cutter = crate::cutter::resolve(&app, &cfg)?;
     if let Some(key) = crate::resolve_api_key() {
         cutter.env.push(("NEWS_CUT_GEMINI_KEY", key));
     }
+    let mmdd = format!("{}{}", &iso[5..7], &iso[8..10]);
+    let out_dir = cut_root(&state).join(&mmdd).join("晚報");
     let dir = cutter.dir.display().to_string();
     let args = vec!["evening".to_string(), iso];
     let win = window.clone();
+    let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut child = cutter
             .command(&args)
@@ -180,6 +287,19 @@ pub async fn cut_evening(
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("跑不動剪輯程式（{}）：{e}", cutter.python.display()))?;
+        let pid = child.id();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Err(e) = lock_or_recover(&app_handle.state::<AppState>().evening_cut)
+            .register(pid, Arc::clone(&cancelled))
+        {
+            let _ = kill_process_tree(pid);
+            let _ = child.wait();
+            return Err(e);
+        }
+        let _guard = ClearEveningCutGuard {
+            app: app_handle.clone(),
+            pid,
+        };
         let stdout = child.stdout.take().ok_or("讀不到剪輯程式的標準輸出")?;
         let stderr = child.stderr.take().ok_or("讀不到剪輯程式的錯誤輸出")?;
         let err_handle = std::thread::spawn(move || {
@@ -210,6 +330,20 @@ pub async fn cut_evening(
         }
         let status = child.wait().map_err(|e| format!("等待剪輯程式失敗：{e}"))?;
         let stderr_text = err_handle.join().unwrap_or_default();
+        if cancelled.load(Ordering::SeqCst) {
+            let removed = cleanup_part_mp4s(&out_dir);
+            if removed > 0 {
+                crate::storage::log_decision(&format!(
+                    "[晚報剪輯] 緊急停止後已清理 {removed} 個未完成暫存檔（{}）",
+                    out_dir.display()
+                ));
+            }
+            return Ok(serde_json::json!({
+                "ok": false,
+                "cancelled": true,
+                "output_dir": out_dir.display().to_string(),
+            }));
+        }
         if let Some(v) = last_json {
             if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
                 return Ok(v);
@@ -232,6 +366,24 @@ pub async fn cut_evening(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| old_cutter_hint(&e, &dir))
+}
+
+/// 緊急停止進行中的晚報剪輯與其子行程（ffmpeg）。
+#[tauri::command]
+pub async fn cut_evening_cancel(
+    window: tauri::Window,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
+    require_main_window(&window)?;
+    let cancelled = tauri::async_runtime::spawn_blocking(move || {
+        cancel_evening_cut_state(&app.state::<AppState>())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if cancelled {
+        crate::storage::log_decision("[晚報剪輯] 緊急停止行程樹");
+    }
+    Ok(cancelled)
 }
 
 /// ch04 [from, to] 預覽片段，回傳 `{out, start, frames, frame}`。

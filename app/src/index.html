@@ -90,11 +90,12 @@
       </span>
 
       <span id="eveningToolbar" class="mode-pane hidden">
-        <button id="evRecordsBtn" class="primary" title="先找這台電腦的本地紀錄；沒有的話直接讀 iNEWS 晚報節次（只限今天），挑晚報時段（預設 18:30～19:30）播出的稿，再比對協作文件">抓晚報稿</button>
+        <button id="evRecordsBtn" class="primary" title="今天優先直接讀 iNEWS 晚報節次（確保各台結果一致），離線或過去日期自動改讀本機紀錄，挑晚報時段（預設 18:30～19:30）播出的稿，再比對協作文件">抓晚報稿</button>
         <button id="evOpenCollabBtn">開啟協作工具</button>
         <button id="evCompareBtn" disabled title="請先匯入並開啟協作工具">比對當天</button>
         <button id="evGenKeywordsBtn" disabled>產生關鍵字</button>
         <button id="evCutBtn" disabled title="依勾選清單剪出晚報含主播影片（壓 BAR＋Gemini 挑封面），輸出到當天\晚報">剪輯晚報</button>
+        <button id="evCutStopBtn" class="danger hidden" title="立刻中止進行中的晚報剪輯與 ffmpeg 出片">⏹ 緊急停止</button>
         <button id="evOpenCutDirBtn" class="hidden" title="開啟晚報影片輸出資料夾">開晚報資料夾</button>
         <span class="spacer"></span>
         <details class="more">

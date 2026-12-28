@@ -68,6 +68,7 @@
     "allow-cut-watch-stop",
     "allow-cut-check",
     "allow-cut-evening",
+    "allow-cut-evening-cancel",
     "allow-cut-marks",
     "allow-cut-runtime-status",
     "allow-cut-runtime-install",

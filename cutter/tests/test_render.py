@@ -114,6 +114,7 @@ class RenderPipelineTests(unittest.TestCase):
                 seen_cmds.append(list(c))
                 if len(seen_cmds) == 1:
                     raise subprocess.CalledProcessError(1, c)
+                Path(c[-1]).write_bytes(b"ok")
                 return mock.Mock(returncode=0)
 
             with mock.patch.object(render, "has_cuda_pipeline", return_value=True), \

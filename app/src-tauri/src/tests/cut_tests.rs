@@ -502,3 +502,45 @@ fn load_day_and_watch_view_expose_delivery_progress_alerts_and_wake_flag() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cleanup_part_mp4s_removes_only_incomplete_evening_files() {
+    let dir = temp_root("evening-part");
+    std::fs::write(dir.join("1228_合成晚報_1.mp4"), b"done").unwrap();
+    std::fs::write(dir.join("1228_合成晚報_2.part.mp4"), b"half").unwrap();
+    std::fs::write(dir.join("1228_合成晚報_1.jpg"), b"thumb").unwrap();
+    std::fs::write(dir.join("evening_plan.json"), b"{}").unwrap();
+
+    assert_eq!(cleanup_part_mp4s(&dir), 1);
+    assert!(dir.join("1228_合成晚報_1.mp4").is_file());
+    assert!(!dir.join("1228_合成晚報_2.part.mp4").exists());
+    assert!(dir.join("1228_合成晚報_1.jpg").is_file());
+    assert!(dir.join("evening_plan.json").is_file());
+
+    // 不存在的資料夾回 0，不報錯
+    assert_eq!(cleanup_part_mp4s(&dir.join("missing")), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn evening_cut_state_prevents_overlap_and_tracks_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let mut st = EveningCutState::default();
+    assert_eq!(st.take_for_cancel(), None);
+
+    let flag = Arc::new(AtomicBool::new(false));
+    st.register(1234, Arc::clone(&flag)).unwrap();
+    assert!(st.register(5678, Arc::new(AtomicBool::new(false))).is_err());
+
+    assert_eq!(st.take_for_cancel(), Some(1234));
+    assert!(flag.load(Ordering::SeqCst));
+
+    // 不同 PID 不得清掉現行工作
+    st.clear_if_pid(5678);
+    assert_eq!(st.take_for_cancel(), Some(1234));
+
+    st.clear_if_pid(1234);
+    assert_eq!(st.take_for_cancel(), None);
+}

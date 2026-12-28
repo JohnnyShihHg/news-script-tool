@@ -65,6 +65,7 @@ fn main() {
             "cut_watch_stop",
             "cut_check",
             "cut_evening",
+            "cut_evening_cancel",
             "cut_marks",
             "cut_runtime_status",
             "cut_runtime_install",

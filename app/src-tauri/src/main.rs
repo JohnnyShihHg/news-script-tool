@@ -45,6 +45,7 @@ pub(crate) struct AppState {
     pub(crate) bulk: Mutex<collab_doc::BulkWatch>,
     pub(crate) show_ranges: Mutex<(String, HashMap<String, ShowRange>)>,
     pub(crate) collab_page: Mutex<collab_bridge::CollabPage>,
+    pub(crate) evening_cut: Mutex<cut::media::EveningCutState>,
 }
 
 /// Tauri v2 不對 App 自訂指令做 ACL，`withGlobalTauri` 又會將 `__TAURI__` 暴露給
@@ -79,6 +80,7 @@ fn main() {
             bulk: Default::default(),
             show_ranges: Default::default(),
             collab_page: Default::default(),
+            evening_cut: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
             import_cmds::import_folder,
@@ -137,6 +139,7 @@ fn main() {
             cut::watch_video::cut_watch_stop,
             cut::media::cut_check,
             cut::media::cut_evening,
+            cut::media::cut_evening_cancel,
             cut::media::cut_marks,
             cutter::cut_runtime_status,
             cutter::cut_runtime_install,

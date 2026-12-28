@@ -49,6 +49,7 @@
       show: S.inewsShow,
       credError: S.cutObserveCredError,
       compareError: S.observeCompareError || (S.compareTimeoutStreak > 0 ? "協作視窗比對逾時" : ""),
+      notReady: S.collabNotReadyMsg,
     });
   }
 
@@ -62,12 +63,14 @@
         S.cutObserveCollabOpened = false;
         S.observeCompareError = "";
         S.cutObserveCredError = "";
+        S.collabNotReadyMsg = "";
         S.compareTimeoutStreak = 0;
         clearTimeout(S.inewsTimer);
         S.inewsTimer = null;
         S.nextRoundAt = null;
         noteOnce("cut-observe-cred", "");
         noteOnce("observe-compare-err", "");
+        noteOnce("collab-not-ready", "");
         if (wasActive) logDecision("[剪輯] 自動剪輯已停止，停止供剪輯用的 iNEWS 僅比對刷新");
       }
       renderStatusBar();
@@ -118,8 +121,9 @@
         S.writeSessionRestorePending = true;
         S.collabDocReady = false;
         S.collabWaitLogged = false;
-        S.guardWaitLogged = false;
+        S.collabNotReadyMsg = "";
         S.compareTimeoutStreak = 0;
+        noteOnce("collab-not-ready", "");
         if (!S.cutObserveCollabOpened) {
           S.cutObserveCollabOpened = true;
           App.openCollab(el("inewsStatus"));
@@ -478,7 +482,9 @@
   function stopInewsAuto(message) {
     el("inewsAutoToggle").checked = false;
     S.cutObserveActive = false;
+    S.collabNotReadyMsg = "";
     S.compareTimeoutStreak = 0;
+    noteOnce("collab-not-ready", "");
     clearTimeout(S.inewsTimer);
     S.inewsTimer = null;
     S.nextRoundAt = null;
@@ -497,6 +503,12 @@
       const res = L.resolveCompareOutcome(S.compareTimeoutStreak, { ok: true, observe });
       S.compareTimeoutStreak = res.streak;
       if (res.logLine) logDecision(res.logLine);
+      if (S.collabNotReadyMsg) {
+        S.collabNotReadyMsg = "";
+        noteOnce("collab-not-ready", "");
+        logDecision("[等待文件] 協作視窗已就緒，恢復比對");
+        App.renderCutWatch?.();
+      }
       if (S.observeCompareError) {
         S.observeCompareError = "";
         noteOnce("observe-compare-err", "");
@@ -508,6 +520,8 @@
       S.compareTimeoutStreak = res.streak;
       if (res.logLine) logDecision(res.logLine);
       if (res.action === "retry_timeout") {
+        S.collabNotReadyMsg = "";
+        noteOnce("collab-not-ready", "");
         inewsStatus(res.bannerText, res.bannerKind);
         renderStatusBar();
         App.renderCutWatch?.();
@@ -516,14 +530,15 @@
       if (res.action === "wait_not_ready") {
         const msg = String(err).replace(L.COLLAB_NOT_READY, "").trim();
         const longWait = msg.includes("請在協作視窗按 F5");
+        S.collabNotReadyMsg = msg;
         inewsStatus(`${longWait ? "⚠" : "⏳"} ${msg}`, longWait ? "error" : "warn");
-        if (longWait && !S.guardWaitLogged) {
-          S.guardWaitLogged = true;
-          logDecision(`[等待文件] ${msg}`);
-        }
+        noteOnce("collab-not-ready", `[等待文件] ${msg}`);
+        App.renderCutWatch?.();
         return;
       }
       if (res.action === "retry_observe") {
+        S.collabNotReadyMsg = "";
+        noteOnce("collab-not-ready", "");
         S.observeCompareError = String(err);
         inewsStatus(
           `⚠ 僅比對模式無法比對協作文件（下一輪會自動重試，請確認協作工具視窗已開啟並登入）：${err}`,
@@ -534,6 +549,8 @@
         App.renderCutWatch?.();
         return;
       }
+      S.collabNotReadyMsg = "";
+      noteOnce("collab-not-ready", "");
       stopInewsAuto(`⚠ 無法比對協作文件，自動刷新已停止：${err}\n請先「開啟協作工具」並登入，再重新打開「自動刷新」。`);
       return;
     }
@@ -933,8 +950,9 @@
     S.writeSessionRestorePending = true;
     S.collabDocReady = false;
     S.collabWaitLogged = false;
-    S.guardWaitLogged = false;
+    S.collabNotReadyMsg = "";
     S.compareTimeoutStreak = 0;
+    noteOnce("collab-not-ready", "");
     inewsStatus(
       `自動刷新已開啟，每 ${S.inewsCfg.poll_seconds} 秒讀一次 iNEWS。` +
         (S.inewsCfg.observe_only

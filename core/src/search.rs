@@ -12,6 +12,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use crate::text_fold::fold_lower_ws;
+
 /// 索引裡的一則稿。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -96,20 +98,40 @@ pub fn air_time_in_window(air_time: &str, from: &str, to: &str) -> bool {
 }
 
 pub fn stories_in_window(day: &SearchDay, from: &str, to: &str) -> Vec<(String, SearchEntry)> {
+    stories_in_window_for_show(day, from, to, None)
+}
+
+/// 晚報用：限制只掃 `show` 節次（例 `"1800"`），避免前一節未播出的預備稿累積時間溢進晚報時段。
+pub fn stories_in_window_for_show(
+    day: &SearchDay,
+    from: &str,
+    to: &str,
+    show: Option<&str>,
+) -> Vec<(String, SearchEntry)> {
+    let target = show.map(str::trim).filter(|s| !s.is_empty());
     let mut out: Vec<(String, SearchEntry)> = Vec::new();
-    for (show, stories) in &day.shows {
+    for (cur_show, stories) in &day.shows {
+        if let Some(wanted) = target {
+            if cur_show != wanted {
+                continue;
+            }
+        }
         for s in stories {
             if !air_time_in_window(&s.air_time, from, to) {
                 continue;
             }
             let key = crate::text_fold::fold_lower_ws(&s.slug);
             // 只在同一個時段窗內比最新版本，避免窗外重存（例如 19:45）把窗內已播（18:45）的版本吃掉。
-            let newer = stories
+            let newer = stories.iter().any(|o| {
+                air_time_in_window(&o.air_time, from, to)
+                    && crate::text_fold::fold_lower_ws(&o.slug) == key
+                    && o.updated > s.updated
+            });
+            let dup = out
                 .iter()
-                .any(|o| air_time_in_window(&o.air_time, from, to) && crate::text_fold::fold_lower_ws(&o.slug) == key && o.updated > s.updated);
-            let dup = out.iter().any(|(sh, o)| sh == show && crate::text_fold::fold_lower_ws(&o.slug) == key);
+                .any(|(sh, o)| sh == cur_show && crate::text_fold::fold_lower_ws(&o.slug) == key);
             if !newer && !dup {
-                out.push((show.clone(), s.clone()));
+                out.push((cur_show.clone(), s.clone()));
             }
         }
     }

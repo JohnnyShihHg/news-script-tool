@@ -245,16 +245,22 @@ def render_spans(segs: list[Segment], spans: list[RenderSpan], bar_png: str, out
     if not spans:
         raise ValueError("沒有可輸出的影片區段")
     out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.stem}.part{out.suffix or '.mp4'}")
     work = Path(tempfile.mkdtemp(prefix="evrender_"))
     dur = sum(max(sp.end - sp.start, 0.0) for sp in spans)
     timeout = ffmpeg_timeout(dur, minimum=120.0, factor=1.5, overhead=60.0)
     try:
         run_with_cuda_fallback(
-            lambda un, uc: _build_render_spans_cmd(segs, spans, bar_png, out, work, ffmpeg, audio_track, un, uc),
+            lambda un, uc: _build_render_spans_cmd(segs, spans, bar_png, tmp, work, ffmpeg, audio_track, un, uc),
             ffmpeg, nvenc=nvenc, cuda=cuda, run_fn=subprocess.run, timeout=timeout,
         )
+        os.replace(tmp, out)
         return out
     finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         shutil.rmtree(work, ignore_errors=True)
 
 

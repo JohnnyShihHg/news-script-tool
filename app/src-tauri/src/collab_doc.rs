@@ -762,6 +762,20 @@ pub async fn compare_with_collab_doc(
     }
     drop(last);
 
+    if days.today.is_some() || header_to_add.is_some() {
+        let to_save = {
+            let mut st = lock_or_recover(&state.inews);
+            st.mark_sweeps_compared(&today).then(|| st.saved(&today))
+        };
+        if let (Some(saved), Some(path)) =
+            (to_save, crate::storage::state_file("inews-session.json"))
+        {
+            if let Err(e) = crate::inews_cmds::save_inews_session(&path, &saved) {
+                log_decision(&format!("[錯誤] 更新 inews-session.json 失敗：{e}"));
+            }
+        }
+    }
+
     Ok(CompareDto {
         results,
         day: CompareDayDto {
@@ -782,6 +796,7 @@ pub struct EveningMatchDto {
     slug: String,
     status: String, // "hit" | "no_online" | "not_found"
     matched_line: Option<String>,
+    doc_title: Option<String>,
 }
 
 #[tauri::command]
@@ -792,12 +807,16 @@ pub async fn compare_evening(
     slugs: Vec<String>,
     mmdd: String,
 ) -> Result<Vec<EveningMatchDto>, String> {
-    use news_script_core::doc_match::{date_section, match_evening, EveningStatus};
+    use news_script_core::doc_match::{date_section, extract_doc_titles, match_evening, EveningStatus};
     require_main_window(&window)?;
     let doc_text = scrape_collab_text(&app, &state).await?;
     let section = date_section(&doc_text, &mmdd).ok_or_else(|| {
         format!("協作文件裡找不到 {mmdd} 的日期分隔線（========{mmdd}========），請確認日期。")
     })?;
+    let mut titles = std::collections::HashMap::new();
+    for entry in extract_doc_titles(&section) {
+        titles.insert(entry.header, entry.title);
+    }
     let markers = lock_or_recover(&state.config)
         .evening
         .no_online_markers
@@ -806,6 +825,10 @@ pub async fn compare_evening(
         .into_iter()
         .map(|slug| {
             let r = match_evening(&slug, &section, &markers);
+            let doc_title = r
+                .matched_line
+                .as_deref()
+                .and_then(|line| titles.get(line).cloned());
             EveningMatchDto {
                 slug,
                 status: match r.status {
@@ -815,6 +838,7 @@ pub async fn compare_evening(
                 }
                 .to_string(),
                 matched_line: r.matched_line,
+                doc_title,
             }
         })
         .collect())

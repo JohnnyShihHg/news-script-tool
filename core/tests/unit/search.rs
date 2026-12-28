@@ -148,6 +148,40 @@ fn the_evening_window_includes_both_ends_and_only_the_latest_version() {
 }
 
 #[test]
+fn evening_window_filtered_by_show_excludes_previous_show_overflow() {
+    let mut d = SearchDay { date: "2026-12-28".into(), ..Default::default() };
+    let at = |slug: &str, id: &str, air: &str, updated: &str| SearchEntry {
+        updated: updated.into(),
+        ..entry(slug, id, air)
+    };
+    d.merge(
+        "1700",
+        vec![
+            at("合成甲1800", "P:1", "18:33:57", "2026-12-28 15:09:24"),
+            at("合成乙1800", "P:2", "18:53:50", "2026-12-28 13:45:12"),
+        ],
+    );
+    d.merge(
+        "1800",
+        vec![
+            at("合成丙1800", "Q:1", "18:31:20", "2026-12-28 18:31:07"),
+            at("合成乙1800", "Q:2", "19:21:53", "2026-12-28 19:20:33"),
+        ],
+    );
+    // 不指定節次時維持舊行為（兩節都會出現）；指定 1800 時排除 1700 溢出的草稿
+    assert_eq!(stories_in_window(&d, "18:30", "19:30").len(), 4);
+    let only_1800 = stories_in_window_for_show(&d, "18:30", "19:30", Some("1800"));
+    let got: Vec<(&str, &str, &str)> = only_1800
+        .iter()
+        .map(|(sh, s)| (sh.as_str(), s.slug.as_str(), s.air_time.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [("1800", "合成丙1800", "18:31:20"), ("1800", "合成乙1800", "19:21:53")]
+    );
+}
+
+#[test]
 fn story_file_names_are_safe() {
     assert_eq!(story_file_name("0000ABCD:00001234", "00005678").as_deref(), Some("0000ABCD_00001234_00005678.nsml"));
     assert_eq!(story_file_name("../x:y", "1/2").as_deref(), Some("x_y_12.nsml"));

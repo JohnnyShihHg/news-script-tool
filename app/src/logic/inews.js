@@ -562,7 +562,9 @@
     const carried = (previous ?? []).filter((p) => {
       if (!p.inews || p.inews.hold || freshIds.has(p.id) || fullFreshShows.has(p.inews.show)) return false;
       if (p.inews.compareAfterHold) return true;
-      if (!carryPending) return false;
+      if (!carryPending) {
+        return p.matchStatus == null && canOutputBucket(p.bucket);
+      }
       return isPendingWrite(p, writtenKeys) || (carryUnreviewed && isUnreviewedUnknown(p));
     });
     return [...carried, ...merged];
@@ -1004,10 +1006,11 @@
     return false;
   }
 
-  function cutRefreshNote({ cutWatchRunning, mode, show, credError, compareError } = {}) {
+  function cutRefreshNote({ cutWatchRunning, mode, show, credError, compareError, notReady } = {}) {
     if (!cutWatchRunning) return "";
     if (credError) return `⚠ ${credError}`;
     if (compareError) return "⚠ 協作比對失敗（將自動重試）";
+    if (notReady) return "⏳ 協作視窗尚未就緒，暫停比對";
     if (mode === "full") return show ? `iNEWS 自動刷新中（${show}）` : "iNEWS 自動刷新中";
     if (mode === "observe") return show ? `iNEWS 僅比對中（${show}）` : "iNEWS 僅比對中";
     return "";

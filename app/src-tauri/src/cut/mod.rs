@@ -12,7 +12,10 @@ use day_ops::{
     save_review, write_request, Sender,
 };
 #[cfg(test)]
-use media::{iso_day, last_json_line, media_name, old_cutter_hint, trim_previews, valid_iso_day, FRAME};
+use media::{
+    cleanup_part_mp4s, iso_day, last_json_line, media_name, old_cutter_hint, trim_previews,
+    valid_iso_day, EveningCutState, FRAME,
+};
 #[cfg(test)]
 use watch_video::{parse_range, percent_decode, serve_video, watch_view};
 

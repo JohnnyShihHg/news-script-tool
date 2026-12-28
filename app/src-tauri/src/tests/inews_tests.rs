@@ -1236,6 +1236,7 @@ fn p0_4_previous_sweep_pending_and_atomic_session_persistence() {
         last_show: Some("0900".into()),
         swept_for: Some("0900".into()),
         followed: vec!["0800".into(), "0900".into()],
+        uncompared_sweeps: vec![],
     }));
     let r = backend_only.fetch(&c, &pw, hm(9, 10), auto(true)).unwrap();
     assert_eq!(r.meta.closed_show, None);
@@ -1249,6 +1250,7 @@ fn p0_4_previous_sweep_pending_and_atomic_session_persistence() {
         last_show: Some("0800".into()),
         swept_for: Some("0800".into()),
         followed: vec!["0800".into()],
+        uncompared_sweeps: vec![],
     }));
     let r = waiting.fetch(&c, &pw, hm(8, 56), auto(true)).unwrap();
     assert_eq!(r.meta.closed_show, None);
@@ -1268,6 +1270,7 @@ fn p0_4_previous_sweep_pending_and_atomic_session_persistence() {
         last_show: Some("0900".into()),
         swept_for: Some("0900".into()),
         followed: vec!["0800".into(), "0900".into()],
+        uncompared_sweeps: vec![],
     };
     crate::inews_cmds::save_inews_session(&session_path, &saved).unwrap();
     assert!(session_path.exists());
@@ -1306,4 +1309,71 @@ fn p0_4_previous_sweep_pending_and_atomic_session_persistence() {
     assert!(crate::inews_cmds::save_inews_session(&bad_target, &saved).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uncompared_sweeps_persist_across_restart_until_marked_compared() {
+    let server = two_shows(None);
+    let mut c = cfg(server.port);
+    c.sweep_delay_minutes = 10;
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    // 08:51 開始跟 0800 → 08:55:30 換節 → 09:05 補掃 0800（協作視窗未就緒，尚未呼叫 mark_sweeps_compared）
+    let today = broadcast_days(taipei_now(), &c.broadcast_day_start).0;
+    let other_day = if today == "1229" { "1230" } else { "1229" };
+    let mut st = InewsState::default();
+    st.fetch(&c, &pw, hm(8, 51), auto(true)).unwrap();
+    st.fetch(&c, &pw, hm(8, 55) + 30, auto(false)).unwrap();
+    let r = st.fetch(&c, &pw, hm(9, 5), auto(false)).unwrap();
+    assert_eq!(r.meta.closed_show.as_deref(), Some("0800"));
+    let saved_before_compare = st.saved(&today);
+    assert_eq!(saved_before_compare.uncompared_sweeps, vec!["0800".to_string()]);
+    st.drop_session();
+
+    // 舊格式（沒有 uncompared_sweeps 欄位）仍可正常解析
+    let legacy: SavedSession =
+        serde_json::from_str(&format!(
+            r#"{{"day":"{today}","last_show":"0900","swept_for":"0900","followed":["0800","0900"]}}"#
+        ))
+        .unwrap();
+    assert!(legacy.uncompared_sweeps.is_empty());
+
+    // 重開後還沒收到 0800 前呼叫 mark_sweeps_compared：不可提前清掉 uncompared_sweeps
+    let mut reopened = InewsState::default();
+    reopened.set_resume(Some(saved_before_compare.clone()));
+    assert!(!reopened.mark_sweeps_compared(&today));
+    let r = reopened.fetch(&c, &pw, hm(9, 6), auto(true)).unwrap();
+    assert_eq!(r.meta.show, "0900");
+    assert!(
+        r.log_line.contains("補回未完成比對的補掃 0800"),
+        "重開應補回未完成比對的補掃 0800：{}",
+        r.log_line
+    );
+    assert!(
+        r.meta.stories.iter().any(|s| s.show == "0800" && s.file_name.starts_with("合成早安稿0800")),
+        "重開應重新載入 0800 已播出稿件"
+    );
+    assert!(
+        r.ranges.iter().any(|rg| rg.show == "0800"),
+        "ranges 應包含 0800 供 same_show_in_doc 比對"
+    );
+    assert_eq!(reopened.saved(&today).uncompared_sweeps, vec!["0800".to_string()]);
+
+    // 播出日不符時不可清掉今天的 uncompared_sweeps
+    assert!(!reopened.mark_sweeps_compared(other_day));
+    assert_eq!(reopened.saved(&today).uncompared_sweeps, vec!["0800".to_string()]);
+
+    // 協作比對完成後標記已比對，即從 uncompared_sweeps 清除
+    assert!(reopened.mark_sweeps_compared(&today));
+    let saved_after_compare = reopened.saved(&today);
+    assert!(saved_after_compare.uncompared_sweeps.is_empty());
+    reopened.drop_session();
+
+    // 再次重開後不應重複補回 0800
+    let mut reopened_again = InewsState::default();
+    reopened_again.set_resume(Some(saved_after_compare));
+    let r = reopened_again.fetch(&c, &pw, hm(9, 7), auto(true)).unwrap();
+    assert!(!r.log_line.contains("補回未完成比對的補掃 0800"));
+    assert!(r.meta.stories.iter().all(|s| s.show != "0800"));
 }

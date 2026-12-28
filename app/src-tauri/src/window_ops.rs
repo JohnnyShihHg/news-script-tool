@@ -158,9 +158,15 @@ pub(crate) fn on_main_window_event(window: &tauri::Window, event: &tauri::Window
                     log_window_error("記住視窗大小", e);
                 }
             }
+            let _ = crate::cut::media::cancel_evening_cut_state(
+                &window.app_handle().state::<crate::AppState>(),
+            );
             close_secondary_windows(window.label(), window.app_handle());
         }
         tauri::WindowEvent::Destroyed => {
+            let _ = crate::cut::media::cancel_evening_cut_state(
+                &window.app_handle().state::<crate::AppState>(),
+            );
             close_secondary_windows(window.label(), window.app_handle());
         }
         _ => {}

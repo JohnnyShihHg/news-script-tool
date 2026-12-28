@@ -867,7 +867,9 @@ select {
 .ev-output-head { font-size: var(--fs-s); color: var(--muted); margin-bottom: 6px; }
 .ev-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: var(--fs-l); line-height: 1.7; color: var(--text); }
 .ev-group + .ev-group { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border); }
-.ev-group-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; font-size: var(--fs-s); color: var(--muted); }
+.ev-group-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; font-size: var(--fs-s); color: var(--muted); user-select: none; }
+.ev-group-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.ev-group-btn { font-size: var(--fs-s); padding: 2px 8px; }
 #evStatus { white-space: pre-line; }
 .ev-tagline { width: 100%; margin-top: 4px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 5px 8px; font-size: var(--fs-l); background: var(--input-bg); color: var(--text); }
 .ev-slugs .ev-pre { font-family: var(--mono); color: var(--muted); font-size: var(--fs-m); }

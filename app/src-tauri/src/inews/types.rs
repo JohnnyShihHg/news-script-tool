@@ -63,6 +63,9 @@ pub struct SavedSession {
     /// 這個播出日跟過的非停播節次（重開後定時複查接續用）。
     #[serde(default)]
     pub followed: Vec<String>,
+    /// 已補掃但尚未完成協作文件比對的節次（重開後重新補回，避免漏記 `[別台寫入]`）。
+    #[serde(default)]
+    pub uncompared_sweeps: Vec<String>,
 }
 
 /// 一則被選中的稿件，給前端做單則變動偵測。

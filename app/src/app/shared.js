@@ -55,7 +55,7 @@
     bulkHoldSeconds: 0,
     collabDocReady: false,
     collabWaitLogged: false,
-    guardWaitLogged: false,
+    collabNotReadyMsg: "",
     compareTimeoutStreak: 0,
     vanishStreaks: new Map(),
     writeSync: { writtenAt: new Map(), synced: new Set(), deleted: new Set(), deletedSlugs: new Set() },

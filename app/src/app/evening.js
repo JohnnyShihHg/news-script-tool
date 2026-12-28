@@ -18,6 +18,7 @@
 
   let evItems = [];
   let evGroupTags = {};
+  const evEditingTagKeys = new Set();
   let evItemsDate = "";
   let eveningOpts = {};
   let eveningBlockedStyles = [];
@@ -26,6 +27,7 @@
   let evStateLoaded = false;
   let evGroupRun = false;
   let evCutRun = false;
+  let evCutStopping = false;
   let evCutOutDir = "";
 
   const EV_STATUS_LABEL = {
@@ -155,7 +157,7 @@
       evStatus("⚠ 請先選擇日期。", true);
       return;
     }
-    evStatus("抓晚報稿中：先找這台電腦的紀錄，沒有的話直接讀 iNEWS…");
+    evStatus("抓晚報稿中：今天優先直讀 iNEWS 晚報節次，離線或過去日期改讀本地紀錄…");
     let res;
     try {
       res = await invoke("load_evening_from_records", { date });
@@ -172,10 +174,13 @@
   }
 
   async function applyEveningSummary(summary, date, note) {
-    const fresh = L.sortByTime(summary.entries.map(L.eveningItemFromDto).filter(Boolean));
+    const fresh = L.dedupeEveningItems(L.sortByTime(summary.entries.map(L.eveningItemFromDto).filter(Boolean)));
     const sameDay = evItemsDate === date;
     evItems = sameDay ? L.mergeEveningEdits(fresh, evItems) : fresh;
-    if (!sameDay) evGroupTags = {};
+    if (!sameDay) {
+      evGroupTags = {};
+      evEditingTagKeys.clear();
+    }
     evItemsDate = date;
     renderEvening();
     saveEveningSoon();
@@ -206,6 +211,9 @@
         item.status = status;
         item.matchedLine = r.matched_line;
         item.included = included;
+        if (r.doc_title && !String(item.title ?? "").trim()) {
+          item.title = L.resolveEveningTitle(item.title, r.doc_title);
+        }
       }
       evItemsDate = date;
       const hits = evItems.filter((i) => i.included).length;
@@ -279,6 +287,7 @@
           : `✅ 已替 ${groups.length} 組產生關鍵字（共送出 ${groups.length} 次請求）。`,
         failed.length > 0,
       );
+      if (failed.length === 0) evEditingTagKeys.clear();
     } catch (err) {
       hideProgress();
       evStatus(`⚠ 產生關鍵字失敗：${err}`, true);
@@ -320,12 +329,24 @@
           stopDl();
         }
       }
+      if (evCutStopping) {
+        evStatus(L.formatEveningCutSummary({ cancelled: true }), false);
+        logDecision("[晚報剪輯] 已於啟動前緊急停止");
+        return;
+      }
       evStatus(`晚報剪輯中（${date}，共 ${groups.length} 支）：正在定位主播與 SOT…`);
       logDecision(`[晚報剪輯] 開始 ${date}（${groups.length} 支）`);
       stopProgress = await listen("evening-cut-progress", (e) => {
         if (e.payload) evStatus(`晚報剪輯中：${e.payload}`);
       });
       const res = await invoke("cut_evening", { date });
+      if (res?.cancelled) {
+        evCutOutDir = res.output_dir || evCutOutDir;
+        const msg = L.formatEveningCutSummary(res);
+        evStatus(msg, false);
+        logDecision("[晚報剪輯] 已緊急停止");
+        return;
+      }
       evCutOutDir = res.output_dir || "";
       const msg = L.formatEveningCutSummary(res);
       const hasWarn = Boolean(res.warning || (Array.isArray(res.still_recording) && res.still_recording.length > 0));
@@ -338,7 +359,25 @@
     } finally {
       if (stopProgress) stopProgress();
       evCutRun = false;
+      evCutStopping = false;
       renderEveningOutput();
+    }
+  }
+
+  async function cancelEveningCut() {
+    if (!evCutRun || evCutStopping) return;
+    evCutStopping = true;
+    renderEveningOutput();
+    evStatus("⏹ 正在緊急停止晚報剪輯與轉檔…");
+    logDecision("[晚報剪輯] 使用者按下緊急停止");
+    try {
+      await invoke("cut_evening_cancel");
+    } catch (err) {
+      evCutStopping = false;
+      renderEveningOutput();
+      const msg = `⚠ 緊急停止晚報剪輯失敗：${err}`;
+      evStatus(msg, true);
+      logDecision(`[晚報剪輯] 緊急停止失敗：${err}`);
     }
   }
 
@@ -391,7 +430,7 @@
     const entry = evGroupTags[key];
     const value = entry?.manual ?? L.groupTagLine(entry);
     return `<input type="text" class="ev-tagline" data-key="${escapeHtml(key)}" value="${escapeHtml(value)}"
-      placeholder="按「產生關鍵字」產生這組的 hashtag，或直接輸入（例：#烏龜翻#牛肉麵）" />`;
+      placeholder="輸入這組的 hashtag（例：#烏龜翻#牛肉麵），按 Enter 完成" />`;
   }
 
   function renderEveningOutput() {
@@ -399,14 +438,23 @@
     const text = L.buildEveningText(evItems, opts);
     const groups = L.eveningGroups(evItems);
     el("evPreview").innerHTML = groups
-      .map((group, g) => `
-          <div class="ev-group">
+      .map((group, g) => {
+        const key = L.groupKey(group);
+        const editing = evEditingTagKeys.has(key);
+        const fullText = L.buildEveningGroupText(group, opts);
+        return `
+          <div class="ev-group" data-key="${escapeHtml(key)}">
             <div class="ev-group-head">
               <span>${groups.length > 1 ? `第 ${g + 1} 組・` : ""}${group.length} 則</span>
+              <span class="ev-group-actions">
+                <button type="button" class="ev-group-btn ev-group-edit" data-key="${escapeHtml(key)}">${editing ? "完成" : "編輯關鍵字"}</button>
+                <button type="button" class="ev-group-btn ev-group-copy" data-key="${escapeHtml(key)}">複製這組</button>
+              </span>
             </div>
-            <pre class="ev-pre">${escapeHtml(L.buildEveningGroupHead(group, opts))}</pre>
-            ${groupTagInputHtml(group)}
-          </div>`)
+            <pre class="ev-pre">${escapeHtml(fullText)}</pre>
+            ${editing ? groupTagInputHtml(group) : ""}
+          </div>`;
+      })
       .join("");
     const btn = el("evGenKeywordsBtn");
     btn.disabled = !S.hasApiKey || evGroupRun || groups.length === 0;
@@ -417,6 +465,12 @@
     const cutBtn = el("evCutBtn");
     cutBtn.disabled = evCutRun || groups.length === 0;
     cutBtn.textContent = evCutRun ? "剪輯中…" : groups.length > 1 ? `剪輯晚報（${groups.length} 支）` : "剪輯晚報";
+    const stopBtn = el("evCutStopBtn");
+    if (stopBtn) {
+      stopBtn.classList.toggle("hidden", !evCutRun);
+      stopBtn.disabled = !evCutRun || evCutStopping;
+      stopBtn.textContent = evCutStopping ? "停止中…" : "⏹ 緊急停止";
+    }
     el("evOpenCutDirBtn").classList.toggle("hidden", !evCutOutDir);
     el("evSlugs").textContent = L.buildEveningSlugList(evItems);
     el("evOutput").classList.toggle("hidden", !text);
@@ -442,10 +496,54 @@
       const entry = evGroupTags[key] ?? { auto: [], manual: null };
       entry.manual = input.value.trim() === "" ? null : input.value;
       evGroupTags[key] = entry;
-      const copyable = L.buildEveningText(evItems, evOutputOpts());
+      const opts = evOutputOpts();
+      const group = L.findEveningGroupByKey(evItems, key);
+      const pre = input.closest(".ev-group")?.querySelector(".ev-pre");
+      if (group && pre) {
+        pre.textContent = L.buildEveningGroupText(group, opts);
+      }
+      const copyable = L.buildEveningText(evItems, opts);
       el("evCopyBtn").disabled = !copyable;
       el("evSaveBtn").disabled = !copyable;
       saveEveningSoon();
+    });
+
+    el("evPreview").addEventListener("keydown", (e) => {
+      const input = e.target.closest(".ev-tagline");
+      if (!input) return;
+      if ((e.key === "Enter" || e.key === "Escape") && !e.isComposing) {
+        e.preventDefault();
+        evEditingTagKeys.delete(input.dataset.key);
+        renderEveningOutput();
+      }
+    });
+
+    el("evPreview").addEventListener("click", async (e) => {
+      const copyBtn = e.target.closest(".ev-group-copy");
+      if (copyBtn) {
+        const group = L.findEveningGroupByKey(evItems, copyBtn.dataset.key);
+        if (!group) return;
+        await navigator.clipboard.writeText(L.buildEveningGroupText(group, evOutputOpts()));
+        copyBtn.textContent = "已複製！";
+        setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = "複製這組"; }, 1200);
+        return;
+      }
+      const editBtn = e.target.closest(".ev-group-edit");
+      if (editBtn) {
+        const key = editBtn.dataset.key;
+        const willEdit = !evEditingTagKeys.has(key);
+        if (willEdit) evEditingTagKeys.add(key);
+        else evEditingTagKeys.delete(key);
+        renderEveningOutput();
+        if (willEdit) {
+          const input = [...el("evPreview").querySelectorAll(".ev-tagline")].find((n) => n.dataset.key === key);
+          if (input) {
+            input.focus();
+            const len = input.value.length;
+            input.setSelectionRange(len, len);
+          }
+        }
+      }
     });
 
     el("evList").addEventListener("input", (e) => {
@@ -490,6 +588,7 @@
     el("evCompareBtn").addEventListener("click", () => compareEvening());
     el("evGenKeywordsBtn").addEventListener("click", generateEveningGroupKeywords);
     el("evCutBtn").addEventListener("click", runEveningCut);
+    el("evCutStopBtn").addEventListener("click", cancelEveningCut);
     el("evOpenCutDirBtn").addEventListener("click", async () => {
       if (!evCutOutDir) return;
       try {
@@ -501,6 +600,7 @@
     el("evClearBtn").addEventListener("click", () => {
       evItems = [];
       evGroupTags = {};
+      evEditingTagKeys.clear();
       el("evStatus").classList.add("hidden");
       renderEvening();
       saveEveningSoon();

@@ -271,6 +271,50 @@ class EveningLogicTests(unittest.TestCase):
         self.assertEqual(ren3, [["合成晚報0", "合成晚報1"]])
         self.assertEqual(rep3.get("still_recording", []), [])
 
+    def test_render_spans_writes_part_file_atomically_and_cleans_up_on_error(self) -> None:
+        from unittest import mock
+        from news_cut import evening
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "1228_合成晚報_1.mp4"
+            part = root / "1228_合成晚報_1.part.mp4"
+            spans = [evening.RenderSpan(0.0, 10.0, "00:00:00", "00:00:10", ["合成甲"])]
+
+            seen_targets: list[Path] = []
+
+            def fake_ok(cmd_builder, *_a, **_k):
+                cmd = cmd_builder(False, False)
+                dst = Path(cmd[-1])
+                seen_targets.append(dst)
+                dst.write_bytes(b"mp4data")
+
+            with (
+                mock.patch.object(evening, "_build_render_spans_cmd", lambda _s, _sp, _b, dst, *_a: ["ffmpeg", str(dst)]),
+                mock.patch.object(evening, "run_with_cuda_fallback", fake_ok),
+            ):
+                evening.render_spans([], spans, "bar.png", out, "ffmpeg")
+
+            self.assertEqual(seen_targets, [part])
+            self.assertTrue(out.is_file())
+            self.assertEqual(out.read_bytes(), b"mp4data")
+            self.assertFalse(part.exists())
+
+            def fake_fail(cmd_builder, *_a, **_k):
+                cmd = cmd_builder(False, False)
+                Path(cmd[-1]).write_bytes(b"partial")
+                raise RuntimeError("ffmpeg killed")
+
+            with (
+                mock.patch.object(evening, "_build_render_spans_cmd", lambda _s, _sp, _b, dst, *_a: ["ffmpeg", str(dst)]),
+                mock.patch.object(evening, "run_with_cuda_fallback", fake_fail),
+            ):
+                with self.assertRaises(RuntimeError):
+                    evening.render_spans([], spans, "bar.png", out, "ffmpeg")
+
+            self.assertFalse(part.exists(), "失敗時必須清除 .part.mp4 暫存檔")
+            self.assertEqual(out.read_bytes(), b"mp4data", "失敗時不得破壞既有成品")
+
 
 if __name__ == "__main__":
     unittest.main()
