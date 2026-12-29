@@ -31,6 +31,7 @@
   const EV_STATUS_LABEL = {
     hit: "命中",
     no_online: "標記不上網",
+    unclaimed: "前面空白",
     not_found: "當天區塊沒有",
     note_no_upload: "備註勿上網",
     style_excluded: "樣式不上晚報",

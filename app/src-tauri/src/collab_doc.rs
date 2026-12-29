@@ -794,7 +794,7 @@ pub async fn compare_with_collab_doc(
 #[derive(Serialize)]
 pub struct EveningMatchDto {
     slug: String,
-    status: String, // "hit" | "no_online" | "not_found"
+    status: String, // "hit" | "no_online" | "unclaimed" | "not_found"
     matched_line: Option<String>,
     doc_title: Option<String>,
 }
@@ -834,6 +834,7 @@ pub async fn compare_evening(
                 status: match r.status {
                     EveningStatus::Hit => "hit",
                     EveningStatus::NoOnline => "no_online",
+                    EveningStatus::Unclaimed => "unclaimed",
                     EveningStatus::NotFound => "not_found",
                 }
                 .to_string(),

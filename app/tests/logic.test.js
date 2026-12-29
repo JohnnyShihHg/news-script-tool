@@ -790,6 +790,10 @@ test("evening blocks non-SOT studio styles and decideEveningMatch unchecks them 
     { status: "no_online", included: false }
   );
   assert.deepEqual(
+    L.decideEveningMatch("unclaimed", { slug: "合成新聞1800", style: "SOT", group: "生", marker: "" }, opts),
+    { status: "unclaimed", included: false }
+  );
+  assert.deepEqual(
     L.decideEveningMatch("not_found", { slug: "合成流星報導", style: "改BS", group: "", marker: "" }, opts),
     { status: "not_found", included: false }
   );
@@ -4719,6 +4723,7 @@ test("P2-17: eveningStatusClass whitelists status classes and cssEscape safely e
   assert.equal(L.eveningStatusClass("note_no_upload"), "no_online");
   assert.equal(L.eveningStatusClass("style_excluded"), "no_online");
   assert.equal(L.eveningStatusClass("special_excluded"), "no_online");
+  assert.equal(L.eveningStatusClass("unclaimed"), "no_online");
   assert.equal(L.eveningStatusClass(null), "pending");
   assert.equal(L.eveningStatusClass(`"><img src=x onerror=alert(1)>`), "pending");
 

@@ -28,7 +28,7 @@
       importedTitle: f.title ?? "",
       body: f.body ?? "",
       keywords: "",
-      status: null, // null | "hit" | "no_online" | "not_found"
+      status: null, // null | "hit" | "no_online" | "unclaimed" | "not_found"
       matchedLine: null,
       included: false,
       keywordStatus: "idle",
@@ -266,7 +266,7 @@
 
   /** 晚報卡片狀態 badge class 白名單：防止受污染狀態字串注入 HTML 屬性。 */
   function eveningStatusClass(status) {
-    if (["note_no_upload", "style_excluded", "special_excluded"].includes(status)) return "no_online";
+    if (["note_no_upload", "style_excluded", "special_excluded", "unclaimed"].includes(status)) return "no_online";
     return EVENING_STATUS_CLASSES.has(status) ? status : "pending";
   }
 

@@ -9,10 +9,12 @@ static BRACKET_TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\([^()]*\)|„Äê[^„
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EveningStatus {
-    /// In the day's section and online (unprefixed or uploaded codes like YH / 00 / UP).
+    /// In the day's section and online (uploaded codes like YH / 00 / UP / **).
     Hit,
     /// In the day's section, but a bracketed tag or configured marker means not online.
     NoOnline,
+    /// In the day's section, but nothing precedes the slug (unclaimed / not uploaded yet).
+    Unclaimed,
     /// Not in the day's section at all.
     NotFound,
 }
@@ -55,7 +57,9 @@ pub fn match_evening(slug: &str, section_text: &str, no_online_markers: &[String
         let hay = fold_whitespace(line);
         if let Some(idx) = find_evening_slug(&hay, &needle) {
             let prefix = &hay[..idx];
-            let status = if has_bracket_tag(prefix) || markers.iter().any(|m| prefix.contains(m.as_str())) {
+            let status = if prefix.trim().is_empty() {
+                EveningStatus::Unclaimed
+            } else if has_bracket_tag(prefix) || markers.iter().any(|m| prefix.contains(m.as_str())) {
                 EveningStatus::NoOnline
             } else {
                 EveningStatus::Hit

@@ -19,7 +19,7 @@ YH 合成已上傳新聞1200 SOT 12:20:00
 （國際）合成外電新聞1200 SOT 12:30:00
 (抓新) 合成重貼新聞1200 SOT 12:40:00
 ======1800
-合成跨日新聞1800 SOT 18:00:00
+YH 合成跨日新聞1800 SOT 18:00:00
 ========1018========
 合成明日新聞0600 SOT 06:00:00
 ";
@@ -56,9 +56,27 @@ fn a_time_slot_divider_is_not_a_date_divider() {
 }
 
 #[test]
-fn plain_line_in_the_day_is_a_hit() {
+fn unprefixed_line_is_unclaimed_and_not_included() {
     let r = match_evening("合成排隊新聞1200", &section(), &markers());
-    assert_eq!(r.status, EveningStatus::Hit);
+    assert_eq!(r.status, EveningStatus::Unclaimed);
+    assert_eq!(r.matched_line.as_deref(), Some("合成排隊新聞1200 SOT 12:06:50 生活"));
+    for line in [
+        "合成未領稿新聞1800 SOT",
+        "   合成未領稿新聞1800 SOT",
+        "　　合成未領稿新聞1800 SOT",
+    ] {
+        let m = match_evening("合成未領稿新聞1800", line, &markers());
+        assert_eq!(m.status, EveningStatus::Unclaimed, "{line:?}");
+        assert_eq!(m.matched_line.as_deref(), Some(line.trim()), "{line:?}");
+    }
+}
+
+#[test]
+fn last_matching_line_wins_between_unclaimed_and_uploaded() {
+    let claimed_later = "合成重寫新聞1800 SOT\nYH 合成重寫新聞1800 SOT\n";
+    assert_eq!(match_evening("合成重寫新聞1800", claimed_later, &markers()).status, EveningStatus::Hit);
+    let unclaimed_later = "YH 合成重寫新聞1800 SOT\n合成重寫新聞1800 SOT\n";
+    assert_eq!(match_evening("合成重寫新聞1800", unclaimed_later, &markers()).status, EveningStatus::Unclaimed);
 }
 
 #[test]
@@ -84,6 +102,8 @@ fn any_bracketed_tag_means_it_never_went_online() {
         "（ＹＴ）合成平台新聞1800 SOT",
         "(x/threads) 合成平台新聞1800 SOT",
         "【勿上網】合成平台新聞1800 SOT",
+        "(AP)合成平台新聞1800 SOT",
+        "（ANN）合成平台新聞1800 SOT",
     ] {
         assert_eq!(match_evening("合成平台新聞1800", line, &markers()).status, EveningStatus::NoOnline, "{line}");
     }
