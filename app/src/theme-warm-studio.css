@@ -118,6 +118,11 @@
   color: #c0581c;
 }
 
+[data-theme="warm-studio"] .cut-tag.cut-deliver-paused {
+  background: #efeae2;
+  color: #7c6f60;
+}
+
 [data-theme="warm-studio"] .cut-tag.cut-deliver-err {
   background: var(--danger-bg);
   color: var(--danger);

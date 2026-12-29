@@ -138,8 +138,10 @@ def maintain_day_post_process(
     cfg: dict,
     log,
     now: datetime,
+    *,
+    run_deliver: bool = True,
 ) -> None:
-    """Sync collab titles, render confirmed holds, promote confirmed clips, and deliver for one day."""
+    """Sync collab titles, render confirmed holds, promote confirmed clips, and optionally deliver for one day."""
     if is_prev_day and not state_path(root, d_chk).exists():
         return
     from dataclasses import asdict
@@ -168,8 +170,9 @@ def maintain_day_post_process(
         write_json(state_path(root, d_chk), st)
     if report_dirty:
         write_report(root, d_chk, {k: Record(**v) for k, v in st.items()})
-    deliver.sync_delivered_names(root, d_chk, st, cfg["deliver_root"], log)
-    deliver.run(root, d_chk, st, rv, cfg["deliver_root"], log)
+    if run_deliver:
+        deliver.sync_delivered_names(root, d_chk, st, cfg["deliver_root"], log)
+        deliver.run(root, d_chk, st, rv, cfg["deliver_root"], log)
 
 
 def watch() -> None:
@@ -200,14 +203,17 @@ def watch() -> None:
                             "reason": ""})
     log(f"同步模式啟動（補 {since} 之後寫入的稿）")
     index = None
-    from . import proxy
-    from .render import has_nvenc
-    previews = proxy.Worker(root, day0, since, load_config, day_segments, has_nvenc, log)
-    previews.start()
     try:
         (root / "delivered" / "active.json").unlink()
     except OSError:
         pass
+    main_wake = threading.Event()
+    from . import deliver, proxy
+    from .render import has_nvenc
+    previews = proxy.Worker(root, day0, since, load_config, day_segments, has_nvenc, log)
+    previews.start()
+    deliverer = deliver.Worker(root, day0, load_config, log, main_wake=main_wake)
+    deliverer.start()
     crashed = False
     end_reason = ""
     try:
@@ -220,7 +226,8 @@ def watch() -> None:
             now = datetime.now()
             recs = {}
             try:
-                apply_requests(root, cfg, log, now)
+                if apply_requests(root, cfg, log, now):
+                    deliverer.notify()
             except Exception:
                 log(f"人工重剪處理失敗\n{traceback.format_exc()}")
             if now.minute == 0 and now.second < cfg["poll_seconds"] + 5:
@@ -234,6 +241,8 @@ def watch() -> None:
                     day0 = cur_day
                     since = cfg["watch_from"] or "00:00"
                     previews.day0, previews.since = day0, since
+                    deliverer.day0 = day0
+                    deliverer.notify()
                     status.write(day=day0.isoformat(), since=since)
             for d in (day0,):
                 try:
@@ -256,9 +265,10 @@ def watch() -> None:
                 except Exception:
                     log(f"處理 {d} 失敗\n{traceback.format_exc()}")
                 try:
-                    # Also deliver yesterday so morning reviews of the 24-show are not missed.
+                    # Also maintain yesterday so morning reviews of the 24-show are not missed.
                     for d_chk in (d - timedelta(days=1), d):
-                        maintain_day_post_process(root, d_chk, d_chk != d, cfg, log, now)
+                        maintain_day_post_process(root, d_chk, d_chk != d, cfg, log, now, run_deliver=False)
+                    deliverer.notify()
                 except Exception:
                     log(f"複製到上傳資料夾失敗\n{traceback.format_exc()}")
             status.write(round=f"{datetime.now():%H:%M:%S}", **{"from": cfg["watch_from"], "until": cfg["watch_until"]})
@@ -272,6 +282,9 @@ def watch() -> None:
             wake_flag = root / "delivered" / ".wake"
             for _ in range(max(int(cfg["poll_seconds"]), 1)):
                 if stop_flag.exists():
+                    break
+                if main_wake.is_set():
+                    main_wake.clear()
                     break
                 if wake_flag.exists():
                     try:
@@ -290,6 +303,7 @@ def watch() -> None:
         raise
     finally:
         previews.stop.set()
+        deliverer.close(timeout=10)
         try:
             (root / "delivered" / "active.json").unlink()
         except OSError:

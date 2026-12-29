@@ -35,7 +35,7 @@
 
   /**
    * 單則影片目前的搬移（複製到上傳資料夾）狀態。
-   * kind：`"none" | "queued" | "copying" | "retrying" | "stalled" | "error" | "done" | "skipped"`。
+   * kind：`"none" | "paused" | "queued" | "copying" | "retrying" | "stalled" | "error" | "done" | "skipped"`。
    */
   function cutDeliverState(slug, rec, review, opts) {
     const o = opts || {};
@@ -106,13 +106,15 @@
       const errKind = String(entry.error_kind || "io_error");
       const folder = String(entry.folder || "");
       const msg = String(entry.error || "搬移失敗，背景重試中");
+      const watchStopped = o.watchRunning === false;
+      const retrySuffix = watchStopped ? "（未啟動同步）" : "（重試搬移中）";
       return make("error", {
-        busy: true,
+        busy: !watchStopped,
         alert: true,
         folder,
         errorKind: errKind,
         tag: errKind === "disk_full" ? "空間不足" : errKind === "missing_dir" ? "無目標夾" : "搬移失敗",
-        rightBtn: errKind === "disk_full" ? "⚠ 空間不足（重試搬移中）" : "⚠ 搬移失敗（重試搬移中）",
+        rightBtn: errKind === "disk_full" ? `⚠ 空間不足${retrySuffix}` : `⚠ 搬移失敗${retrySuffix}`,
         text: msg,
         key: `${slug}|${errKind}|${entry.first_at || msg}`,
       });
@@ -132,11 +134,19 @@
       });
     }
     if (vouched && o.deliverEnabled) {
+      if (o.watchRunning === false) {
+        return make("paused", {
+          busy: false,
+          tag: "待搬移",
+          rightBtn: "⏸ 未啟動同步（待搬移）",
+          text: "已確認，但自動剪輯未啟動，啟動後才會自動搬移至上傳資料夾",
+        });
+      }
       return make("queued", {
         busy: true,
-        tag: "搬移中",
-        rightBtn: "🚚 搬移中…",
-        text: "已確認，等待背景搬移至上傳資料夾…",
+        tag: "等待搬移",
+        rightBtn: "⏳ 等待搬移…",
+        text: "已確認，排隊等待背景搬移至上傳資料夾…",
       });
     }
     return make("none");
@@ -192,6 +202,9 @@
     if (deliver) {
       if (deliver.kind === "error" || deliver.kind === "stalled") {
         return { text: deliver.tag || "搬移失敗", kind: "deliver-err" };
+      }
+      if (deliver.kind === "paused") {
+        return { text: deliver.tag || "待搬移", kind: "deliver-paused" };
       }
       if (deliver.kind === "copying" || deliver.kind === "retrying" || deliver.kind === "queued") {
         return { text: deliver.tag || "搬移中", kind: "moving" };

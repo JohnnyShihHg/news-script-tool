@@ -67,6 +67,11 @@
     loadCutDay();
   }
 
+  function cutWatchRunningForDeliver() {
+    if (!S.cutWatch) return undefined;
+    return Boolean(S.cutWatch.running || Date.now() < S.cutWatchStartingUntil);
+  }
+
   function cutDeliverFor(slug, rec, nowMs = Date.now()) {
     const day = L.cutDayKey(el("cutDate").value);
     return L.cutDeliverState(slug, rec, S.cutDay.reviews[slug], {
@@ -74,6 +79,7 @@
       delivered: S.cutDay.delivered,
       delivering: S.cutDay.delivering,
       deliverEnabled: S.cutDay.deliverEnabled,
+      watchRunning: cutWatchRunningForDeliver(),
       nowMs,
     });
   }
@@ -174,8 +180,8 @@
       loadCutDay();
       return;
     }
-    renderCut();
     await loadCutWatch();
+    renderCut();
     syncCutDeliverAlerts();
     cutScheduleReload();
   }
@@ -309,6 +315,7 @@
     if (btn) {
       btn.textContent = L.cutRightButtonText(right, deliver);
       btn.classList.toggle("deliver-moving", right && (deliver.kind === "queued" || deliver.kind === "copying" || deliver.kind === "retrying"));
+      btn.classList.toggle("deliver-paused", right && deliver.kind === "paused");
       btn.classList.toggle("deliver-err", right && deliver.alert);
       btn.title = deliver.text || (right ? "撤回「已確認」" : "這則剪得對（記進正確率）");
     }
@@ -471,6 +478,7 @@
         logDecision(`[剪輯] ${action === "start" ? "啟動" : "停止"}自動剪輯失敗：${err}`);
       }
       await loadCutWatch();
+      if (S.viewMode === "cut") renderCut();
       cutScheduleReload();
     });
 

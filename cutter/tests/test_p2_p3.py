@@ -828,7 +828,7 @@ class P114WatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = dict(auto.DEFAULTS, output_root=str(root), watch_from="", watch_until="", poll_seconds=1)
-            from news_cut import proxy
+            from news_cut import deliver, proxy
 
             def run_watch(hh: int, mm: int, crash: bool) -> list[str]:
                 now = datetime(2026, 12, 24, hh, mm)
@@ -860,6 +860,7 @@ class P114WatchTests(unittest.TestCase):
                         mock.patch.object(watch, "maintain_day_post_process"),
                         mock.patch.object(watch.time, "sleep", lambda *_: (root / watch.WATCH_STOP).write_text("")),
                         mock.patch.object(proxy, "Worker"),
+                        mock.patch.object(deliver, "Worker"),
                         mock.patch("signal.signal"),
                         mock.patch.object(sources, "day_start", return_value="02:00"),
                         mock.patch.object(auto, "process_day", lambda *_a, since="", **_k: seen_since.append(since) or {}),
@@ -922,6 +923,210 @@ class P114WatchTests(unittest.TestCase):
         # System process (PID 4) returns ERROR_ACCESS_DENIED (5) under standard privileges
         self.assertTrue(watch._other_watch_exists({"host": host, "pid": 4}))
         self.assertFalse(watch._other_watch_exists({"host": host, "pid": 0}))
+
+    def test_deliver_worker_copies_immediately_on_start_and_wake_while_main_busy(self) -> None:
+        import threading
+        import time
+        from news_cut import deliver
+
+        day = date(2026, 12, 29)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            dest_dir = upload / "1230早播"
+            dest_dir.mkdir(parents=True)
+            cfg = _base_cfg(root)
+            cfg["deliver_root"] = str(upload)
+            cfg["poll_seconds"] = 30
+
+            clip1 = root / "1229" / "1800" / "合成一.mp4"
+            clip2 = root / "1229" / "1800" / "合成二.mp4"
+            clip1.parent.mkdir(parents=True)
+            clip1.write_bytes(b"CLIP1")
+            clip2.write_bytes(b"CLIP2")
+
+            recs = {
+                "合成一1800": auto.Record(
+                    slug="合成一1800", written="17:50:00", status=auto.DONE, show="1800",
+                    title="合成一", start=18 * 3600, end=18 * 3600 + 60, output=str(clip1),
+                ),
+                "合成二1800": auto.Record(
+                    slug="合成二1800", written="17:52:00", status=auto.DONE, show="1800",
+                    title="合成二", start=18 * 3600 + 60, end=18 * 3600 + 120, output=str(clip2),
+                ),
+            }
+            auto.save_state(root, day, recs)
+            rev_dir = root / "review" / "20261229"
+            rev_dir.mkdir(parents=True)
+            (rev_dir / "合成一1800.json").write_text(json.dumps({"slug": "合成一1800", "verdict": "對"}), encoding="utf-8")
+
+            main_wake = threading.Event()
+            worker = deliver.Worker(root, day, lambda _r: dict(cfg), lambda _m: None,
+                                    main_wake=main_wake, wake_poll_seconds=0.05)
+            worker.start()
+            try:
+                deadline = time.monotonic() + 3.0
+                while not (dest_dir / "合成一.mp4").is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue((dest_dir / "合成一.mp4").is_file(), "startup clip was not delivered immediately")
+
+                # 第二則於監看忙碌時按下「對」並寫入 .wake，應不需等 30 秒 poll_seconds 即搬移且喚醒主執行緒
+                (rev_dir / "合成二1800.json").write_text(json.dumps({"slug": "合成二1800", "verdict": "對"}), encoding="utf-8")
+                wake_flag = root / "delivered" / ".wake"
+                wake_flag.parent.mkdir(parents=True, exist_ok=True)
+                wake_flag.write_text("1", encoding="utf-8")
+
+                deadline = time.monotonic() + 3.0
+                while (not (dest_dir / "合成二.mp4").is_file() or not main_wake.is_set()) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue((dest_dir / "合成二.mp4").is_file(), "woken clip was not delivered promptly")
+                self.assertTrue(main_wake.is_set(), "main_wake was not set when consuming .wake")
+                self.assertFalse(wake_flag.exists(), ".wake flag should be consumed")
+            finally:
+                worker.close(timeout=3.0)
+            self.assertFalse(worker.is_alive(), "deliver worker should exit cleanly on close()")
+
+    def test_deliver_worker_survives_exception_and_retries_on_wake(self) -> None:
+        import time
+        from news_cut import deliver
+
+        day = date(2026, 12, 29)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            dest_dir = upload / "1230早播"
+            dest_dir.mkdir(parents=True)
+            cfg = _base_cfg(root)
+            cfg["deliver_root"] = str(upload)
+            cfg["poll_seconds"] = 30
+
+            clip = root / "1229" / "1800" / "重試稿.mp4"
+            clip.parent.mkdir(parents=True)
+            clip.write_bytes(b"RETRY")
+            auto.save_state(root, day, {
+                "重試稿1800": auto.Record(
+                    slug="重試稿1800", written="18:00:00", status=auto.DONE, show="1800",
+                    title="重試稿", start=18 * 3600, end=18 * 3600 + 60, output=str(clip),
+                ),
+            })
+            rev_dir = root / "review" / "20261229"
+            rev_dir.mkdir(parents=True)
+            (rev_dir / "重試稿1800.json").write_text(json.dumps({"slug": "重試稿1800", "verdict": "對"}), encoding="utf-8")
+
+            calls = 0
+            logs: list[str] = []
+
+            def flaky_load(_r):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError("transient config failure")
+                return dict(cfg)
+
+            worker = deliver.Worker(root, day, flaky_load, logs.append, wake_poll_seconds=0.05)
+            worker.start()
+            try:
+                deadline = time.monotonic() + 3.0
+                while not logs and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(any("複製到上傳資料夾失敗" in m and "transient config failure" in m for m in logs))
+                self.assertTrue(worker.is_alive())
+
+                worker.notify()
+                deadline = time.monotonic() + 3.0
+                while not (dest_dir / "重試稿.mp4").is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue((dest_dir / "重試稿.mp4").is_file())
+            finally:
+                worker.close(timeout=3.0)
+
+    def test_deliver_run_respects_stop_event_between_jobs(self) -> None:
+        import threading
+        from news_cut import deliver
+
+        day = date(2026, 12, 29)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            dest_dir = upload / "1230早播"
+            dest_dir.mkdir(parents=True)
+            src1 = root / "1229" / "1800" / "甲.mp4"
+            src2 = root / "1229" / "1800" / "乙.mp4"
+            src1.parent.mkdir(parents=True)
+            src1.write_bytes(b"AAA")
+            src2.write_bytes(b"BBB")
+            recs = {
+                "甲1800": {"status": auto.DONE, "output": str(src1), "start": 18 * 3600},
+                "乙1800": {"status": auto.DONE, "output": str(src2), "start": 18 * 3600 + 60},
+            }
+            reviews = {
+                "甲1800": {"verdict": "對"},
+                "乙1800": {"verdict": "對"},
+            }
+            stop_ev = threading.Event()
+            orig_copy = deliver._copy_with_progress
+
+            def copy_then_stop(*args, **kwargs):
+                res = orig_copy(*args, **kwargs)
+                stop_ev.set()
+                return res
+
+            with mock.patch.object(deliver, "_copy_with_progress", side_effect=copy_then_stop):
+                copied = deliver.run(root, day, recs, reviews, str(upload), lambda _m: None, stop_event=stop_ev)
+
+            self.assertEqual(copied, 1)
+            self.assertTrue((dest_dir / "甲.mp4").is_file())
+            self.assertFalse((dest_dir / "乙.mp4").is_file())
+            self.assertFalse((root / "delivered" / "active.json").exists())
+
+    def test_deliver_worker_delivers_prev_day_and_handles_day_rollover(self) -> None:
+        from news_cut import deliver
+
+        d_prev = date(2026, 12, 28)
+        d_next = date(2026, 12, 29)
+        d_day3 = date(2026, 12, 30)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            (upload / "1229早播").mkdir(parents=True)
+            (upload / "1231早播").mkdir(parents=True)
+            cfg = _base_cfg(root)
+            cfg["deliver_root"] = str(upload)
+
+            clip_prev = root / "1228" / "2400" / "跨夜甲.mp4"
+            clip_prev.parent.mkdir(parents=True)
+            clip_prev.write_bytes(b"PREV")
+            auto.save_state(root, d_prev, {
+                "跨夜甲2400": auto.Record(
+                    slug="跨夜甲2400", written="24:10:00", status=auto.DONE, show="2400",
+                    title="跨夜甲", start=24 * 3600 + 600, end=24 * 3600 + 660, output=str(clip_prev),
+                ),
+            })
+            rev_prev = root / "review" / "20261228"
+            rev_prev.mkdir(parents=True)
+            (rev_prev / "跨夜甲2400.json").write_text(json.dumps({"slug": "跨夜甲2400", "verdict": "對"}), encoding="utf-8")
+
+            clip_day3 = root / "1230" / "1800" / "換日乙.mp4"
+            clip_day3.parent.mkdir(parents=True)
+            clip_day3.write_bytes(b"DAY3")
+            auto.save_state(root, d_day3, {
+                "換日乙1800": auto.Record(
+                    slug="換日乙1800", written="18:00:00", status=auto.DONE, show="1800",
+                    title="換日乙", start=18 * 3600, end=18 * 3600 + 60, output=str(clip_day3),
+                ),
+            })
+            rev_day3 = root / "review" / "20261230"
+            rev_day3.mkdir(parents=True)
+            (rev_day3 / "換日乙1800.json").write_text(json.dumps({"slug": "換日乙1800", "verdict": "對"}), encoding="utf-8")
+
+            worker = deliver.Worker(root, d_next, lambda _r: dict(cfg), lambda _m: None)
+            worker.step()
+            self.assertTrue((upload / "1229早播" / "跨夜甲.mp4").is_file())
+            self.assertFalse((upload / "1231早播" / "換日乙.mp4").is_file())
+
+            worker.day0 = d_day3
+            worker.step()
+            self.assertTrue((upload / "1231早播" / "換日乙.mp4").is_file())
 
 
 if __name__ == "__main__":

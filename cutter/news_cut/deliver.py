@@ -20,7 +20,9 @@ import errno
 import os
 import shutil
 import stat
+import threading
 import time
+import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -34,6 +36,10 @@ PROGRESS_INTERVAL = 0.5            # write active.json at most twice a second
 FREE_MARGIN_BYTES = 16 * 1024 * 1024  # keep 16 MB safety headroom on destination volume
 DEST_MTIME_TOLERANCE_SECONDS = 2.0    # tolerate SMB/NAS/FAT mtime rounding when size matches
 DISK_FULL_WINERRORS = {39, 112, 1295, 1816}  # HANDLE_DISK_FULL, DISK_FULL, NOT_ENOUGH_QUOTA
+WAKE_FILE = ".wake"
+WAKE_POLL_SECONDS = 1.0
+ERROR_BACKOFF_SECONDS = 30.0
+_DELIVER_LOCK = threading.Lock()
 _MISSING: set[str] = set()
 _RENAME_FAILED: set[str] = set()
 
@@ -312,283 +318,378 @@ def sync_delivered_names(root: Path, day: date, recs: dict[str, dict], base_dir:
     """
     if not base_dir:
         return 0
-    path = root / "delivered" / f"{day:%Y%m%d}.json"
-    ledger = read_json_dict(path)
-    if not ledger:
-        return 0
-    renamed = 0
-    dirty = False
-    for slug, entry in ledger.items():
-        if entry.get("status") != "ok" or entry.get("skipped") or not entry.get("dest"):
-            continue
-        rec = recs.get(slug)
-        if not rec or rec.get("status") != DONE or not rec.get("output"):
-            continue
-        local_name = Path(rec["output"]).name
-        old_dest = Path(entry["dest"])
-        if old_dest.name == local_name:
-            continue
-        if entry.get("rename_skipped") == local_name:
-            continue
-        new_dest = old_dest.with_name(local_name)
-        warn_key = f"{old_dest}->{new_dest}"
+    with _DELIVER_LOCK:
+        path = root / "delivered" / f"{day:%Y%m%d}.json"
+        ledger = read_json_dict(path)
+        if not ledger:
+            return 0
+        renamed = 0
+        dirty = False
+        for slug, entry in ledger.items():
+            if entry.get("status") != "ok" or entry.get("skipped") or not entry.get("dest"):
+                continue
+            rec = recs.get(slug)
+            if not rec or rec.get("status") != DONE or not rec.get("output"):
+                continue
+            local_name = Path(rec["output"]).name
+            old_dest = Path(entry["dest"])
+            if old_dest.name == local_name:
+                continue
+            if entry.get("rename_skipped") == local_name:
+                continue
+            new_dest = old_dest.with_name(local_name)
+            warn_key = f"{old_dest}->{new_dest}"
 
-        if old_dest.name.lower() != new_dest.name.lower():
-            new_state, _, new_err = _probe_dest_file(new_dest)
-            if new_state == "error":
+            if old_dest.name.lower() != new_dest.name.lower():
+                new_state, _, new_err = _probe_dest_file(new_dest)
+                if new_state == "error":
+                    if warn_key not in _RENAME_FAILED:
+                        _RENAME_FAILED.add(warn_key)
+                        log(f"上傳資料夾暫時無法檢查目標檔，略過本輪改名 {slug}（下輪再試）：{new_err}")
+                    continue
+                if new_state == "exists":
+                    entry["rename_skipped"] = local_name
+                    entry["src"] = rec["output"]
+                    log(f"上傳資料夾已有同名檔，不改名 {slug}：{new_dest.name}")
+                    dirty = True
+                    continue
+
+            old_state, old_st, old_err = _probe_dest_file(old_dest)
+            if old_state == "error":
                 if warn_key not in _RENAME_FAILED:
                     _RENAME_FAILED.add(warn_key)
-                    log(f"上傳資料夾暫時無法檢查目標檔，略過本輪改名 {slug}（下輪再試）：{new_err}")
+                    log(f"上傳資料夾暫時無法讀取原檔，略過本輪改名 {slug}（下輪再試）：{old_err}")
                 continue
-            if new_state == "exists":
+            if old_state == "missing":
+                entry["rename_skipped"] = local_name
+                entry["src"] = rec["output"]
+                log(f"上傳資料夾原檔已不存在（可能已被搬走），略過改名 {slug}：{old_dest.name}")
+                dirty = True
+                continue
+
+            expected_dest_stamp = str(entry.get("dest_stamp") or "")
+            actual_dest_stamp = _dest_stamp_from_stat(old_st)
+            if not _dest_stamp_matches(actual_dest_stamp, expected_dest_stamp):
+                entry["rename_skipped"] = local_name
+                entry["src"] = rec["output"]
+                reason = (
+                    "上傳資料夾檔案已被修改或替換，不改名"
+                    if expected_dest_stamp
+                    else "上傳資料夾紀錄缺少目的檔指紋，無法確認歸屬，不改名"
+                )
+                log(f"{reason} {slug}：{old_dest.name}")
+                dirty = True
+                continue
+
+            try:
+                os.rename(old_dest, new_dest)
+            except FileExistsError:
                 entry["rename_skipped"] = local_name
                 entry["src"] = rec["output"]
                 log(f"上傳資料夾已有同名檔，不改名 {slug}：{new_dest.name}")
                 dirty = True
                 continue
-
-        old_state, old_st, old_err = _probe_dest_file(old_dest)
-        if old_state == "error":
-            if warn_key not in _RENAME_FAILED:
-                _RENAME_FAILED.add(warn_key)
-                log(f"上傳資料夾暫時無法讀取原檔，略過本輪改名 {slug}（下輪再試）：{old_err}")
-            continue
-        if old_state == "missing":
-            entry["rename_skipped"] = local_name
+            except OSError as exc:
+                if warn_key not in _RENAME_FAILED:
+                    _RENAME_FAILED.add(warn_key)
+                    log(f"上傳資料夾改名失敗 {slug}（下輪再試）：{exc}")
+                continue
+            _RENAME_FAILED.discard(warn_key)
+            entry["dest"] = str(new_dest)
+            entry["dest_stamp"] = _dest_stamp(new_dest) or actual_dest_stamp
             entry["src"] = rec["output"]
-            log(f"上傳資料夾原檔已不存在（可能已被搬走），略過改名 {slug}：{old_dest.name}")
+            entry.pop("rename_skipped", None)
+            log(f"已依協作文件改名（上傳資料夾）{slug}：{old_dest.name} → {new_dest.name}")
+            renamed += 1
             dirty = True
-            continue
-
-        expected_dest_stamp = str(entry.get("dest_stamp") or "")
-        actual_dest_stamp = _dest_stamp_from_stat(old_st)
-        if not _dest_stamp_matches(actual_dest_stamp, expected_dest_stamp):
-            entry["rename_skipped"] = local_name
-            entry["src"] = rec["output"]
-            reason = (
-                "上傳資料夾檔案已被修改或替換，不改名"
-                if expected_dest_stamp
-                else "上傳資料夾紀錄缺少目的檔指紋，無法確認歸屬，不改名"
-            )
-            log(f"{reason} {slug}：{old_dest.name}")
-            dirty = True
-            continue
-
-        try:
-            os.rename(old_dest, new_dest)
-        except FileExistsError:
-            entry["rename_skipped"] = local_name
-            entry["src"] = rec["output"]
-            log(f"上傳資料夾已有同名檔，不改名 {slug}：{new_dest.name}")
-            dirty = True
-            continue
-        except OSError as exc:
-            if warn_key not in _RENAME_FAILED:
-                _RENAME_FAILED.add(warn_key)
-                log(f"上傳資料夾改名失敗 {slug}（下輪再試）：{exc}")
-            continue
-        _RENAME_FAILED.discard(warn_key)
-        entry["dest"] = str(new_dest)
-        entry["dest_stamp"] = _dest_stamp(new_dest) or actual_dest_stamp
-        entry["src"] = rec["output"]
-        entry.pop("rename_skipped", None)
-        log(f"已依協作文件改名（上傳資料夾）{slug}：{old_dest.name} → {new_dest.name}")
-        renamed += 1
-        dirty = True
-    if dirty:
-        write_json(path, ledger)
-    return renamed
+        if dirty:
+            write_json(path, ledger)
+        return renamed
 
 
 def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], base_dir: str, log, *,
         free_of=_free_bytes, margin_bytes: int = FREE_MARGIN_BYTES,
-        chunk_bytes: int = CHUNK_BYTES, now_fn=time.time) -> int:
+        chunk_bytes: int = CHUNK_BYTES, now_fn=time.time,
+        stop_event: threading.Event | None = None) -> int:
     """Copy what `plan` asks for. Returns how many were copied."""
     if not base_dir:
         return 0
-    base = Path(base_dir)
-    path = root / "delivered" / f"{day:%Y%m%d}.json"
-    active_path = root / "delivered" / "active.json"
-    ledger = read_json_dict(path)
+    with _DELIVER_LOCK:
+        base = Path(base_dir)
+        path = root / "delivered" / f"{day:%Y%m%d}.json"
+        active_path = root / "delivered" / "active.json"
+        ledger = read_json_dict(path)
 
-    def save_state() -> None:
-        write_json(path, ledger)
-        _sync_alerts(root, day, ledger)
+        def save_state() -> None:
+            write_json(path, ledger)
+            _sync_alerts(root, day, ledger)
 
-    # 若使用者撤回「對」或該則已不符交片資格，清掉先前遺留的搬移失敗告警
-    stale_errors = [
-        slug for slug, entry in list(ledger.items())
-        if entry.get("status") == "error" and not vouched(recs.get(slug), reviews.get(slug))
-    ]
-    if stale_errors:
-        for slug in stale_errors:
-            ledger.pop(slug, None)
-        save_state()
-
-    copied = 0
-    full_dirs: dict[Path, str] = {}
-    day_key = f"{day:%Y%m%d}"
-    for job in plan(recs, reviews, ledger, base, day, _stamp):
-        slug = job["slug"]
-        dest = Path(job["dest"])
-        prev = ledger.get(slug, {})
-        ts = float(now_fn())
-
-        def fail(kind: str, msg: str, *, log_msg: str | None = None, free_bytes: int | None = None,
-                 need_bytes: int | None = None, at: float | None = None, emit_log: bool = True) -> None:
-            _, is_new = _record_error(ledger, slug, job, dest, kind, msg, ts if at is None else at,
-                                      free_bytes=free_bytes, need_bytes=need_bytes)
-            if emit_log and is_new:
-                log(log_msg or f"複製到上傳資料夾失敗 {slug}：{msg}")
+        # 若使用者撤回「對」或該則已不符交片資格，清掉先前遺留的搬移失敗告警
+        stale_errors = [
+            slug for slug, entry in list(ledger.items())
+            if entry.get("status") == "error" and not vouched(recs.get(slug), reviews.get(slug))
+        ]
+        if stale_errors:
+            for slug in stale_errors:
+                ledger.pop(slug, None)
             save_state()
 
-        def mark_skipped(reason: str, log_msg: str) -> None:
+        copied = 0
+        full_dirs: dict[Path, str] = {}
+        day_key = f"{day:%Y%m%d}"
+        for job in plan(recs, reviews, ledger, base, day, _stamp):
+            if stop_event is not None and stop_event.is_set():
+                break
+            slug = job["slug"]
+            dest = Path(job["dest"])
+            prev = ledger.get(slug, {})
+            ts = float(now_fn())
+
+            def fail(kind: str, msg: str, *, log_msg: str | None = None, free_bytes: int | None = None,
+                     need_bytes: int | None = None, at: float | None = None, emit_log: bool = True) -> None:
+                _, is_new = _record_error(ledger, slug, job, dest, kind, msg, ts if at is None else at,
+                                          free_bytes=free_bytes, need_bytes=need_bytes)
+                if emit_log and is_new:
+                    log(log_msg or f"複製到上傳資料夾失敗 {slug}：{msg}")
+                save_state()
+
+            def mark_skipped(reason: str, log_msg: str) -> None:
+                ledger[slug] = {
+                    "src": job["src"],
+                    "dest": job["dest"],
+                    "folder": dest.parent.name,
+                    "stamp": job["stamp"],
+                    "why": job["why"],
+                    "status": "skipped",
+                    "at": _now_iso(float(now_fn())),
+                    "skipped": reason,
+                }
+                log(log_msg)
+                save_state()
+
+            try:
+                parent_st = os.stat(dest.parent)
+                parent_is_dir = stat.S_ISDIR(parent_st.st_mode)
+            except OSError as exc:
+                werr = getattr(exc, "winerror", None)
+                if werr in (2, 3) or (werr is None and exc.errno == errno.ENOENT):
+                    msg = f"上傳資料夾不存在（{dest.parent}），建好後將自動重試搬移"
+                    first_missing = str(dest.parent) not in _MISSING
+                    if first_missing:          # said once; tried again every round
+                        _MISSING.add(str(dest.parent))
+                        log(f"沒有複製到上傳資料夾 {slug}：{dest.parent} 不存在（資料夾由人建立，建好後自動補）")
+                    fail("missing_dir", msg, emit_log=False)
+                    continue
+                kind, msg = _classify_error(exc, dest.parent)
+                fail(kind, msg)
+                continue
+            if not parent_is_dir:
+                kind, msg = _classify_error(FileNotFoundError(errno.ENOTDIR, "Not a directory", str(dest.parent)), dest.parent)
+                fail(kind, msg)
+                continue
+
+            _MISSING.discard(str(dest.parent))
+            dest_state, dest_st, dest_err = _probe_dest_file(dest)
+            if dest_state == "error":
+                kind, msg = _classify_error(dest_err, dest.parent)
+                fail(kind, msg)
+                continue
+
+            can_overwrite = False
+            if dest_state == "exists":
+                actual_dest_stamp = _dest_stamp_from_stat(dest_st)
+                if job["ours"] and _dest_stamp_matches(actual_dest_stamp, job["owned_dest_stamp"]):
+                    can_overwrite = True
+                elif job["ours"]:
+                    mark_skipped(
+                        "上傳資料夾的檔案已被修改或替換，不覆蓋",
+                        f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 裡的檔案已被修改或替換，不覆蓋",
+                    )
+                    continue
+                else:
+                    mark_skipped(
+                        "資料夾裡已有同名檔（不是自動剪輯放的），不覆蓋",
+                        f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 已有同名檔，不覆蓋",
+                    )
+                    continue
+
+            src_path = Path(job["src"])
+            try:
+                need_bytes = src_path.stat().st_size
+            except OSError as exc:
+                kind, msg = _classify_error(exc, dest.parent)
+                fail(kind, msg)
+                continue
+
+            if dest.parent in full_dirs:
+                fail("disk_full", full_dirs[dest.parent], need_bytes=need_bytes)
+                continue
+
+            free = free_of(dest.parent)
+            if free is not None and free < need_bytes + margin_bytes:
+                free_mb = free / (1024 * 1024)
+                need_mb = (need_bytes + margin_bytes) / (1024 * 1024)
+                msg = f"上傳資料夾（{dest.parent.name}）空間不足（剩 {free_mb:.0f} MB，需要約 {need_mb:.0f} MB）"
+                full_dirs[dest.parent] = msg
+                fail("disk_full", msg, free_bytes=free, need_bytes=need_bytes)
+                continue
+
+            tmp = dest.with_name(dest.name + ".part")
+            retrying = prev.get("status") == "error"
+            meta = {
+                "day": day_key,
+                "slug": slug,
+                "dest": job["dest"],
+                "folder": dest.parent.name,
+                "retrying": retrying,
+            }
+            skipped_on_commit = False
+            pre_commit_dest_stamp = ""
+            copied_bytes = need_bytes
+            try:
+                res_bytes = _copy_with_progress(src_path, tmp, active_path, meta, chunk_bytes=chunk_bytes, now_fn=now_fn)
+                if isinstance(res_bytes, int) and res_bytes > 0:
+                    copied_bytes = res_bytes
+                pre_commit_dest_stamp = _dest_stamp(tmp)
+                if can_overwrite:
+                    post_state, post_st, post_err = _probe_dest_file(dest)
+                    if post_state == "error":
+                        raise post_err
+                    if post_state == "exists" and not _dest_stamp_matches(_dest_stamp_from_stat(post_st), job["owned_dest_stamp"]):
+                        _remove_quiet(tmp)
+                        mark_skipped(
+                            "上傳資料夾的檔案已被修改或替換，不覆蓋",
+                            f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 裡的檔案在搬移期間已被修改或替換，不覆蓋",
+                        )
+                        skipped_on_commit = True
+                    elif post_state == "missing":
+                        os.rename(tmp, dest)
+                    else:
+                        os.replace(tmp, dest)
+                else:
+                    os.rename(tmp, dest)
+            except FileExistsError:
+                _remove_quiet(tmp)
+                mark_skipped(
+                    "資料夾裡已有同名檔（不是自動剪輯放的），不覆蓋",
+                    f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 在搬移期間出現同名檔，不覆蓋",
+                )
+                continue
+            except OSError as exc:
+                _remove_quiet(tmp)
+                kind, msg = _classify_error(exc, dest.parent)
+                if kind == "disk_full":
+                    full_dirs[dest.parent] = msg
+                fail(kind, msg, need_bytes=need_bytes, at=float(now_fn()))
+                continue
+            finally:
+                clear_active(root)
+
+            if skipped_on_commit:
+                continue
+
+            dest_stamp = _dest_stamp(dest) or pre_commit_dest_stamp or f"{copied_bytes}:{time.time_ns()}"
             ledger[slug] = {
                 "src": job["src"],
                 "dest": job["dest"],
                 "folder": dest.parent.name,
                 "stamp": job["stamp"],
+                "dest_stamp": dest_stamp,
                 "why": job["why"],
-                "status": "skipped",
+                "status": "ok",
                 "at": _now_iso(float(now_fn())),
-                "skipped": reason,
             }
-            log(log_msg)
+            copied += 1
+            log(f"已複製到上傳資料夾 {slug}（{job['why']}）→ {dest}")
             save_state()
+        return copied
 
+
+class Worker(threading.Thread):
+    """Background delivery thread: copies vouched clips without waiting for indexing or cutting."""
+
+    def __init__(
+        self,
+        root: Path,
+        day0: date,
+        load_config,
+        log,
+        *,
+        main_wake: threading.Event | None = None,
+        wake_poll_seconds: float = WAKE_POLL_SECONDS,
+    ):
+        super().__init__(name="deliver", daemon=True)
+        self.root = Path(root)
+        self.day0 = day0
+        self.load_config = load_config
+        self.log = log
+        self.main_wake = main_wake
+        self.wake_poll_seconds = max(float(wake_poll_seconds), 0.05)
+        self.stop = threading.Event()
+        self._notify = threading.Event()
+
+    def notify(self) -> None:
+        self._notify.set()
+
+    def close(self, timeout: float = 10.0) -> None:
+        self.stop.set()
+        self._notify.set()
+        self.join(timeout=timeout)
+
+    def _consume_wake_flag(self) -> bool:
+        wake_flag = self.root / "delivered" / WAKE_FILE
+        if not wake_flag.exists():
+            return False
         try:
-            parent_st = os.stat(dest.parent)
-            parent_is_dir = stat.S_ISDIR(parent_st.st_mode)
-        except OSError as exc:
-            werr = getattr(exc, "winerror", None)
-            if werr in (2, 3) or (werr is None and exc.errno == errno.ENOENT):
-                msg = f"上傳資料夾不存在（{dest.parent}），建好後將自動重試搬移"
-                first_missing = str(dest.parent) not in _MISSING
-                if first_missing:          # said once; tried again every round
-                    _MISSING.add(str(dest.parent))
-                    log(f"沒有複製到上傳資料夾 {slug}：{dest.parent} 不存在（資料夾由人建立，建好後自動補）")
-                fail("missing_dir", msg, emit_log=False)
+            wake_flag.unlink()
+        except OSError:
+            pass
+        if self.main_wake is not None:
+            self.main_wake.set()
+        return True
+
+    def _wait_next(self, poll_seconds: float) -> None:
+        deadline = time.monotonic() + max(float(poll_seconds), 1.0)
+        while not self.stop.is_set():
+            if self._notify.is_set():
+                self._notify.clear()
+                return
+            if self._consume_wake_flag():
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if self._notify.wait(min(self.wake_poll_seconds, remaining)):
+                self._notify.clear()
+                return
+
+    def step(self) -> dict:
+        from .cut_config import load_state, state_path
+        from .review import load_reviews
+
+        self._consume_wake_flag()
+        cfg = self.load_config(self.root)
+        base_dir = cfg.get("deliver_root", "")
+        if not base_dir:
+            return cfg
+        day = self.day0
+        for d_chk in (day - timedelta(days=1), day):
+            if self.stop.is_set():
+                break
+            if d_chk != day and not state_path(self.root, d_chk).exists():
                 continue
-            kind, msg = _classify_error(exc, dest.parent)
-            fail(kind, msg)
-            continue
-        if not parent_is_dir:
-            kind, msg = _classify_error(FileNotFoundError(errno.ENOTDIR, "Not a directory", str(dest.parent)), dest.parent)
-            fail(kind, msg)
-            continue
+            st = load_state(self.root, d_chk)
+            rv = load_reviews(self.root, d_chk)
+            sync_delivered_names(self.root, d_chk, st, base_dir, self.log)
+            run(self.root, d_chk, st, rv, base_dir, self.log, stop_event=self.stop)
+        return cfg
 
-        _MISSING.discard(str(dest.parent))
-        dest_state, dest_st, dest_err = _probe_dest_file(dest)
-        if dest_state == "error":
-            kind, msg = _classify_error(dest_err, dest.parent)
-            fail(kind, msg)
-            continue
-
-        can_overwrite = False
-        if dest_state == "exists":
-            actual_dest_stamp = _dest_stamp_from_stat(dest_st)
-            if job["ours"] and _dest_stamp_matches(actual_dest_stamp, job["owned_dest_stamp"]):
-                can_overwrite = True
-            elif job["ours"]:
-                mark_skipped(
-                    "上傳資料夾的檔案已被修改或替換，不覆蓋",
-                    f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 裡的檔案已被修改或替換，不覆蓋",
-                )
-                continue
-            else:
-                mark_skipped(
-                    "資料夾裡已有同名檔（不是自動剪輯放的），不覆蓋",
-                    f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 已有同名檔，不覆蓋",
-                )
-                continue
-
-        src_path = Path(job["src"])
-        try:
-            need_bytes = src_path.stat().st_size
-        except OSError as exc:
-            kind, msg = _classify_error(exc, dest.parent)
-            fail(kind, msg)
-            continue
-
-        if dest.parent in full_dirs:
-            fail("disk_full", full_dirs[dest.parent], need_bytes=need_bytes)
-            continue
-
-        free = free_of(dest.parent)
-        if free is not None and free < need_bytes + margin_bytes:
-            free_mb = free / (1024 * 1024)
-            need_mb = (need_bytes + margin_bytes) / (1024 * 1024)
-            msg = f"上傳資料夾（{dest.parent.name}）空間不足（剩 {free_mb:.0f} MB，需要約 {need_mb:.0f} MB）"
-            full_dirs[dest.parent] = msg
-            fail("disk_full", msg, free_bytes=free, need_bytes=need_bytes)
-            continue
-
-        tmp = dest.with_name(dest.name + ".part")
-        retrying = prev.get("status") == "error"
-        meta = {
-            "day": day_key,
-            "slug": slug,
-            "dest": job["dest"],
-            "folder": dest.parent.name,
-            "retrying": retrying,
-        }
-        skipped_on_commit = False
-        pre_commit_dest_stamp = ""
-        copied_bytes = need_bytes
-        try:
-            res_bytes = _copy_with_progress(src_path, tmp, active_path, meta, chunk_bytes=chunk_bytes, now_fn=now_fn)
-            if isinstance(res_bytes, int) and res_bytes > 0:
-                copied_bytes = res_bytes
-            pre_commit_dest_stamp = _dest_stamp(tmp)
-            if can_overwrite:
-                post_state, post_st, post_err = _probe_dest_file(dest)
-                if post_state == "error":
-                    raise post_err
-                if post_state == "exists" and not _dest_stamp_matches(_dest_stamp_from_stat(post_st), job["owned_dest_stamp"]):
-                    _remove_quiet(tmp)
-                    mark_skipped(
-                        "上傳資料夾的檔案已被修改或替換，不覆蓋",
-                        f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 裡的檔案在搬移期間已被修改或替換，不覆蓋",
-                    )
-                    skipped_on_commit = True
-                elif post_state == "missing":
-                    os.rename(tmp, dest)
-                else:
-                    os.replace(tmp, dest)
-            else:
-                os.rename(tmp, dest)
-        except FileExistsError:
-            _remove_quiet(tmp)
-            mark_skipped(
-                "資料夾裡已有同名檔（不是自動剪輯放的），不覆蓋",
-                f"沒有複製到上傳資料夾 {slug}：{dest.parent.name} 在搬移期間出現同名檔，不覆蓋",
-            )
-            continue
-        except OSError as exc:
-            _remove_quiet(tmp)
-            kind, msg = _classify_error(exc, dest.parent)
-            if kind == "disk_full":
-                full_dirs[dest.parent] = msg
-            fail(kind, msg, need_bytes=need_bytes, at=float(now_fn()))
-            continue
-        finally:
-            clear_active(root)
-
-        if skipped_on_commit:
-            continue
-
-        dest_stamp = _dest_stamp(dest) or pre_commit_dest_stamp or f"{copied_bytes}:{time.time_ns()}"
-        ledger[slug] = {
-            "src": job["src"],
-            "dest": job["dest"],
-            "folder": dest.parent.name,
-            "stamp": job["stamp"],
-            "dest_stamp": dest_stamp,
-            "why": job["why"],
-            "status": "ok",
-            "at": _now_iso(float(now_fn())),
-        }
-        copied += 1
-        log(f"已複製到上傳資料夾 {slug}（{job['why']}）→ {dest}")
-        save_state()
-    return copied
+    def run(self) -> None:
+        while not self.stop.is_set():
+            try:
+                cfg = self.step()
+                poll_seconds = max(float(cfg.get("poll_seconds", 20)), 1.0)
+            except Exception:  # noqa: BLE001 — logged; watch keeps running and retries after backoff
+                self.log(f"複製到上傳資料夾失敗\n{traceback.format_exc()}")
+                poll_seconds = ERROR_BACKOFF_SECONDS
+            self._wait_next(poll_seconds)

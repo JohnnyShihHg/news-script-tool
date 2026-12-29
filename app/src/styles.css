@@ -1174,9 +1174,11 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 .cut-tag.cut-done, .cut-tag.cut-plain { background: var(--ok-bg); color: var(--ok); }
 .cut-tag.cut-reviewed { background: var(--info-bg); color: var(--accent); }
 .cut-tag.cut-moving { background: var(--warn-bg); color: var(--warn); font-weight: 600; }
+.cut-tag.cut-deliver-paused { background: var(--subtle); color: var(--muted); font-weight: 600; }
 .cut-tag.cut-deliver-err { background: var(--danger-bg); color: var(--danger); font-weight: 600; }
 .cut-tag.cut-noclip { background: var(--danger-bg); color: var(--danger); }
 #cutRightBtn.deliver-moving { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); font-weight: 600; }
+#cutRightBtn.deliver-paused { background: var(--subtle); border-color: var(--border); color: var(--muted); font-weight: 600; }
 #cutRightBtn.deliver-err { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); font-weight: 600; }
 .cut-detail {
   min-height: 0;

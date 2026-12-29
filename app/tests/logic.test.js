@@ -3335,14 +3335,41 @@ test("cutDeliverState／cutDeliverAlerts／cutRightButtonText：搬移進度、�
   assert.equal(off.kind, "none");
   assert.equal(L.cutRightButtonText(true, off), "✓ 已確認（撤回）");
 
-  // 已按對、剛排進搬移佇列
-  const queued = L.cutDeliverState("合成A1800", rec, rev, { day: "20261217", deliverEnabled: true, nowMs });
+  // 已按對、但自動剪輯未啟動同步 → paused（待搬移）
+  const paused = L.cutDeliverState("合成A1800", rec, rev, {
+    day: "20261217",
+    deliverEnabled: true,
+    watchRunning: false,
+    nowMs,
+  });
+  assert.equal(paused.kind, "paused");
+  assert.equal(paused.busy, false);
+  assert.deepEqual(L.cutLabel(rec, rev, paused), { text: "待搬移", kind: "deliver-paused" });
+  assert.equal(L.cutRightButtonText(true, paused), "⏸ 未啟動同步（待搬移）");
+
+  // 已按對、同步運作中剛排進搬移佇列 → queued（等待搬移）
+  const queued = L.cutDeliverState("合成A1800", rec, rev, {
+    day: "20261217",
+    deliverEnabled: true,
+    watchRunning: true,
+    nowMs,
+  });
   assert.equal(queued.kind, "queued");
   assert.equal(queued.busy, true);
-  assert.deepEqual(L.cutLabel(rec, rev, queued), { text: "搬移中", kind: "moving" });
-  assert.equal(L.cutRightButtonText(true, queued), "🚚 搬移中…");
+  assert.deepEqual(L.cutLabel(rec, rev, queued), { text: "等待搬移", kind: "moving" });
+  assert.equal(L.cutRightButtonText(true, queued), "⏳ 等待搬移…");
 
-  // 正在複製中（45%）
+  // 正在複製中（0% 與 45%）
+  const copyingStart = L.cutDeliverState("合成A1800", rec, rev, {
+    day: "20261217",
+    deliverEnabled: true,
+    delivering: { day: "20261217", slug: "合成A1800", folder: "1218早播", percent: 0, updated_at: nowMs / 1000 - 1 },
+    nowMs,
+  });
+  assert.equal(copyingStart.kind, "copying");
+  assert.deepEqual(L.cutLabel(rec, rev, copyingStart), { text: "搬移中", kind: "moving" });
+  assert.equal(L.cutRightButtonText(true, copyingStart), "🚚 搬移中…");
+
   const copying = L.cutDeliverState("合成A1800", rec, rev, {
     day: "20261217",
     deliverEnabled: true,
@@ -3375,19 +3402,35 @@ test("cutDeliverState／cutDeliverAlerts／cutRightButtonText：搬移進度、�
   assert.equal(stalled.alert, true);
   assert.deepEqual(L.cutLabel(rec, rev, stalled), { text: "搬移卡住", kind: "deliver-err" });
 
-  // 對方滿碟錯誤 → 紅標「空間不足」＋「對」按鈕顯示重試搬移中
+  // 對方滿碟錯誤 → 紅標「空間不足」＋「對」按鈕顯示重試搬移中；未啟動同步時不標 busy
   const diskFull = L.cutDeliverState("合成A1800", rec, rev, {
     day: "20261217",
     deliverEnabled: true,
+    watchRunning: true,
     delivered: {
       合成A1800: { status: "error", error_kind: "disk_full", folder: "1218早播", error: "空間不足（剩 5 MB）", first_at: "2026-12-17T18:35:00" },
     },
     nowMs,
   });
   assert.equal(diskFull.kind, "error");
+  assert.equal(diskFull.busy, true);
   assert.equal(diskFull.alert, true);
   assert.deepEqual(L.cutLabel(rec, rev, diskFull), { text: "空間不足", kind: "deliver-err" });
   assert.equal(L.cutRightButtonText(true, diskFull), "⚠ 空間不足（重試搬移中）");
+
+  const diskFullPaused = L.cutDeliverState("合成A1800", rec, rev, {
+    day: "20261217",
+    deliverEnabled: true,
+    watchRunning: false,
+    delivered: {
+      合成A1800: { status: "error", error_kind: "disk_full", folder: "1218早播", error: "空間不足（剩 5 MB）", first_at: "2026-12-17T18:35:00" },
+    },
+    nowMs,
+  });
+  assert.equal(diskFullPaused.kind, "error");
+  assert.equal(diskFullPaused.busy, false);
+  assert.equal(diskFullPaused.alert, true);
+  assert.equal(L.cutRightButtonText(true, diskFullPaused), "⚠ 空間不足（未啟動同步）");
 
   // 搬移完成後回到「已確認」
   const done = L.cutDeliverState("合成A1800", rec, rev, {
