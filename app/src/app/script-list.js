@@ -234,7 +234,6 @@
           <span class="head-rest">
           ${badges}
           <span class="peek">${escapeHtml(item.title)}</span>
-          <span class="file-name">${escapeHtml(fields.file_name)}</span>
           </span>
         </div>
       </div>`;
@@ -244,8 +243,7 @@
         <div class="editor-slug mono" title="${escapeHtml(item.matchedLine ?? "")}">${escapeHtml(fields.slug)}</div>
         <div class="editor-meta"><span class="mono">${escapeHtml(fields.time)}</span><span>${escapeHtml(fields.style)}</span><span>${escapeHtml(fields.group)}</span>${badges}</div>
         ${item.matchedLine ? `<div class="editor-line mono" title="協作文件裡找到的那一行">${escapeHtml(item.matchedLine)}</div>` : ""}
-        <div class="editor-file"><span class="file-name">${escapeHtml(fields.file_name)}</span>
-        ${hasDiff ? `<button class="diff-toggle" data-id="${safeId}">顯示轉換前後</button>` : ""}</div>
+        ${hasDiff ? `<div class="editor-file"><button class="diff-toggle" data-id="${safeId}">顯示轉換前後</button></div>` : ""}
       </div>
       <div class="editor-body">
         <div class="field">

@@ -221,6 +221,7 @@
     el("sbClock").textContent = v.clock;
     el("sbNext").textContent = v.next;
     el("sbLastWrite").textContent = v.lastWrite;
+    el("sbLastWriteWrap")?.classList.toggle("hidden", v.hideLastWrite);
   }
 
   function noteWriteForStatusBar(count) {

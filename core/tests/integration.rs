@@ -896,5 +896,5 @@ fn weather_without_title_stays_in_manual_review_even_after_pass_weather_without_
     let mut s3 = import_files(&[("w3.txt".into(), with_title_no_body.into())], &cfg);
     pass_weather_without_body(&mut s3);
     assert_eq!((s3.passed.len(), s3.needs_manual.len()), (1, 0), "有標題沒內文維持自動寫入");
-    assert_eq!(s3.passed[0].title, "最新》合成氣象標題");
+    assert_eq!(s3.passed[0].title, "【淑麗氣象】合成氣象標題");
 }

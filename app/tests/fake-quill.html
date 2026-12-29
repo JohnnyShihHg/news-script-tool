@@ -108,11 +108,22 @@
     };
     window.__nstReqId = 7;
     window.__collabGuardIgnoreDomUntil = 0;
+    if (c.guard) {
+      const g = Object.assign({}, c.guard);
+      if (typeof g.canPushResult === "boolean") {
+        const res = g.canPushResult;
+        g.canPush = () => res;
+      }
+      window.__collabGuard = g;
+    } else {
+      window.__collabGuard = undefined;
+    }
     const before = Date.now();
     try {
       (0, eval)(c.script);
     } finally {
       window.removeEventListener("pagehide", onPagehide);
+      delete window.__collabGuard;
       extraDom.innerHTML = "";
     }
 

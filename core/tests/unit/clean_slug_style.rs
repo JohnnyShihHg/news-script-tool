@@ -12,9 +12,9 @@ fn slug_marker_matches_case_and_fullwidth_variants() {
 #[test]
 fn empty_prefix_does_not_disable_the_other_prefix() {
     let cfg = AnnotationsConfig { latest_prefix: String::new(), ..AnnotationsConfig::default() };
-    assert_eq!(title_prefix("獨", "SOT", "新聞標題", &cfg), "獨家》");
+    assert_eq!(title_prefix("", "獨", "SOT", "新聞標題", &cfg), "獨家》");
     let cfg2 = AnnotationsConfig { exclusive_prefix: String::new(), ..AnnotationsConfig::default() };
-    assert_eq!(title_prefix("", "LIVE", "新聞標題", &cfg2), "最新》");
+    assert_eq!(title_prefix("", "", "LIVE", "新聞標題", &cfg2), "最新》");
 }
 
 fn f() -> FilterConfig {

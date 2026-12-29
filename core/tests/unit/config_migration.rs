@@ -411,3 +411,17 @@ fn nod_weather_slive_with_empty_body_is_excluded_by_default_suffix() {
         "點頭字尾應在氣象無內文放行前就被排除，實際：{outcome:?}"
     );
 }
+
+#[test]
+fn a_version_19_config_gains_default_slug_title_prefixes_while_preserving_custom() {
+    let mut old = Config { config_version: 19, ..Default::default() };
+    old.annotations.slug_title_prefixes = vec!["自訂主播=【自訂氣象】".into()];
+    let s = toml::to_string_pretty(&old).unwrap();
+
+    let mut cfg = load_from_str(&s).unwrap();
+    assert!(migrate(&mut cfg));
+    assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
+    assert!(cfg.annotations.slug_title_prefixes.iter().any(|x| x == "淑麗=【淑麗氣象】"));
+    assert!(cfg.annotations.slug_title_prefixes.iter().any(|x| x == "自訂主播=【自訂氣象】"));
+    assert!(!migrate(&mut cfg), "migration is idempotent");
+}

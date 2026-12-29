@@ -396,10 +396,7 @@ ${sec("flow", "每天的流程", `
               ${text("每天開始寫入（HH:MM，空白＝不限制）", "inews.write_start", s.write_start)}
               <div class="muted">播出日分界到這個時間之前只讀不寫；時間到了從當時的節次開始寫，跟那時才打開工具一樣。</div>
               ${text("節次分隔線（{hh} 小時、{show} 節次）", "inews.divider_format", s.divider_format)}
-              <div class="field"><label>分隔線位置</label><select data-cfg="inews.divider_position"><option value="after" ${s.divider_position === "after" ? "selected" : ""}>節次結束後</option><option value="before" ${s.divider_position === "before" ? "selected" : ""}>節次開始前</option></select></div>
-              ${check("inews.cutoff_by_marker", s.cutoff_by_marker, "標記式截止（舊規則，建議關閉）")}
-              ${text("標記式截止：預告關鍵字", "inews.cutoff_preview_keyword", s.cutoff_preview_keyword)}
-              ${text("標記式截止：廣告列序號開頭", "inews.cutoff_page_prefix", s.cutoff_page_prefix)}`)}
+              <div class="field"><label>分隔線位置</label><select data-cfg="inews.divider_position"><option value="after" ${s.divider_position === "after" ? "selected" : ""}>節次結束後</option><option value="before" ${s.divider_position === "before" ? "selected" : ""}>節次開始前</option></select></div>`)}
 ${sec("sources", "帳號與來源", `
               <h4 class="settings-sub">Gemini</h4>
               <div class="field">
@@ -473,11 +470,12 @@ ${sec("rules", "收稿規則", `
               ${text("顯示標籤", "annotations.allowed_upload_label", config.annotations.allowed_upload_label)}
               <div class="muted">只比對完整詞，不看單一個字。</div>
               <h4 class="settings-sub">標題前綴</h4>
+              ${styleField("依 slug 加前綴（詞=前綴，例：淑麗=【淑麗氣象】）", "annotations.slug_title_prefixes", config.annotations.slug_title_prefixes)}
               ${styleField("判定獨家的備註關鍵字", "annotations.exclusive_terms", config.annotations.exclusive_terms)}
               ${text("獨家前綴", "annotations.exclusive_prefix", config.annotations.exclusive_prefix)}
               ${styleField("判定最新的樣式", "annotations.latest_styles", config.annotations.latest_styles)}
               ${text("最新前綴", "annotations.latest_prefix", config.annotations.latest_prefix)}
-              <div class="muted">兩者都成立時只加獨家。</div>`)}
+              <div class="muted">優先序：slug 前綴 → 獨家 → 最新（只加一個；標題開頭已有前綴時不重複加）。</div>`)}
 ${sec("text", "文字處理", `
               <h4 class="settings-sub">內文雜訊清除</h4>
               ${check("clean.strip_marker_symbols", config.clean.strip_marker_symbols, "移除行首雜訊符號（<code>..早安</code> → <code>早安</code>）")}
@@ -574,6 +572,7 @@ ${sec("misc", "提醒、外觀與維護", `
     "annotations.allowed_upload_terms",
     "annotations.exclusive_terms",
     "annotations.latest_styles",
+    "annotations.slug_title_prefixes",
     "evening.anchors",
     "evening.no_online_markers",
     "evening.blocked_styles",

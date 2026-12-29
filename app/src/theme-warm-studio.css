@@ -359,6 +359,11 @@
   min-height: 32px;
   flex-wrap: nowrap;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+
+[data-theme="warm-studio"] .cut-transport::-webkit-scrollbar {
+  display: none;
 }
 
 [data-theme="warm-studio"] .cut-tc {
@@ -374,6 +379,9 @@
 [data-theme="warm-studio"] .cut-frame-note {
   font-size: 11px;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 [data-theme="warm-studio"] .cut-tl-h.in::before,

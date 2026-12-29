@@ -730,6 +730,15 @@
     }
   }
 
+  /** 更新走帶列右側格號提示（精簡文字＋完整 hover tooltip）。 */
+  function renderCutFrameNote() {
+    const note = el("cutFrameNote");
+    if (!note) return;
+    const ctx = { player: S.cutPlayer, pv: S.cutPv, shownFrame: S.cutShownFrame };
+    note.textContent = L.cutFrameNote(ctx);
+    note.title = L.cutFrameNoteTitle(ctx);
+  }
+
   /** 播放中僅更新播放頭、時間碼與狀態字（若 zoom 捲動則退回完整 renderCutTimeline）。 */
   function renderCutPlayhead(prevZoom) {
     const edit = S.cutEdit;
@@ -753,8 +762,7 @@
     }
     const tc = el("cutTc");
     if (tc) tc.textContent = L.cutTimecode(L.cutTimeOf(edit, edit.head));
-    const note = el("cutFrameNote");
-    if (note) note.textContent = L.cutFrameNote({ player: S.cutPlayer, pv: S.cutPv, shownFrame: S.cutShownFrame });
+    renderCutFrameNote();
   }
 
   function renderCutTimeline() {
@@ -847,7 +855,7 @@
       <button type="button" class="cut-io-jump" data-cut-jump="in" title="跳到起點（第 1 格）"><small>IN</small>${L.cutTimecode(inT)}</button>
       <button type="button" class="cut-io-jump" data-cut-jump="out" title="跳到終點（最後 1 格）"><small>OUT</small>${L.cutTimecode(L.cutTimeOf(edit, edit.outF))}</button>
       <span><small>DUR</small>${(frames * L.CUT_FRAME).toFixed(2)}s · ${frames}f</span>
-      ${edited ? `<span class="cut-io-flag">已改，按「重新輸出影片」才生效</span>` : ""}`;
+      ${edited ? `<span class="cut-io-flag" title="起訖已修改，按下方「重新輸出影片」才生效">已改</span>` : ""}`;
     }
     el("cutMonitorSrc").textContent = S.cutPlayer === "preview" ? "ch04 預覽" : "成品";
     renderCutShuttleUi();
@@ -865,7 +873,7 @@
     el("cutWidenBtn").title = canWiden ? "時間軸前後各多 30 秒（起點錯很多時用）" : "已達預覽最大範圍上限（20 分鐘）";
     el("cutShowProductBtn").classList.toggle("active", S.cutPlayer === "product");
     el("cutShowPreviewBtn").classList.toggle("active", S.cutPlayer === "preview");
-    el("cutFrameNote").textContent = L.cutFrameNote({ player: S.cutPlayer, pv: S.cutPv, shownFrame: S.cutShownFrame });
+    renderCutFrameNote();
   }
 
   function renderCutRequestNote() {

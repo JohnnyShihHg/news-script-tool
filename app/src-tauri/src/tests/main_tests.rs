@@ -355,6 +355,88 @@ mod collab_script_cases {
                 "expectReply": { "Err": "[未就緒] 協作工具顯示「連線中…」，文件還沒讀完或沒連上，這一輪先不比對、不寫入。" },
                 "expectPagehide": 0,
             }),
+            // --- 單機第 1 點：開頁後中途接收停擺／背景補讀中擋住 SCRAPE_SCRIPT 與 nudgePush ---
+            json!({
+                "name": "scrape：開頁後中途接收停擺（receiveStalled）即使狀態顯示已同步也回 [未就緒]",
+                "doc": DOC,
+                "isScrape": true,
+                "html": "<header><span id=\"statusText\">已同步</span></header>",
+                "guard": {
+                    "coldBackfillDone": true,
+                    "receiveStalled": true,
+                    "staleReason": "伺服器那段（101～150）沒拿到",
+                    "backfillInFlight": false
+                },
+                "script": SCRAPE_SCRIPT,
+                "expectDoc": DOC,
+                "expectHeaders": [],
+                "expectReply": { "Err": "[未就緒] 守門員偵測到協作頁收不到別人的更新（伺服器那段（101～150）沒拿到），這一輪先不比對、不寫入。" },
+                "expectPagehide": 0,
+            }),
+            json!({
+                "name": "scrape：開頁後中途背景補讀中（backfillInFlight）即使狀態顯示已同步也回 [未就緒]",
+                "doc": DOC,
+                "isScrape": true,
+                "html": "<header><span id=\"statusText\">已同步</span></header>",
+                "guard": {
+                    "coldBackfillDone": true,
+                    "receiveStalled": false,
+                    "backfillInFlight": true
+                },
+                "script": SCRAPE_SCRIPT,
+                "expectDoc": DOC,
+                "expectHeaders": [],
+                "expectReply": { "Err": "[未就緒] 守門員正在背景補讀整份協作文件，這一輪先不比對、不寫入。" },
+                "expectPagehide": 0,
+            }),
+            json!({
+                "name": "scrape：接收停擺與補讀都解除後恢復正常讀取",
+                "doc": DOC,
+                "isScrape": true,
+                "html": "<header><span id=\"statusText\">已同步</span></header>",
+                "guard": {
+                    "coldBackfillDone": true,
+                    "receiveStalled": false,
+                    "backfillInFlight": false,
+                    "canPushResult": true
+                },
+                "script": SCRAPE_SCRIPT,
+                "expectDoc": DOC,
+                "expectHeaders": [],
+                "expectReply": { "Ok": format!("{DOC}\n") },
+                "expectPagehide": 0,
+            }),
+            json!({
+                "name": "append：守門員處於接收停擺或 canPush=false 時，不派發 pagehide 硬推",
+                "doc": DOC,
+                "guard": {
+                    "coldBackfillDone": true,
+                    "receiveStalled": true,
+                    "backfillInFlight": false,
+                    "canPushResult": false
+                },
+                "script": build_append_script(write),
+                "expectDoc": format!("{DOC}\n\n{write}"),
+                "expectHeaders": ["==== 08 ====", "合成颱風0900 SOT 09:01:00 生活"],
+                "expectReply": { "Ok": "已寫入 6 行到文件最下方（其中 2 行設為標題）。" },
+                "expectPagehide": 0,
+            }),
+            json!({
+                "name": "correct：守門員處於背景補讀中（backfillInFlight）時，不派發 pagehide 硬推",
+                "doc": DOC,
+                "headers": ["合成掃街0800 SOT 08:05:52 社會"],
+                "guard": {
+                    "coldBackfillDone": true,
+                    "receiveStalled": false,
+                    "backfillInFlight": true,
+                    "canPushResult": false
+                },
+                "script": build_correct_script(&plan.corrections),
+                "expectDoc": fixed_doc,
+                "expectHeaders": ["合成掃街0800 SOT 08:01:51 社會"],
+                "expectReply": { "Ok": "[{\"ok\":true}]" },
+                "expectPagehide": 0,
+            }),
         ]
     }
 

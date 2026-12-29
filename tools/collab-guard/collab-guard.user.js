@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.1.5
+// @version      2.1.6
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -204,7 +204,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.1.5", room: currentRoom, allowUnload: allowNextUnload, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "2.1.6", room: currentRoom, allowUnload: allowNextUnload, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0, receiveStalled: false, staleReason: "", staleSince: 0, backfillInFlight: false, backfillStartedAt: 0, canPush: canNudgePush };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -375,10 +375,33 @@
   // 避免落後的舊快取分頁把過期狀態推上伺服器。
   function canNudgePush() {
     if (CONFIG.coldBackfill && !publicState.coldBackfillDone) return false;
-    if (backfill.inFlight || backfill.wanted) return false;
+    if (backfill.inFlight || backfill.wanted || backfill.drainingTurn) return false;
     if (stale.gapConfirmed || state.receiveStalled) return false;
     if (/^(正在載入共同文章|連線中|離線)/.test(findStatusText())) return false;
     return true;
+  }
+
+  function syncPublicReceiveState() {
+    const isBackfilling = Boolean(backfill.wanted || backfill.inFlight || backfill.drainingTurn);
+    publicState.backfillInFlight = isBackfilling;
+    if (isBackfilling) {
+      if (!publicState.backfillStartedAt) publicState.backfillStartedAt = Date.now();
+    } else {
+      publicState.backfillStartedAt = 0;
+    }
+    const stalled = Boolean(stale.gapConfirmed || state.receiveStalled);
+    publicState.receiveStalled = stalled;
+    if (stalled) {
+      publicState.staleReason =
+        stale.reason ||
+        (stale.gapConfirmed
+          ? `伺服器那段（${stale.gap ? `${stale.gap.from}～${stale.gap.to}` : "?"}）沒拿到`
+          : "收不到別人的更新");
+      if (!publicState.staleSince) publicState.staleSince = stale.since || Date.now();
+    } else {
+      publicState.staleReason = "";
+      publicState.staleSince = 0;
+    }
   }
 
   function nudgePush() {
@@ -700,6 +723,7 @@
     const receiveStalled = checkReceiveStall(pageStatus);
     const stuck = receiveStalled || /待同步|正在載入共同文章|連線中|離線/.test(pageStatus);
     state.receiveStalled = receiveStalled;
+    syncPublicReceiveState();
     state.stuck = stuck;
     if (stuck) {
       if (!state.stuckSince) state.stuckSince = Date.now();
@@ -995,6 +1019,7 @@
       if (ok && payload?.hasMore) {
         // 補讀結果分頁回傳中（hasMore: true）：等最後一頁回來才算完成，避免提早亮 coldBackfillDone。
         backfill.drainingTurn = turn;
+        syncPublicReceiveState();
         return;
       }
       finishBackfill(ok, turn);
@@ -1028,6 +1053,7 @@
       if (!stale.gap) stale.gap = { from: after + 1, to: targetCursor };
       if (!stale.gapConfirmed) {
         stale.gapConfirmed = true;
+        syncPublicReceiveState();
         logStaleEvent("伺服器快照已超過本機進度", {
           after,
           snapshotCursor: Number.isFinite(snapCursor) ? snapCursor : null,
@@ -1067,6 +1093,7 @@
       stale.count += n;
       if (stale.gap && !stale.gapConfirmed) {
         stale.gapConfirmed = true;
+        syncPublicReceiveState();
         logStaleEvent("漏號而且收到的內容沒顯示", { missing: `${stale.gap.from}～${stale.gap.to}` });
       }
     }, 1500);
@@ -1098,6 +1125,7 @@
     if (!opts.bypassCooldown && now - backfill.lastAt < CONFIG.backfillCooldownMinutes * 60_000) return false;
     if (backfill.recent.length >= CONFIG.backfillMaxPerHour) return false;
     backfill.wanted = true;
+    syncPublicReceiveState();
     logStaleEvent("排定背景補讀", { reason });
     return true;
   }
@@ -1108,6 +1136,7 @@
     if (!backfill.wanted || backfill.inFlight || (document.hidden && !CONFIG.backfillWhenHidden)) return 0;
     backfill.wanted = false;
     backfill.inFlight = true;
+    syncPublicReceiveState();
     backfill.lastAt = Date.now();
     backfill.recent.push(backfill.lastAt);
     backfill.count += 1;
@@ -1134,6 +1163,7 @@
     if (publicState.coldBackfillDone || backfill.cold) return;
     backfill.cold = true;
     backfill.wanted = true;
+    syncPublicReceiveState();
     if (!publicState.coldRequestedAt) publicState.coldRequestedAt = Date.now();
     logStaleEvent("開頁補讀");
   }
@@ -1143,6 +1173,7 @@
     if (!backfill.inFlight || turn !== backfill.turn) return;
     backfill.inFlight = false;
     backfill.drainingTurn = 0;
+    syncPublicReceiveState();
     const wasCold = backfill.cold;
     backfill.cold = false;
     if (!ok) {
@@ -1160,6 +1191,7 @@
     stale.gap = null;
     stale.gapConfirmed = false;
     state.receiveStalled = false;
+    syncPublicReceiveState();
     syncAlertFrame();
     logStaleEvent(wasCold ? "開頁補讀完成" : "背景補讀完成", { cursor: stale.cursor });
     // 「完成」只代表拿到了資料。等頁面套上去，量畫面有沒有變（1.7.0）。

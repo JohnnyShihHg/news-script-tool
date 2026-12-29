@@ -1082,6 +1082,7 @@
       live: !!(active && show),
       next: left === null ? "—" : `${Math.floor(left / 60)}:${pad(left % 60)}`,
       lastWrite: lastWrite ? `${hms(new Date(lastWrite.at))} · ${lastWrite.count} 則` : "—",
+      hideLastWrite: Boolean(observe),
     };
   }
 

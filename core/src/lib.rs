@@ -116,8 +116,8 @@ fn build_entry(file_name: &str, header: Header, style: &str, cfg: &Config) -> Ne
     }
 }
 
-fn prefixed_title(editor_note: &str, style: &str, title_norm: &str, cfg: &Config) -> String {
-    format!("{}{}", clean::title_prefix(editor_note, style, title_norm, &cfg.annotations), title_norm)
+fn prefixed_title(slug: &str, editor_note: &str, style: &str, title_norm: &str, cfg: &Config) -> String {
+    format!("{}{}", clean::title_prefix(slug, editor_note, style, title_norm, &cfg.annotations), title_norm)
 }
 
 fn parse_failed(file_name: &str, header: Header, rest: &str, reason: String, cfg: &Config) -> Outcome {
@@ -306,7 +306,7 @@ fn classify_body(
         (Some(title), true) => {
             let r = punctuation::normalize_title(&title, &cfg.punctuation);
             let mut entry = build_entry(file_name, header, &style, cfg);
-            entry.title = prefixed_title(&editor_note, &style, &r.text, cfg);
+            entry.title = prefixed_title(&entry.slug, &editor_note, &style, &r.text, cfg);
             entry.raw_title = title;
             entry.warnings = r.warnings;
             entry.warnings.push("找到標題但無稿頭內文，需人工補稿".to_string());
@@ -327,7 +327,7 @@ fn classify_body(
             push_style_notes(&mut warnings);
 
             let mut entry = build_entry(file_name, header, &style, cfg);
-            entry.title = prefixed_title(&editor_note, &style, &title_res.text, cfg);
+            entry.title = prefixed_title(&entry.slug, &editor_note, &style, &title_res.text, cfg);
             entry.body = clean::join_lines(&body_res.text);
             entry.raw_title = title;
             entry.raw_body = body_raw;

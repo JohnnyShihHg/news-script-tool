@@ -123,6 +123,18 @@ pub(crate) const SCRAPE_SCRIPT: &str = r#"
       send({ Err: '[未就緒] 守門員還在補讀整份協作文件（開頁時顯示的可能是舊的快取），' + tail });
       return;
     }
+    if (g && (g.receiveStalled || g.backfillInFlight)) {
+      var why = g.receiveStalled
+        ? ('守門員偵測到協作頁收不到別人的更新' + (g.staleReason ? '（' + g.staleReason + '）' : ''))
+        : '守門員正在背景補讀整份協作文件';
+      var waitSince = g.receiveStalled ? (g.staleSince || g.backfillStartedAt || 0) : (g.backfillStartedAt || 0);
+      var waitMins = waitSince ? Math.floor((Date.now() - waitSince) / 60000) : 0;
+      var waitTail = waitMins >= 3
+        ? '已經等了 ' + waitMins + ' 分鐘，請在協作視窗按 F5 重新整理。'
+        : '這一輪先不比對、不寫入。';
+      send({ Err: '[未就緒] ' + why + '，' + waitTail });
+      return;
+    }
     if (typeof Quill === 'undefined' || !Quill.find) {
       send({ Err: '協作工具頁面上找不到 Quill，無法讀取文件內容。' });
       return;
@@ -170,7 +182,18 @@ const COLLAB_EDIT_PRELUDE: &str = r#"
         return q;
       }
       function nudgePush() {
-        try { window.dispatchEvent(new Event('pagehide')); }
+        try {
+          var g = window.__collabGuard;
+          if (g && (
+            (typeof g.canPush === 'function' && !g.canPush()) ||
+            g.coldBackfillDone === false ||
+            g.receiveStalled ||
+            g.backfillInFlight
+          )) {
+            return;
+          }
+          window.dispatchEvent(new Event('pagehide'));
+        }
         catch (nudgeErr) { console.warn('[news-script-tool] pagehide nudge failed', nudgeErr); }
       }"#;
 

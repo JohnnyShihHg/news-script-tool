@@ -2117,13 +2117,14 @@ test("status bar shows ON AIR only while auto refresh runs and a show is known",
   const now = new Date(2026, 10, 21, 17, 53, 2);
   const at = now.getTime();
   const live = L.statusBarView({ now, auto: true, show: "1800", nextRoundAt: at + 42000, lastWrite: { at: at - 32000, count: 4 } });
-  assert.deepEqual(live, { clock: "17:53:02", tally: "ON AIR 1800", live: true, next: "0:42", lastWrite: "17:52:30 · 4 則" });
+  assert.deepEqual(live, { clock: "17:53:02", tally: "ON AIR 1800", live: true, next: "0:42", lastWrite: "17:52:30 · 4 則", hideLastWrite: false });
 
   const off = L.statusBarView({ now, auto: false, show: "1800", nextRoundAt: at + 42000, lastWrite: null });
   assert.equal(off.live, false);
   assert.equal(off.tally, "1800・自動刷新關閉");
   assert.equal(off.next, "—", "no countdown while auto refresh is off, even if a stale timer time is left");
   assert.equal(off.lastWrite, "—");
+  assert.equal(off.hideLastWrite, false);
 
   assert.equal(L.statusBarView({ now, auto: true, show: "", nextRoundAt: null, lastWrite: null }).tally, "連線 iNEWS 中");
   assert.equal(L.statusBarView({ now, auto: true, show: "1800", nextRoundAt: at - 5000, lastWrite: null }).next, "0:00", "an overdue round never counts negative");
@@ -3098,6 +3099,7 @@ test("statusBarView、cutRefreshNote 與 cutWatchView：僅比對模式與異常
   assert.equal(v.tally, "僅比對（供剪輯） 1500");
   assert.equal(v.live, true);
   assert.equal(v.next, "0:45");
+  assert.equal(v.hideLastWrite, true);
 
   const vConnecting = L.statusBarView({
     now,
@@ -3137,6 +3139,7 @@ test("statusBarView、cutRefreshNote 與 cutWatchView：僅比對模式與異常
   });
   assert.equal(vSetting.tally, "僅比對 1500");
   assert.equal(vSetting.live, true);
+  assert.equal(vSetting.hideLastWrite, true);
 
   assert.equal(L.cutRefreshNote({ cutWatchRunning: false, mode: "observe", show: "1500" }), "");
   assert.equal(L.cutRefreshNote({ cutWatchRunning: true, mode: "observe", show: "1500" }), "iNEWS 僅比對中（1500）");
@@ -3469,11 +3472,23 @@ test("cutClock／cutSeconds／cutDetailTitle／cutFrameNote：剪輯清單與詳
   assert.equal(L.cutDetailTitle(null), "");
 
   assert.equal(L.cutFrameNote({ player: "product" }), "");
-  assert.match(L.cutFrameNote({ player: "preview", pv: { loading: true, seconds: 30 } }), /ch04 預覽準備中/);
-  assert.equal(L.cutFrameNote({ player: "preview", pv: { error: "讀不到" } }), "⚠ ch04 預覽失敗：讀不到");
-  assert.equal(L.cutFrameNote({ player: "preview", shownFrame: { want: 5, got: null } }), "播放頭在預覽範圍外");
-  assert.equal(L.cutFrameNote({ player: "preview", shownFrame: { want: 5, got: 4 } }), "⚠ 畫面是第 4 格，時間軸是第 5 格：不能送出");
-  assert.equal(L.cutFrameNote({ player: "preview", shownFrame: { want: 5, got: 5 } }), "畫面格號已確認 ✓");
+  assert.equal(L.cutFrameNote({ player: "preview", pv: { loading: true, seconds: 30 } }), "預覽準備中（約 3s）…");
+  assert.equal(L.cutFrameNote({ player: "preview", pv: { error: "讀不到" } }), "⚠ 預覽失敗");
+  assert.equal(L.cutFrameNote({ player: "preview", pv: { error: "無法讀取超長錯誤訊息".repeat(10) } }), "⚠ 預覽失敗");
+  assert.equal(L.cutFrameNote({ player: "preview", shownFrame: { want: 5, got: null } }), "超出預覽範圍");
+  assert.equal(L.cutFrameNote({ player: "preview", shownFrame: { want: 5, got: 4 } }), "⚠ 格號不符");
+  assert.equal(L.cutFrameNote({ player: "preview", shownFrame: { want: 5, got: 5 } }), "格號已確認 ✓");
+  assert.equal(L.cutFrameNote({ player: "preview" }), "");
+
+  assert.equal(L.cutFrameNoteTitle({ player: "product" }), "");
+  assert.match(L.cutFrameNoteTitle({ player: "preview", pv: { loading: true, seconds: 30 } }), /ch04 預覽準備中（30 秒的範圍，約 3 秒）/);
+  assert.equal(L.cutFrameNoteTitle({ player: "preview", pv: { error: "讀不到" } }), "⚠ ch04 預覽失敗：讀不到");
+  const longErr = "無法讀取超長錯誤訊息".repeat(10);
+  assert.equal(L.cutFrameNoteTitle({ player: "preview", pv: { error: longErr } }), `⚠ ch04 預覽失敗：${longErr}`);
+  assert.equal(L.cutFrameNoteTitle({ player: "preview", shownFrame: { want: 5, got: null } }), "播放頭在預覽範圍外");
+  assert.equal(L.cutFrameNoteTitle({ player: "preview", shownFrame: { want: 5, got: 4 } }), "⚠ 畫面是第 4 格，時間軸是第 5 格：不能送出");
+  assert.equal(L.cutFrameNoteTitle({ player: "preview", shownFrame: { want: 5, got: 5 } }), "畫面格號已確認 ✓");
+  assert.equal(L.cutFrameNoteTitle({ player: "preview" }), "");
 });
 
 test("collectOtherWritten：排除本台已寫與清除 keep_refresh 舊紀錄", () => {
@@ -4790,6 +4805,8 @@ test("P2-17: script-list.js and evening.js escape id/statusClass in HTML and han
   const editorHtml = doc.getElementById("editor").innerHTML;
   assert.ok(!listHtml.includes("<img"), `listRows 發生 HTML 注入：${listHtml}`);
   assert.ok(!editorHtml.includes("<img"), `editor 發生 HTML 注入：${editorHtml}`);
+  assert.ok(!listHtml.includes("file-name"), `listRows 不應顯示冗餘檔名：${listHtml}`);
+  assert.ok(!editorHtml.includes("file-name"), `editor 不應顯示冗餘檔名：${editorHtml}`);
   assert.ok(listHtml.includes("&quot;&gt;&lt;img"), `id 未被跳脫：${listHtml}`);
 
   // 換選另一個含特殊字元的 id 並捲動，確認 selector 使用跳脫後字串且不留裸引號
@@ -4809,6 +4826,10 @@ test("P2-17: script-list.js and evening.js escape id/statusClass in HTML and han
     assert.ok(!evHtml.includes("<img"), `evList id 發生 HTML 注入：${evHtml}`);
     assert.ok(!evHtml.includes("<svg"), `evList statusClass 發生 HTML 注入：${evHtml}`);
     assert.ok(evHtml.includes(`class="badge pending"`), `非法 statusClass 應回退白名單 pending：${evHtml}`);
+    assert.ok(!evHtml.includes("c-group"), `evList 不應留空白組別欄：${evHtml}`);
+    assert.ok(!evHtml.includes("ev-keywords"), `evList 不應留無作用的單筆關鍵字欄：${evHtml}`);
+    assert.ok(!evHtml.includes("ev-gen-one"), `evList 不應留單筆產生關鍵字鈕：${evHtml}`);
+    assert.ok(!evHtml.includes("file-name"), `evList 不應顯示冗餘檔名：${evHtml}`);
   });
 });
 
@@ -4883,6 +4904,254 @@ test("notReadyLogLine 與 unpushedWriteSlugs／unpushedWriteWarning：未就緒�
   assert.deepEqual(slugs, ["未推B"]);
   assert.match(L.unpushedWriteWarning(slugs, 90_000), /\[同步警告\].*90 秒.*未推B/);
   assert.equal(L.unpushedWriteWarning([], 90_000), "");
+});
+
+test("中途接收停擺與背景補讀的 [未就緒] 錯誤一律維持 wait_not_ready、不停自動刷新且留紀錄", () => {
+  const stalledErr = "[未就緒] 守門員偵測到協作頁收不到別人的更新（伺服器那段（101～150）沒拿到），這一輪先不比對、不寫入。";
+  const backfillErr = "[未就緒] 守門員正在背景補讀整份協作文件，這一輪先不比對、不寫入。";
+  for (const err of [stalledErr, backfillErr]) {
+    const cmp = L.resolveCompareOutcome(0, { ok: false, error: err, observe: false });
+    assert.equal(cmp.action, "wait_not_ready");
+    assert.equal(cmp.stopAuto, false);
+    const wr = L.resolveWriteError(0, err);
+    assert.equal(wr.action, "wait_not_ready");
+    assert.equal(wr.stopAuto, false);
+    assert.equal(wr.maybeWritten, false);
+    assert.equal(
+      L.notReadyLogLine(err),
+      `[等待文件] ${err.replace("[未就緒]", "").trim()}`,
+    );
+  }
+});
+
+test("evening preview: 不露出任何書寫框、產生關鍵字直接覆蓋舊手動值並顯示、維持兩組分開 icon 複製", async () => {
+  if (typeof __dirname === "undefined") return;
+  const vm = require("node:vm");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const srcDir = path.join(__dirname, "..", "src");
+
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add: (c) => set.add(c),
+      remove: (c) => set.delete(c),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (set.has(c)) { set.delete(c); return false; }
+          set.add(c); return true;
+        }
+        if (force) set.add(c); else set.delete(c);
+        return Boolean(force);
+      },
+      contains: (c) => set.has(c),
+    };
+  };
+
+  const byId = new Map();
+  class FakeEl {
+    constructor(id = "") {
+      this.id = id;
+      this.innerHTML = "";
+      this.textContent = "";
+      this.value = "";
+      this.disabled = false;
+      this.title = "";
+      this.dataset = {};
+      this.attrs = {};
+      this.isConnected = true;
+      this.style = { setProperty() {}, width: "" };
+      this.classList = makeClassList();
+      this.listeners = new Map();
+      this.options = [];
+    }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return this.attrs[k]; }
+    contains() { return false; }
+  }
+
+  const doc = {
+    getElementById(id) {
+      if (!byId.has(id)) byId.set(id, new FakeEl(id));
+      return byId.get(id);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    documentElement: new FakeEl(),
+    body: new FakeEl(),
+    activeElement: null,
+  };
+
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const today = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+  const items = Array.from({ length: 10 }, (_, idx) => ({
+    id: `ev-${idx + 1}`,
+    slug: `合成晚報${idx + 1}1800`,
+    fileName: `ev${idx + 1}.txt`,
+    style: "SOT",
+    time: `18:${pad(idx)}:00`,
+    group: "",
+    marker: "",
+    title: `合成晚報標題${pad(idx + 1)}`,
+    importedTitle: `合成晚報標題${pad(idx + 1)}`,
+    body: `合成晚報內文${pad(idx + 1)}`,
+    keywords: "",
+    status: "hit",
+    matchedLine: null,
+    included: true,
+    collapsed: true,
+    keywordStatus: "idle",
+    keywordError: "",
+  }));
+  const g1Key = items.slice(0, 5).map((i) => i.slug).join("|");
+  const g2Key = items.slice(5, 10).map((i) => i.slug).join("|");
+  const copied = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+  let lastGenReq = null;
+
+  const ctx = {
+    document: doc,
+    console,
+    Date,
+    setTimeout: (fn) => {
+      const id = nextTimerId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => { timers.delete(id); },
+    navigator: {
+      clipboard: {
+        writeText: async (text) => { copied.push(text); },
+      },
+    },
+    addEventListener() {},
+    matchMedia: () => ({ matches: true }),
+    getComputedStyle: (e) => e.style,
+    __TAURI__: {
+      core: {
+        invoke: async (cmd, args) => {
+          if (cmd === "load_evening_state") {
+            return JSON.stringify({
+              version: 1,
+              date: today,
+              anchor: "合成主播",
+              itemsDate: today,
+              items,
+              groupTags: {
+                [g1Key]: { auto: ["舊標籤甲"], manual: "#舊手動1" },
+                [g2Key]: { auto: [], manual: "#舊手動2" },
+              },
+            });
+          }
+          if (cmd === "generate_group_keywords") {
+            lastGenReq = args.groups;
+            return [
+              { id: "g0", keywords: ["新關鍵甲1", "新關鍵甲2"], error: null },
+              { id: "g1", keywords: ["新關鍵乙1", "新關鍵乙2"], error: null },
+            ];
+          }
+          if (cmd === "save_evening_state") return null;
+          return null;
+        },
+        convertFileSrc: (p) => p,
+      },
+      event: { listen() {} },
+    },
+  };
+  ctx.window = ctx.self = ctx;
+  vm.createContext(ctx);
+  for (const f of ["logic/script.js", "logic/evening.js", "logic/inews.js", "logic/cut.js", "logic/collab.js", "logic.js", "app/shared.js", "app/evening.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(srcDir, f), "utf8"), ctx, { filename: f });
+  }
+
+  doc.getElementById("evAnchor").options = [{ value: "合成主播" }];
+  ctx.App.state.hasApiKey = true;
+  ctx.App.state.keywordCount = 4;
+  ctx.App.initEvening();
+  await ctx.App.loadEvening();
+
+  const previewEl = doc.getElementById("evPreview");
+  const initialHtml = previewEl.innerHTML;
+  assert.ok(!/<input\b/i.test(initialHtml), `evPreview 不應露出 input 書寫框：${initialHtml}`);
+  assert.ok(!/<textarea\b/i.test(initialHtml), `evPreview 不應露出 textarea 書寫框：${initialHtml}`);
+  assert.ok(!initialHtml.includes("ev-group-edit"), "不應出現編輯關鍵字按鈕");
+  assert.ok(!initialHtml.includes("編輯關鍵字"), "不應出現編輯關鍵字文字");
+  assert.ok(!initialHtml.includes("複製這組"), "不應顯示舊的「複製這組」文字按鈕");
+
+  const copyBtnMatches = [...initialHtml.matchAll(/<button[^>]*class="[^"]*\bev-group-copy\b[^"]*"[^>]*>[\s\S]*?<\/button>/g)];
+  assert.equal(copyBtnMatches.length, 2, "10 則晚報應分成 2 組各自有複製 icon 按鈕");
+  for (const m of copyBtnMatches) {
+    assert.ok(m[0].includes("<svg"), `複製按鈕應為 SVG icon：${m[0]}`);
+  }
+
+  // 點選「產生關鍵字」後直接更新各組 pre，且覆蓋舊 manual 值
+  const genClick = doc.getElementById("evGenKeywordsBtn").listeners.get("click")[0];
+  await genClick();
+  assert.equal(lastGenReq.length, 2);
+
+  const afterGenHtml = previewEl.innerHTML;
+  assert.ok(!/<input\b/i.test(afterGenHtml), "產生關鍵字後仍不應露出任何 input 書寫框");
+  assert.ok(!afterGenHtml.includes("ev-group-edit"), "產生關鍵字後仍不應出現編輯按鈕");
+  assert.ok(afterGenHtml.includes("#新關鍵甲1#新關鍵甲2"), `第 1 組應直接顯示新關鍵字：${afterGenHtml}`);
+  assert.ok(afterGenHtml.includes("#新關鍵乙1#新關鍵乙2"), `第 2 組應直接顯示新關鍵字：${afterGenHtml}`);
+  assert.ok(!afterGenHtml.includes("#舊手動1"), "第 1 組舊 manual 不得蓋掉新產生關鍵字");
+  assert.ok(!afterGenHtml.includes("#舊手動2"), "第 2 組舊 manual 不得蓋掉新產生關鍵字");
+
+  // 分別點擊兩組複製 icon，確認維持分開複製各自全文並切換打勾狀態
+  const previewClick = previewEl.listeners.get("click")[0];
+  const makeCopyBtn = (key, label) => {
+    const btn = new FakeEl();
+    btn.dataset = { key, label };
+    btn.closest = (sel) => (sel === ".ev-group-copy" ? btn : null);
+    return btn;
+  };
+  const btn1 = makeCopyBtn(g1Key, "複製第 1 組全文");
+  const btn2 = makeCopyBtn(g2Key, "複製第 2 組全文");
+
+  await previewClick({ target: btn1 });
+  await previewClick({ target: btn2 });
+
+  assert.equal(copied.length, 2);
+  assert.ok(copied[0].includes("合成晚報標題01") && copied[0].includes("合成晚報標題05"));
+  assert.ok(copied[0].includes("#新關鍵甲1#新關鍵甲2"));
+  assert.ok(!copied[0].includes("合成晚報標題06") && !copied[0].includes("#新關鍵乙1"));
+
+  assert.ok(copied[1].includes("合成晚報標題06") && copied[1].includes("合成晚報標題10"));
+  assert.ok(copied[1].includes("#新關鍵乙1#新關鍵乙2"));
+  assert.ok(!copied[1].includes("合成晚報標題01") && !copied[1].includes("#新關鍵甲1"));
+
+  assert.ok(btn1.classList.contains("copied") && btn1.innerHTML.includes("<polyline"));
+  assert.equal(btn1.title, "已複製");
+  assert.equal(btn1.getAttribute("aria-label"), "已複製");
+  assert.ok(btn2.classList.contains("copied") && btn2.innerHTML.includes("<polyline"));
+
+  // 觸發 1200ms 還原計時器，確認還原回複製 icon 與標籤
+  for (const fn of [...timers.values()]) fn();
+  assert.ok(!btn1.classList.contains("copied") && btn1.innerHTML.includes("<rect"));
+  assert.equal(btn1.title, "複製第 1 組全文");
+  assert.equal(btn1.getAttribute("aria-label"), "複製第 1 組全文");
+
+  // 已移除「比對當天」按鈕與舊提示，改引導重新按「抓晚報稿」
+  const indexHtml = fs.readFileSync(path.join(srcDir, "index.html"), "utf8");
+  const eveningJs = fs.readFileSync(path.join(srcDir, "app", "evening.js"), "utf8");
+  assert.ok(!indexHtml.includes("evCompareBtn") && !indexHtml.includes("比對當天"), "index.html 不應再包含 evCompareBtn／比對當天");
+  assert.ok(!eveningJs.includes("evCompareBtn") && !eveningJs.includes("比對當天"), "evening.js 不應再引用 evCompareBtn／比對當天");
+  assert.ok(eveningJs.includes("請先開啟協作工具再按一次抓晚報稿"), "比對失敗提示應改引導先開協作工具再按一次抓晚報稿");
+
+  const dateInput = doc.getElementById("evDate");
+  dateInput.value = "2026-01-01";
+  dateInput.listeners.get("change")[0]();
+  assert.equal(doc.getElementById("evStatus").textContent, "日期已改為 2026-01-01，請按「抓晚報稿」重新抓取並比對。");
 });
 
 

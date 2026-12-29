@@ -118,36 +118,56 @@ pub fn slug_marker(editor_note: &str, cfg: &AnnotationsConfig) -> String {
     }
 }
 
-/// Prefix for the on-screen title: 獨家 when the note marks an exclusive, otherwise
-/// 最新 when the style is a breaking-news format. Exclusive wins — it is the stronger
-/// claim, and per the user only one prefix should appear.
+/// 依 `slug_title_prefixes`（`詞=前綴`）找出 slug 命中的第一個標題前綴。
+fn slug_title_prefix(slug: &str, cfg: &AnnotationsConfig) -> Option<String> {
+    let hay = fold_lower(slug);
+    if hay.is_empty() {
+        return None;
+    }
+    cfg.slug_title_prefixes.iter().find_map(|entry| {
+        let (term, prefix) = split_alias(entry)?;
+        (!term.is_empty() && !prefix.is_empty() && hay.contains(&fold_lower(&term))).then_some(prefix)
+    })
+}
+
+/// Prefix for the on-screen title: slug-matched prefix first (e.g. `淑麗` -> `【淑麗氣象】`),
+/// then 獨家 when the note marks an exclusive, otherwise 最新 when the style is a breaking-news
+/// format. Only one prefix should appear.
 ///
-/// Returns an empty string when the title already carries the prefix, so a headline a
-/// producer prefixed by hand never ends up as 「最新》最新》…」.
-pub fn title_prefix(editor_note: &str, style: &str, title: &str, cfg: &AnnotationsConfig) -> String {
+/// Returns an empty string when the title already carries any configured prefix, so a headline a
+/// producer prefixed by hand never ends up as 「最新》最新》…」 or stacked prefixes.
+pub fn title_prefix(slug: &str, editor_note: &str, style: &str, title: &str, cfg: &AnnotationsConfig) -> String {
+    let slug_chosen = slug_title_prefix(slug, cfg);
     let note = editor_note.trim();
     let is_exclusive = cfg
         .exclusive_terms
         .iter()
         .any(|t| !t.is_empty() && note.contains(t.as_str()));
 
-    let chosen = if is_exclusive {
-        &cfg.exclusive_prefix
+    let chosen = if let Some(prefix) = slug_chosen {
+        prefix
+    } else if is_exclusive {
+        cfg.exclusive_prefix.clone()
     } else if cfg.latest_styles.iter().any(|s| style_eq(s, style)) {
-        &cfg.latest_prefix
+        cfg.latest_prefix.clone()
     } else {
         return String::new();
     };
 
     let trimmed = title.trim_start();
+    let has_slug_prefix = cfg.slug_title_prefixes.iter().any(|entry| {
+        split_alias(entry)
+            .is_some_and(|(term, prefix)| !term.is_empty() && !prefix.is_empty() && trimmed.starts_with(prefix.as_str()))
+    });
     if chosen.is_empty()
         || trimmed.starts_with(chosen.as_str())
         || (!cfg.exclusive_prefix.is_empty() && trimmed.starts_with(cfg.exclusive_prefix.as_str()))
         || (!cfg.latest_prefix.is_empty() && trimmed.starts_with(cfg.latest_prefix.as_str()))
+        || has_slug_prefix
     {
         return String::new();
     }
-    chosen.clone()
+    chosen
 }
 
 fn eq_ci(a: &str, b: &str) -> bool {

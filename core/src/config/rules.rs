@@ -162,6 +162,12 @@ pub struct AnnotationsConfig {
     pub exclusive_prefix: String,
     pub latest_styles: Vec<String>,
     pub latest_prefix: String,
+    #[serde(default = "default_slug_title_prefixes")]
+    pub slug_title_prefixes: Vec<String>,
+}
+
+fn default_slug_title_prefixes() -> Vec<String> {
+    vec!["淑麗=【淑麗氣象】".into()]
 }
 
 impl Default for AnnotationsConfig {
@@ -193,6 +199,7 @@ impl Default for AnnotationsConfig {
             .map(|s| s.to_string())
             .collect(),
             latest_prefix: "最新》".into(),
+            slug_title_prefixes: default_slug_title_prefixes(),
         }
     }
 }

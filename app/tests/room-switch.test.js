@@ -154,7 +154,7 @@ class Harness {
       ui: { theme: "light", open_collab_on_start: false, auto_refresh_on_start: false },
       gemini: { model: "gemini-2.5-flash", max_per_run: 5 },
       output: { keyword_count: 4, keyword_separator: " ", entry_blank_lines: 1, keyword_csv_line: true },
-      annotations: { no_upload_label: "(勿上網)", no_upload_terms: [], copyright_terms: [], copyright_label: "", allowed_upload_terms: [], allowed_upload_label: "", exclusive_terms: [], exclusive_prefix: "", latest_styles: [], latest_prefix: "" },
+      annotations: { no_upload_label: "(勿上網)", no_upload_terms: [], copyright_terms: [], copyright_label: "", allowed_upload_terms: [], allowed_upload_label: "", exclusive_terms: [], exclusive_prefix: "", latest_styles: [], latest_prefix: "", slug_title_prefixes: [] },
       punctuation: { map: {}, quotes_to_corner: true, title_dot_to_enumeration: true, dot_to_enumeration: true, protect_urls: true },
       clean: { strip_marker_symbols: true, drop_non_cjk_lines: true, strip_trailing_symbols: true },
       filter: { allowed_styles: [], blocked_styles: [], excluded_slug_suffixes: [], flag_styles: [], title_tag_pattern: "", title_tag_fallback_pattern: "", slug_style_terms: [], video_id_styles: [], force_pass_slug_prefixes: [], blank_style_timecode_pass: true, blank_style_body_pass_terms: [], no_body_pass_terms: [], blocked_note_terms: [] },

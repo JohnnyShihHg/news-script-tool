@@ -229,8 +229,20 @@
     return String(rec?.title || "").trim();
   }
 
-  /** ch04 預覽格號與載入狀態的右欄提示字。 */
+  /** ch04 預覽格號與載入狀態的右欄精簡提示字（避免撐寬走帶列出現橫向捲軸）。 */
   function cutFrameNote({ player, pv, shownFrame } = {}) {
+    if (player !== "preview") return "";
+    if (pv?.loading) return `預覽準備中（約 ${Math.max(3, Math.round(pv.seconds / 10))}s）…`;
+    if (pv?.error) return "⚠ 預覽失敗";
+    if (shownFrame?.got === null) return "超出預覽範圍";
+    if (shownFrame && shownFrame.got !== shownFrame.want) {
+      return "⚠ 格號不符";
+    }
+    return shownFrame ? "格號已確認 ✓" : "";
+  }
+
+  /** ch04 預覽格號與載入狀態的完整說明（供滑鼠 hover tooltip 顯示）。 */
+  function cutFrameNoteTitle({ player, pv, shownFrame } = {}) {
     if (player !== "preview") return "";
     if (pv?.loading) return `ch04 預覽準備中（${pv.seconds} 秒的範圍，約 ${Math.max(3, Math.round(pv.seconds / 10))} 秒）…`;
     if (pv?.error) return `⚠ ch04 預覽失敗：${pv.error}`;
@@ -998,6 +1010,7 @@
     cutSeconds,
     cutDetailTitle,
     cutFrameNote,
+    cutFrameNoteTitle,
     cutAiredAt,
     cutRows,
     cutStats,

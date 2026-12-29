@@ -1,5 +1,5 @@
 /**
- * 晚報模式：模式切換、晚報設定／狀態存取、從紀錄或資料夾匯入、比對當天、
+ * 晚報模式：模式切換、晚報設定／狀態存取、從紀錄或資料夾匯入、
  * 群組關鍵字、晚報剪輯與卡片／輸出區事件委派。
  */
 (function (root) {
@@ -13,12 +13,10 @@
     escapeHtml,
     hideProgress,
     logDecision,
-    runKeywordBatch,
   } = App;
 
   let evItems = [];
   let evGroupTags = {};
-  const evEditingTagKeys = new Set();
   let evItemsDate = "";
   let eveningOpts = {};
   let eveningBlockedStyles = [];
@@ -38,6 +36,16 @@
     style_excluded: "樣式不上晚報",
     special_excluded: "排除不上晚報",
   };
+
+  const COPY_ICON_SVG =
+    '<svg class="ev-copy-ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>' +
+    '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>' +
+    "</svg>";
+  const CHECK_ICON_SVG =
+    '<svg class="ev-copy-ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<polyline points="20 6 9 17 4 12"></polyline>' +
+    "</svg>";
 
   function todayIso() {
     const d = new Date();
@@ -179,7 +187,6 @@
     evItems = sameDay ? L.mergeEveningEdits(fresh, evItems) : fresh;
     if (!sameDay) {
       evGroupTags = {};
-      evEditingTagKeys.clear();
     }
     evItemsDate = date;
     renderEvening();
@@ -230,30 +237,10 @@
       evStatus(
         msg.includes("找不到") && msg.includes("日期分隔線")
           ? `⚠ ${msg}`
-          : `⚠ 比對失敗：${msg}${silent ? "（請先「開啟協作工具」再按「比對當天」）" : ""}`,
+          : `⚠ 比對失敗：${msg}${silent ? "（請先開啟協作工具再按一次抓晚報稿）" : ""}`,
         true,
       );
     }
-  }
-
-  async function generateEveningKeywords(targets) {
-    if (targets.length === 0) return;
-    const { batch, remaining } = L.splitKeywordRun(targets, S.keywordMaxPerRun);
-    await runKeywordBatch({
-      batch,
-      list: evItems,
-      render: renderEvening,
-      onResults: (results) => {
-        const failed = results.filter((r) => !r.keywords);
-        if (failed.some((r) => L.isRateLimitError(r.error))) {
-          evStatus(`⚠ 已達 Gemini 每分鐘請求上限：${failed.length} 則沒產生成功，請等約一分鐘後再按一次。`, true);
-        } else if (remaining > 0) {
-          evStatus(`本次已送出 ${batch.length} 則，還有 ${remaining} 則，請等約一分鐘後再按一次「產生關鍵字」。`);
-        }
-      },
-      onBatchError: (err) => evStatus(`⚠ 產生關鍵字失敗：${err}`, true),
-    });
-    saveEveningSoon();
   }
 
   async function generateEveningGroupKeywords() {
@@ -276,7 +263,7 @@
         if (!group) return;
         if (r.keywords) {
           const key = L.groupKey(group);
-          evGroupTags[key] = { auto: r.keywords, manual: evGroupTags[key]?.manual ?? null };
+          evGroupTags[key] = { auto: r.keywords, manual: null };
         } else {
           failed.push(`第 ${g + 1} 組：${r.error ?? "未知錯誤"}`);
         }
@@ -287,7 +274,6 @@
           : `✅ 已替 ${groups.length} 組產生關鍵字（共送出 ${groups.length} 次請求）。`,
         failed.length > 0,
       );
-      if (failed.length === 0) evEditingTagKeys.clear();
     } catch (err) {
       hideProgress();
       evStatus(`⚠ 產生關鍵字失敗：${err}`, true);
@@ -397,12 +383,10 @@
           <span class="c-time mono">${escapeHtml(item.time)}</span>
           <span class="slug mono" title="${escapeHtml(item.matchedLine ?? "")}">${escapeHtml(item.slug)}</span>
           <span class="c-style">${escapeHtml(item.style)}</span>
-          <span class="c-group"></span>
           <span class="head-rest">
           <span class="badge ${statusClass}" title="${escapeHtml(item.matchedLine ?? "")}">${escapeHtml(statusLabel)}</span>
           ${marker ? `<span class="badge marker">${escapeHtml(marker)}</span>` : ""}
           ${item.collapsed === false ? "" : `<span class="peek">${escapeHtml(item.title)}</span>`}
-          <span class="file-name">${escapeHtml(item.fileName)}</span>
           </span>
         </div>
         <div class="card-body">
@@ -410,27 +394,9 @@
             <label>標題</label>
             <input type="text" class="ev-title" data-id="${safeId}" value="${escapeHtml(item.title)}" />
           </div>
-          <div class="field">
-            <label>關鍵字（輔助用，不會進清單；清單的 hashtag 行由「產生關鍵字」逐組產生）</label>
-            <div class="keywords-row">
-              <input type="text" class="ev-keywords" data-id="${safeId}" value="${escapeHtml(item.keywords)}" placeholder="#關鍵字1 #關鍵字2 #關鍵字3 #關鍵字4" />
-              <button class="ev-gen-one" data-id="${safeId}" ${!S.hasApiKey || item.keywordStatus === "loading" ? "disabled" : ""}>
-                ${item.keywordStatus === "loading" ? "產生中…" : "產生關鍵字"}
-              </button>
-            </div>
-            ${item.keywordStatus === "error" ? `<div class="w">⚠ 產生失敗：${escapeHtml(item.keywordError)}</div>` : ""}
-          </div>
           ${item.matchedLine ? `<div class="muted">協作文件：${escapeHtml(item.matchedLine)}</div>` : ""}
         </div>
       </div>`;
-  }
-
-  function groupTagInputHtml(group) {
-    const key = L.groupKey(group);
-    const entry = evGroupTags[key];
-    const value = entry?.manual ?? L.groupTagLine(entry);
-    return `<input type="text" class="ev-tagline" data-key="${escapeHtml(key)}" value="${escapeHtml(value)}"
-      placeholder="輸入這組的 hashtag（例：#烏龜翻#牛肉麵），按 Enter 完成" />`;
   }
 
   function renderEveningOutput() {
@@ -440,19 +406,17 @@
     el("evPreview").innerHTML = groups
       .map((group, g) => {
         const key = L.groupKey(group);
-        const editing = evEditingTagKeys.has(key);
         const fullText = L.buildEveningGroupText(group, opts);
+        const copyLabel = groups.length > 1 ? `複製第 ${g + 1} 組全文` : "複製全文";
         return `
           <div class="ev-group" data-key="${escapeHtml(key)}">
             <div class="ev-group-head">
               <span>${groups.length > 1 ? `第 ${g + 1} 組・` : ""}${group.length} 則</span>
               <span class="ev-group-actions">
-                <button type="button" class="ev-group-btn ev-group-edit" data-key="${escapeHtml(key)}">${editing ? "完成" : "編輯關鍵字"}</button>
-                <button type="button" class="ev-group-btn ev-group-copy" data-key="${escapeHtml(key)}">複製這組</button>
+                <button type="button" class="ev-icon-copy ev-group-copy" data-key="${escapeHtml(key)}" data-label="${escapeHtml(copyLabel)}" title="${escapeHtml(copyLabel)}" aria-label="${escapeHtml(copyLabel)}">${COPY_ICON_SVG}</button>
               </span>
             </div>
             <pre class="ev-pre">${escapeHtml(fullText)}</pre>
-            ${editing ? groupTagInputHtml(group) : ""}
           </div>`;
       })
       .join("");
@@ -474,7 +438,6 @@
     el("evOpenCutDirBtn").classList.toggle("hidden", !evCutOutDir);
     el("evSlugs").textContent = L.buildEveningSlugList(evItems);
     el("evOutput").classList.toggle("hidden", !text);
-    el("evCopyBtn").disabled = !text;
     el("evSaveBtn").disabled = !text;
   }
 
@@ -484,75 +447,42 @@
     el("evList").innerHTML = visible.map(eveningCardHtml).join("");
     el("evEmptyState").classList.toggle("hidden", evItems.length > 0);
     el("evClearBtn").disabled = evItems.length === 0;
-    el("evCompareBtn").disabled = evItems.length === 0;
     renderEveningOutput();
   }
 
   function initEvening() {
-    el("evPreview").addEventListener("input", (e) => {
-      const input = e.target.closest(".ev-tagline");
-      if (!input) return;
-      const key = input.dataset.key;
-      const entry = evGroupTags[key] ?? { auto: [], manual: null };
-      entry.manual = input.value.trim() === "" ? null : input.value;
-      evGroupTags[key] = entry;
-      const opts = evOutputOpts();
-      const group = L.findEveningGroupByKey(evItems, key);
-      const pre = input.closest(".ev-group")?.querySelector(".ev-pre");
-      if (group && pre) {
-        pre.textContent = L.buildEveningGroupText(group, opts);
-      }
-      const copyable = L.buildEveningText(evItems, opts);
-      el("evCopyBtn").disabled = !copyable;
-      el("evSaveBtn").disabled = !copyable;
-      saveEveningSoon();
-    });
-
-    el("evPreview").addEventListener("keydown", (e) => {
-      const input = e.target.closest(".ev-tagline");
-      if (!input) return;
-      if ((e.key === "Enter" || e.key === "Escape") && !e.isComposing) {
-        e.preventDefault();
-        evEditingTagKeys.delete(input.dataset.key);
-        renderEveningOutput();
-      }
-    });
-
     el("evPreview").addEventListener("click", async (e) => {
       const copyBtn = e.target.closest(".ev-group-copy");
-      if (copyBtn) {
-        const group = L.findEveningGroupByKey(evItems, copyBtn.dataset.key);
-        if (!group) return;
+      if (!copyBtn) return;
+      const group = L.findEveningGroupByKey(evItems, copyBtn.dataset.key);
+      if (!group) return;
+      try {
         await navigator.clipboard.writeText(L.buildEveningGroupText(group, evOutputOpts()));
-        copyBtn.textContent = "已複製！";
-        setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = "複製這組"; }, 1200);
+      } catch (err) {
+        evStatus(`⚠ 複製失敗：${err}`, true);
         return;
       }
-      const editBtn = e.target.closest(".ev-group-edit");
-      if (editBtn) {
-        const key = editBtn.dataset.key;
-        const willEdit = !evEditingTagKeys.has(key);
-        if (willEdit) evEditingTagKeys.add(key);
-        else evEditingTagKeys.delete(key);
-        renderEveningOutput();
-        if (willEdit) {
-          const input = [...el("evPreview").querySelectorAll(".ev-tagline")].find((n) => n.dataset.key === key);
-          if (input) {
-            input.focus();
-            const len = input.value.length;
-            input.setSelectionRange(len, len);
-          }
-        }
-      }
+      clearTimeout(copyBtn._copyTimer);
+      copyBtn.classList.add("copied");
+      copyBtn.innerHTML = CHECK_ICON_SVG;
+      copyBtn.title = "已複製";
+      copyBtn.setAttribute("aria-label", "已複製");
+      const restoreLabel = copyBtn.dataset.label || "複製全文";
+      copyBtn._copyTimer = setTimeout(() => {
+        if (!copyBtn.isConnected) return;
+        copyBtn.classList.remove("copied");
+        copyBtn.innerHTML = COPY_ICON_SVG;
+        copyBtn.title = restoreLabel;
+        copyBtn.setAttribute("aria-label", restoreLabel);
+      }, 1200);
     });
 
     el("evList").addEventListener("input", (e) => {
       const t = e.target;
-      if (!t.classList.contains("ev-title") && !t.classList.contains("ev-keywords")) return;
+      if (!t.classList.contains("ev-title")) return;
       const item = evItems.find((i) => i.id === t.dataset.id);
       if (!item) return;
-      if (t.classList.contains("ev-title")) item.title = t.value;
-      else item.keywords = t.value;
+      item.title = t.value;
       renderEveningOutput();
       saveEveningSoon();
     });
@@ -567,16 +497,12 @@
     });
 
     el("evList").addEventListener("click", (e) => {
-      const btn = e.target.closest(".ev-collapse, .ev-gen-one");
+      const btn = e.target.closest(".ev-collapse");
       if (!btn) return;
       const item = evItems.find((i) => i.id === btn.dataset.id);
       if (!item) return;
-      if (btn.classList.contains("ev-collapse")) {
-        item.collapsed = item.collapsed === false;
-        renderEvening();
-      } else {
-        generateEveningKeywords([item]);
-      }
+      item.collapsed = item.collapsed === false;
+      renderEvening();
     });
 
     el("modeScriptBtn").addEventListener("click", () => setMode("script"));
@@ -585,7 +511,6 @@
     el("evImportBtn").addEventListener("click", importEvening);
     el("evRecordsBtn").addEventListener("click", importEveningFromRecords);
     el("evOpenCollabBtn").addEventListener("click", () => App.openCollab(el("evStatus")));
-    el("evCompareBtn").addEventListener("click", () => compareEvening());
     el("evGenKeywordsBtn").addEventListener("click", generateEveningGroupKeywords);
     el("evCutBtn").addEventListener("click", runEveningCut);
     el("evCutStopBtn").addEventListener("click", cancelEveningCut);
@@ -600,7 +525,6 @@
     el("evClearBtn").addEventListener("click", () => {
       evItems = [];
       evGroupTags = {};
-      evEditingTagKeys.clear();
       el("evStatus").classList.add("hidden");
       renderEvening();
       saveEveningSoon();
@@ -609,18 +533,12 @@
     el("evDate").addEventListener("change", () => {
       if (evItems.length > 0 && el("evDate").value !== evItemsDate) {
         evItems.forEach((i) => { i.status = null; i.matchedLine = null; i.included = false; });
-        evStatus(`日期已改為 ${el("evDate").value}，請按「比對當天」重新比對。`);
+        evStatus(`日期已改為 ${el("evDate").value}，請按「抓晚報稿」重新抓取並比對。`);
         renderEvening();
       } else {
         renderEveningOutput();
       }
       saveEveningSoon();
-    });
-    el("evCopyBtn").addEventListener("click", async () => {
-      await navigator.clipboard.writeText(L.buildEveningText(evItems, evOutputOpts()));
-      const btn = el("evCopyBtn");
-      btn.textContent = "已複製！";
-      setTimeout(() => { btn.textContent = "複製清單"; }, 1200);
     });
     el("evSaveBtn").addEventListener("click", async () => {
       const opts = evOutputOpts();

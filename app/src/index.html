@@ -19,7 +19,7 @@
         <span id="sbTally" class="tally">自動刷新關閉</span>
         <span id="sbClock" class="sb-clock mono">--:--:--</span>
         <span class="sb-kv"><small>下一輪</small><span id="sbNext" class="mono">—</span></span>
-        <span class="sb-kv"><small>上次寫入</small><span id="sbLastWrite" class="mono">—</span></span>
+        <span id="sbLastWriteWrap" class="sb-kv"><small>上次寫入</small><span id="sbLastWrite" class="mono">—</span></span>
         <span class="spacer"></span>
         <label class="auto-switch" title="定時重讀 rundown，有新的已播出稿或內容變動就自動比對、產生關鍵字並寫入（或等你確認）">
           <input type="checkbox" id="inewsAutoToggle" /><span class="sw" aria-hidden="true"></span> 自動刷新
@@ -31,7 +31,6 @@
         <label class="sb-field">日期 <input type="date" id="evDate" /></label>
         <label class="sb-field">主播 <select id="evAnchor"></select></label>
         <span class="spacer"></span>
-        <button id="evCopyBtn" class="cta" disabled>複製清單</button>
       </span>
 
       <span id="cutStatus" class="mode-pane hidden">
@@ -92,7 +91,6 @@
       <span id="eveningToolbar" class="mode-pane hidden">
         <button id="evRecordsBtn" class="primary" title="今天優先直接讀 iNEWS 晚報節次（確保各台結果一致），離線或過去日期自動改讀本機紀錄，挑晚報時段（預設 18:30～19:30）播出的稿，再比對協作文件">抓晚報稿</button>
         <button id="evOpenCollabBtn">開啟協作工具</button>
-        <button id="evCompareBtn" disabled title="請先匯入並開啟協作工具">比對當天</button>
         <button id="evGenKeywordsBtn" disabled>產生關鍵字</button>
         <button id="evCutBtn" disabled title="依勾選清單剪出晚報含主播影片（壓 BAR＋Gemini 挑封面），輸出到當天\晚報">剪輯晚報</button>
         <button id="evCutStopBtn" class="danger hidden" title="立刻中止進行中的晚報剪輯與 ffmpeg 出片">⏹ 緊急停止</button>

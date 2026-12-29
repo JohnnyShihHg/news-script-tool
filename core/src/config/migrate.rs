@@ -18,6 +18,7 @@ pub fn migrate(cfg: &mut Config) -> bool {
         (&mut cfg.filter.excluded_slug_suffixes, &defaults.filter.excluded_slug_suffixes),
         (&mut cfg.filter.flag_styles, &defaults.filter.flag_styles),
         (&mut cfg.annotations.latest_styles, &defaults.annotations.latest_styles),
+        (&mut cfg.annotations.slug_title_prefixes, &defaults.annotations.slug_title_prefixes),
         (&mut cfg.filter.force_pass_slug_prefixes, &defaults.filter.force_pass_slug_prefixes),
         (&mut cfg.filter.video_id_styles, &defaults.filter.video_id_styles),
         (&mut cfg.filter.blank_style_body_pass_terms, &defaults.filter.blank_style_body_pass_terms),
