@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.1.4
+// @version      2.1.5
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -121,6 +121,8 @@
     backfillTimeoutSeconds: 60, // 補讀請求超過這麼久沒回來就當失敗（1.4.1）
     coldRetrySeconds: 30,      // 開頁補讀失敗或逾時後多久再試
     returnBackfillHiddenSeconds: 60, // 背景分頁切回前景：離開超過這麼久主動補讀一次（1.9.0，0 = 關閉）
+    networkRecoveryBackfillSeconds: 30, // 同步輪詢中斷或錯誤恢復後，自動補讀整份一次（2.1.5，0 = 關閉）
+    offlineReloadAfterSeconds: 90, // 卡在「連線中／離線」超過這麼久且探測伺服器已可連，自動重整一次（2.1.5，0 = 關閉）
     staleReload: true,         // 補讀後還是收不到：你 30 秒沒打字、沒有待上傳就自動重整
     staleReloadCooldownMinutes: 10, // 這種重整兩次至少間隔這麼久
     debugScroll: false,        // 開了會在 console 印出每一次程式捲動的來源堆疊
@@ -202,7 +204,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.1.4", room: currentRoom, allowUnload: allowNextUnload, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
+  const publicState = { version: "2.1.5", room: currentRoom, allowUnload: allowNextUnload, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0 };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -251,6 +253,9 @@
   const state = {
     lastPushAt: 0,
     lastPullAt: 0,
+    syncErrorSince: 0,
+    offlineStuckSince: 0,
+    offlineProbeInFlight: false,
     lastError: "",
     lastUserScrollAt: 0,
     lastUserInputAt: 0,
@@ -371,7 +376,7 @@
   function canNudgePush() {
     if (CONFIG.coldBackfill && !publicState.coldBackfillDone) return false;
     if (backfill.inFlight || backfill.wanted) return false;
-    if (stale.gapConfirmed || stale.count > 0) return false;
+    if (stale.gapConfirmed || state.receiveStalled) return false;
     if (/^(正在載入共同文章|連線中|離線)/.test(findStatusText())) return false;
     return true;
   }
@@ -709,6 +714,12 @@
     } else {
       state.pushStuckSince = 0;
     }
+    // 2.1.5：斷線後若卡在「連線中／離線」且伺服器已可連，探測成功後才自動重整。
+    if (/^(連線中|離線)/.test(pageStatus)) {
+      if (!state.offlineStuckSince) state.offlineStuckSince = Date.now();
+    } else {
+      state.offlineStuckSince = 0;
+    }
     syncAlertFrame();
     if (CONFIG.showHud) {
       hud.innerHTML =
@@ -755,6 +766,56 @@
         safeReload();
       }
     }
+
+    if (
+      CONFIG.offlineReloadAfterSeconds > 0 &&
+      state.offlineStuckSince &&
+      Date.now() - state.offlineStuckSince > CONFIG.offlineReloadAfterSeconds * 1000 &&
+      Date.now() > (window.__collabGuardIgnoreDomUntil || 0) + 5000 &&
+      Date.now() - state.lastUserInputAt > 10_000 &&
+      !state.offlineProbeInFlight
+    ) {
+      const lastReload = readReloadMark(RELOAD_MARK_KEY);
+      if (Date.now() - lastReload > CONFIG.reloadCooldownMinutes * 60_000) {
+        probeAndReloadOffline(pageStatus);
+      }
+    }
+  }
+  function probeAndReloadOffline(pageStatus) {
+    state.offlineProbeInFlight = true;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const abortTimer = controller ? originalSetTimeout.call(window, () => controller.abort(), 5000) : 0;
+    const opts = { method: "HEAD", cache: "no-store" };
+    if (controller) opts.signal = controller.signal;
+    originalFetch.call(window, location.href, opts)
+      .then((res) => {
+        if (!res || res.status >= 500) return;
+        if (!state.offlineStuckSince) return;
+        const lastReload = readReloadMark(RELOAD_MARK_KEY);
+        if (Date.now() - lastReload <= CONFIG.reloadCooldownMinutes * 60_000) return;
+        writeReloadMark(RELOAD_MARK_KEY, Date.now());
+        try {
+          if (scroller) sessionStorage.setItem(SCROLL_MARK_KEY, String(scroller.scrollTop));
+          const report = {
+            at: new Date().toISOString(),
+            status: pageStatus,
+            seconds: Math.round((Date.now() - state.offlineStuckSince) / 1000),
+            lastPushAgo: state.lastPushAt ? Math.round((Date.now() - state.lastPushAt) / 1000) : null,
+          };
+          sessionStorage.setItem(AUTO_RELOAD_REPORT_KEY, JSON.stringify(report));
+          logStaleEvent("卡在離線或連線中但伺服器已恢復，自動重整", report);
+        } catch (e) {
+          console.warn("[守門員] 離線恢復自動重整前記錄失敗（不影響重整）", e);
+        }
+        safeReload();
+      })
+      .catch((err) => {
+        console.warn("[守門員] 離線探測失敗，維持不重整", err);
+      })
+      .finally(() => {
+        if (abortTimer) originalClearTimeout.call(window, abortTimer);
+        state.offlineProbeInFlight = false;
+      });
   }
   setInterval(refreshHud, 1000);
 
@@ -802,9 +863,27 @@
               if (size >= BIG_PUSH_CHARS) recordBigPush(init?.body, size);
             }
             else {
-              state.lastPullAt = Date.now();
+              const now = Date.now();
+              const prevPullAt = state.lastPullAt;
+              const hadSyncError = state.syncErrorSince > 0;
+              state.lastPullAt = now;
+              state.syncErrorSince = 0;
               const isColdSnapshotRead = !isBackfill && !backfill.drainingTurn && /[?&]after=0(?:&|$)/.test(url);
               if (!isColdSnapshotRead) {
+                if (!isBackfill && !backfill.drainingTurn) {
+                  const pullGapMs = prevPullAt ? now - prevPullAt : 0;
+                  const longGap =
+                    CONFIG.networkRecoveryBackfillSeconds > 0 &&
+                    pullGapMs >= CONFIG.networkRecoveryBackfillSeconds * 1000;
+                  if ((hadSyncError || longGap) && (!document.hidden || CONFIG.backfillWhenHidden)) {
+                    requestBackfill(
+                      hadSyncError
+                        ? "同步連線錯誤恢復後補讀"
+                        : `輪詢中斷 ${Math.round(pullGapMs / 1000)} 秒恢復後補讀`,
+                      { bypassCooldown: true },
+                    );
+                  }
+                }
                 // 另外讀一份副本看收到什麼；頁面自己讀的那份不受影響。
                 parseSyncBody(res, isBackfill || Boolean(backfill.drainingTurn))
                   .then((p) => noteIncoming(p, url, turn))
@@ -817,6 +896,7 @@
             state.lastError = "";
           } else {
             state.lastError = `同步 HTTP ${res.status}`;
+            if (!state.syncErrorSince) state.syncErrorSince = Date.now();
             if (isBackfill) finishBackfill(false, turn);
             else if (backfill.drainingTurn) finishBackfill(false, backfill.drainingTurn);
           }
@@ -824,7 +904,10 @@
         return res;
       },
       (err) => {
-        if (isSync) state.lastError = `同步連線失敗：${err}`;
+        if (isSync) {
+          state.lastError = `同步連線失敗：${err}`;
+          if (!state.syncErrorSince) state.syncErrorSince = Date.now();
+        }
         if (isBackfill) finishBackfill(false, turn);
         else if (backfill.drainingTurn) finishBackfill(false, backfill.drainingTurn);
         throw err;
@@ -1008,11 +1091,11 @@
   }
   watchEditorChanges();
 
-  function requestBackfill(reason) {
+  function requestBackfill(reason, opts = {}) {
     if (backfill.wanted || backfill.inFlight) return true;
     const now = Date.now();
     backfill.recent = backfill.recent.filter((t) => now - t < 3_600_000);
-    if (now - backfill.lastAt < CONFIG.backfillCooldownMinutes * 60_000) return false;
+    if (!opts.bypassCooldown && now - backfill.lastAt < CONFIG.backfillCooldownMinutes * 60_000) return false;
     if (backfill.recent.length >= CONFIG.backfillMaxPerHour) return false;
     backfill.wanted = true;
     logStaleEvent("排定背景補讀", { reason });
@@ -1184,9 +1267,15 @@
   //   - renderOutline：每敲字 260ms 就掃所有 h1/h2/h3 讀 innerText＋getComputedStyle 重建整欄 DOM
   //   - publishServerSnapshot：每 15 秒同步壓縮整份 Yjs 快照（數 MB Base64），錯開打字瞬間但不影響 180ms 即時同步
   //   - updateSearchMatches：開著搜尋列時每 150ms 全文掃描 quill.getText()
+  let lastSnapBlockedLogAt = 0;
   const DEFERRED_TIMEOUT_RULES = {
     renderOutline: () => ({ deferMs: CONFIG.typingOutlineDeferMs, maxDeferMs: 5000, skipWhenHidden: false }),
-    publishServerSnapshot: () => ({ deferMs: CONFIG.typingSnapshotDeferMs, maxDeferMs: 10000, skipWhenHidden: true }),
+    publishServerSnapshot: () => ({
+      deferMs: CONFIG.typingSnapshotDeferMs,
+      maxDeferMs: 10000,
+      skipWhenHidden: true,
+      blockWhenNotReady: true,
+    }),
     updateSearchMatches: () => ({ deferMs: CONFIG.typingSearchDeferMs, maxDeferMs: 3000, skipWhenHidden: false }),
   };
   const deferredTimers = new Map(); // outerId -> currentInnerId
@@ -1194,11 +1283,21 @@
     const name = typeof callback === "function" ? callback.name : "";
     if (name && Object.prototype.hasOwnProperty.call(DEFERRED_TIMEOUT_RULES, name)) {
       const rule = DEFERRED_TIMEOUT_RULES[name]();
-      if (rule.deferMs > 0) {
+      if (rule.deferMs > 0 || rule.blockWhenNotReady) {
         const extraArgs = arguments.length > 2 ? Array.prototype.slice.call(arguments, 2) : [];
         const scheduledAt = Date.now();
         let outerId = 0;
         const runOrDefer = () => {
+          // 2.1.5：落後或尚未補讀完成時，絕不讓舊畫面壓成整份快照覆蓋伺服器。
+          if (rule.blockWhenNotReady && !canNudgePush()) {
+            deferredTimers.delete(outerId);
+            const now = Date.now();
+            if (now - lastSnapBlockedLogAt > 30_000) {
+              lastSnapBlockedLogAt = now;
+              logStaleEvent("略過整份快照上傳（頁面尚未補讀完成或落後）", { status: findStatusText() });
+            }
+            return;
+          }
           if (rule.skipWhenHidden && document.hidden) {
             deferredTimers.delete(outerId);
             callback.apply(window, extraArgs);

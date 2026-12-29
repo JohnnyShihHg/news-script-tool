@@ -312,11 +312,55 @@ pub struct KeywordResult {
     error: Option<String>,
 }
 
+const GEMINI_TRANSPORT_ABORT_STREAK: usize = 2;
+
 fn build_gemini_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .expect("failed to build HTTP client")
+}
+
+/// 循序執行 Gemini 批次請求並在連續 `max_transport_streak` 筆連線錯誤時短路，
+/// 避免公司網路斷線期間以 15 × 90 秒鎖住自動刷新。
+pub(crate) async fn run_transport_guarded_items<T, R>(
+    items: Vec<T>,
+    max_transport_streak: usize,
+    mut on_progress: impl FnMut(usize, usize, &T),
+    mut run_one: impl FnMut(
+        T,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = (bool, String, R)> + Send>,
+    >,
+    mut make_skipped: impl FnMut(T, String) -> R,
+) -> Vec<R> {
+    let total = items.len();
+    let mut results = Vec::with_capacity(total);
+    let mut transport_streak = 0usize;
+    let mut abort_reason: Option<String> = None;
+
+    for (idx, item) in items.into_iter().enumerate() {
+        on_progress(idx, total, &item);
+        if let Some(reason) = &abort_reason {
+            results.push(make_skipped(
+                item,
+                format!("連線連續失敗，已略過本批剩餘項目（下一輪會再試）：{reason}"),
+            ));
+            continue;
+        }
+        let (is_transport_err, err_msg, res) = run_one(item).await;
+        if is_transport_err {
+            transport_streak += 1;
+            if max_transport_streak > 0 && transport_streak >= max_transport_streak {
+                abort_reason = Some(err_msg);
+            }
+        } else {
+            transport_streak = 0;
+        }
+        results.push(res);
+    }
+    results
 }
 
 fn resolve_gemini_config(state: &tauri::State<AppState>) -> Result<GeminiConfig, String> {
@@ -379,7 +423,7 @@ async fn run_keyword_batch<T, R>(
     Ok(results)
 }
 
-/// 循序執行以避開 Gemini 速率限制；單則失敗只記在該筆結果中，不中斷整批。
+/// 循序執行以避開 Gemini 速率限制；單則失敗只記在該筆結果中，連續連線失敗則短路跳過剩餘項目。
 #[tauri::command]
 pub async fn generate_keywords_batch(
     window: tauri::Window,
@@ -388,30 +432,69 @@ pub async fn generate_keywords_batch(
     count: usize,
 ) -> Result<Vec<KeywordResult>, String> {
     require_main_window(&window)?;
-    run_keyword_batch(
-        &window,
-        &state,
+    let gemini_cfg = std::sync::Arc::new(resolve_gemini_config(&state)?);
+    let client = build_gemini_client();
+    let total = items.len();
+    let results = run_transport_guarded_items(
         items,
-        |_, item| item.title.clone(),
-        |client, cfg, item| {
+        GEMINI_TRANSPORT_ABORT_STREAK,
+        |idx, total, item| {
+            let _ = window.emit(
+                "keyword-progress",
+                KeywordProgress {
+                    done: idx,
+                    total,
+                    current: item.title.clone(),
+                },
+            );
+        },
+        |item| {
+            let client = client.clone();
+            let cfg = std::sync::Arc::clone(&gemini_cfg);
             Box::pin(async move {
                 match gemini::generate_keywords(&client, &cfg, &item.title, &item.body, count).await
                 {
-                    Ok(keywords) => KeywordResult {
-                        id: item.id,
-                        keywords: Some(keywords),
-                        error: None,
-                    },
-                    Err(e) => KeywordResult {
-                        id: item.id,
-                        keywords: None,
-                        error: Some(e.to_string()),
-                    },
+                    Ok(keywords) => (
+                        false,
+                        String::new(),
+                        KeywordResult {
+                            id: item.id,
+                            keywords: Some(keywords),
+                            error: None,
+                        },
+                    ),
+                    Err(e) => {
+                        let is_transport = matches!(e, gemini::GeminiError::Transport(_));
+                        let msg = e.to_string();
+                        (
+                            is_transport,
+                            msg.clone(),
+                            KeywordResult {
+                                id: item.id,
+                                keywords: None,
+                                error: Some(msg),
+                            },
+                        )
+                    }
                 }
             })
         },
+        |item, skip_msg| KeywordResult {
+            id: item.id,
+            keywords: None,
+            error: Some(skip_msg),
+        },
     )
-    .await
+    .await;
+    let _ = window.emit(
+        "keyword-progress",
+        KeywordProgress {
+            done: total,
+            total,
+            current: String::new(),
+        },
+    );
+    Ok(results)
 }
 
 #[derive(Deserialize)]

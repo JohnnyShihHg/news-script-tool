@@ -16,6 +16,9 @@ use news_script_core::search::SearchEntry;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+/// 定時複查最大回溯時間（秒）：節次結束超過 2 小時不再回頭複查或校時。
+const RECHECK_MAX_AGE_SECS: i64 = 2 * 3600;
+
 /// 自動匯入跨輪保留狀態（連線、快取、換節／補掃狀態、異常保護與複查進度）。
 #[derive(Default)]
 pub struct InewsState {
@@ -37,6 +40,8 @@ pub struct InewsState {
     uncompared_sweeps: HashSet<String>,
     /// 目前這個前端實例已從 `import_inews` 收到、待比對完成後清除的補掃節次（僅存記憶體）。
     delivered_sweeps: HashSet<String>,
+    /// 這個播出日實際完成延遲補掃的節次（只有補掃完成的節次才進定時複查）。
+    swept_shows: HashSet<String>,
     confirm_prev: HashMap<String, String>,
     confirm_show: String,
     last_obs: Vec<RowObs>,
@@ -310,6 +315,7 @@ impl InewsState {
                 self.delivered_sweeps.clear();
                 next_uncompared_sweeps.clear();
                 next_delivered_sweeps.clear();
+                self.swept_shows.clear();
                 self.confirm_prev.clear();
                 self.last_obs.clear();
                 self.guard_day = today.clone();
@@ -327,6 +333,8 @@ impl InewsState {
                 next_uncompared_sweeps.clear();
                 next_delivered_sweeps.clear();
                 self.followed.clear();
+                self.swept_shows.clear();
+                self.seen_slugs.clear();
                 if let Some(saved) = self.resume.clone() {
                     for show in &saved.followed {
                         if !show.is_empty() {
@@ -336,6 +344,17 @@ impl InewsState {
                     for show in &saved.uncompared_sweeps {
                         if !show.is_empty() && show != &cur.slot.show {
                             next_uncompared_sweeps.insert(show.clone());
+                        }
+                    }
+                    // 刻意不從舊版 `followed` 推測 `swept_shows`，避免升級重開當下把舊節次全量倒出。
+                    for show in &saved.swept_shows {
+                        if !show.is_empty() {
+                            self.swept_shows.insert(show.clone());
+                        }
+                    }
+                    for key in &saved.seen_slugs {
+                        if !key.is_empty() {
+                            self.seen_slugs.insert(key.clone());
                         }
                     }
                     let prev = plan.previous.as_ref().map(|p| p.slot.show.as_str());
@@ -642,11 +661,14 @@ impl InewsState {
                 rundown_of(self, &mut rundowns, &prev.slot.show, &mut retrieved)?;
             }
         }
-        // 所有 FTP rundown 讀取均成功後才提交這輪的 last_show / swept_for / uncompared_sweeps。
+        // 所有 FTP rundown 讀取均成功後才提交這輪的 last_show / swept_for / uncompared_sweeps / swept_shows。
         self.last_show = next_last_show;
         self.swept_for = next_swept_for;
         self.uncompared_sweeps = next_uncompared_sweeps;
         self.delivered_sweeps = next_delivered_sweeps;
+        if let Some(ref s) = closed_show {
+            self.swept_shows.insert(s.clone());
+        }
 
         let gcfg = GuardConfig::from_inews(cfg);
         let mut holds: HashMap<String, Hold> = HashMap::new();
@@ -1120,6 +1142,7 @@ impl InewsState {
         }
         let cur = &plan.current.slot;
         let day_start = cfg.broadcast_day_start.as_str();
+        let now_ord = day_order(day_start, now);
         let prev_open = plan.previous.as_ref().map(|p| p.slot.show.as_str()).filter(|p| {
             swept_for != Some(cur.show.as_str()) || closed_this_round == Some(*p)
         });
@@ -1127,7 +1150,13 @@ impl InewsState {
             .into_iter()
             .filter(|w| !w.slot.off_air)
             .filter(|w| day_order(day_start, w.slot.nominal) < day_order(day_start, cur.nominal))
-            .filter(|w| self.followed.contains(&w.slot.show))
+            .filter(|w| self.swept_shows.contains(&w.slot.show))
+            .filter(|w| {
+                let end_ord = day_order(day_start, w.slot.nominal)
+                    + (w.end() - i64::from(w.slot.nominal));
+                let age = now_ord - end_ord;
+                (0..=RECHECK_MAX_AGE_SECS).contains(&age)
+            })
             .filter(|w| Some(w.slot.show.as_str()) != prev_open)
             .collect();
         for w in &picked {
@@ -1161,12 +1190,18 @@ impl InewsState {
         followed.sort();
         let mut uncompared_sweeps: Vec<String> = self.uncompared_sweeps.iter().cloned().collect();
         uncompared_sweeps.sort();
+        let mut swept_shows: Vec<String> = self.swept_shows.iter().cloned().collect();
+        swept_shows.sort();
+        let mut seen_slugs: Vec<String> = self.seen_slugs.iter().cloned().collect();
+        seen_slugs.sort();
         SavedSession {
             day: day.to_string(),
             last_show: self.last_show.clone(),
             swept_for: self.swept_for.clone(),
             followed,
             uncompared_sweeps,
+            swept_shows,
+            seen_slugs,
         }
     }
 

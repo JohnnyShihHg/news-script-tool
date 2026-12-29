@@ -4847,6 +4847,44 @@ test("evening: resolveEveningTitle, dedupeEveningItems, and cancelled summary", 
   );
 });
 
+test("notReadyLogLine 與 unpushedWriteSlugs／unpushedWriteWarning：未就緒紀錄與寫入未推送警告", () => {
+  assert.equal(L.notReadyLogLine("一般錯誤"), "");
+  assert.equal(L.notReadyLogLine("[未就緒] 協作工具顯示「連線中」"), "[等待文件] 協作工具顯示「連線中」");
+  assert.equal(L.notReadyLogLine("[未就緒]"), "[等待文件] 協作文件尚未就緒");
+
+  const slugOf = (i) => i.slug;
+  const mk = (slug, key, version) => ({
+    slug,
+    inews: { key, version, show: "1800" },
+  });
+  const now = 200_000;
+  const items = [
+    mk("剛寫A", "kA", "v1"),
+    mk("未推B", "kB", "v1"),
+    mk("未推B", "kB", "v1"), // 同 slug 去重
+    mk("已推C", "kC", "v1"),
+    mk("已同步D", "kD", "v1"),
+    mk("已刪E", "kE", "v1"),
+  ];
+  const writeSync = {
+    writtenAt: new Map([
+      ["kA|v1", now - 30_000], // 未滿 90 秒
+      ["kB|v1", now - 100_000], // 超過 90 秒且 pushedAt < writtenAt
+      ["kC|v1", now - 120_000], // pushedAt >= writtenAt
+      ["kD|v1", now - 120_000], // 已進 synced
+      ["kE|v1", now - 120_000], // 已進 deleted
+    ]),
+    synced: new Set(["kD|v1"]),
+    deleted: new Set(["kE|v1"]),
+    deletedSlugs: new Set(),
+  };
+  const guardSync = { pushedAt: now - 110_000, syncedAt: now - 105_000 };
+  const slugs = L.unpushedWriteSlugs(items, writeSync, guardSync, now, 90_000, slugOf);
+  assert.deepEqual(slugs, ["未推B"]);
+  assert.match(L.unpushedWriteWarning(slugs, 90_000), /\[同步警告\].*90 秒.*未推B/);
+  assert.equal(L.unpushedWriteWarning([], 90_000), "");
+});
+
 
 
 

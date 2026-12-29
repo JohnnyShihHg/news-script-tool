@@ -79,15 +79,38 @@ pub(crate) const SCRAPE_SCRIPT: &str = r#"
   }
   try {
     var notReady = ['正在載入共同文章', '連線中', '離線'];
-    var nodes = document.querySelectorAll('span, div, small, p');
-    for (var i = 0; i < nodes.length; i++) {
-      var n = nodes[i];
-      if (n.children.length || (n.closest && n.closest('.ql-editor, .outline-list'))) continue;
-      var t = (n.textContent || '').trim();
+    var readyPrefixes = ['已同步', '同步中', '待同步'];
+    var statusIds = ['syncStatusBadgeText', 'statusText'];
+    var statusResolved = false;
+    for (var s = 0; s < statusIds.length; s++) {
+      var sn = document.getElementById(statusIds[s]);
+      if (!sn || (sn.children && sn.children.length)) continue;
+      var st = (sn.textContent || '').trim();
       for (var j = 0; j < notReady.length; j++) {
-        if (t.indexOf(notReady[j]) === 0) {
-          send({ Err: '[未就緒] 協作工具顯示「' + t + '」，文件還沒讀完或沒連上，這一輪先不比對、不寫入。' });
+        if (st.indexOf(notReady[j]) === 0) {
+          send({ Err: '[未就緒] 協作工具顯示「' + st + '」，文件還沒讀完或沒連上，這一輪先不比對、不寫入。' });
           return;
+        }
+      }
+      for (var r = 0; r < readyPrefixes.length; r++) {
+        if (st.indexOf(readyPrefixes[r]) === 0) {
+          statusResolved = true;
+          break;
+        }
+      }
+      if (statusResolved) break;
+    }
+    if (!statusResolved) {
+      var nodes = document.querySelectorAll('span, div, small, p');
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if (n.children.length || (n.closest && n.closest('.ql-editor, .outline-list'))) continue;
+        var t = (n.textContent || '').trim();
+        for (var k = 0; k < notReady.length; k++) {
+          if (t.indexOf(notReady[k]) === 0) {
+            send({ Err: '[未就緒] 協作工具顯示「' + t + '」，文件還沒讀完或沒連上，這一輪先不比對、不寫入。' });
+            return;
+          }
         }
       }
     }

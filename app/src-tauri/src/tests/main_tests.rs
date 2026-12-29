@@ -726,3 +726,56 @@ mod config_security_tests {
         }
     }
 }
+
+mod gemini_batch_tests {
+    use crate::import_cmds::run_transport_guarded_items;
+
+    #[tokio::test]
+    async fn transport_errors_abort_remaining_items_after_two_in_a_row_and_reset_on_other_results() {
+        // 1) 連續兩筆連線錯誤即短路：第 3、4 筆不再實際呼叫 run_one
+        let mut called = Vec::new();
+        let res = run_transport_guarded_items(
+            vec!["a", "b", "c", "d"],
+            2,
+            |_, _, _| {},
+            |item| {
+                called.push(item);
+                Box::pin(async move {
+                    (
+                        true,
+                        format!("{item} timeout"),
+                        Err::<String, String>(format!("{item} timeout")),
+                    )
+                })
+            },
+            |_, skip_msg| Err::<String, String>(skip_msg),
+        )
+        .await;
+        assert_eq!(called, vec!["a", "b"]);
+        assert_eq!(res.len(), 4);
+        assert!(res[2].as_ref().unwrap_err().contains("連線連續失敗"));
+        assert!(res[3].as_ref().unwrap_err().contains("連線連續失敗"));
+
+        // 2) 中間穿插成功或非連線錯誤（如 429）時會重置連續計數
+        let mut called2 = Vec::new();
+        let res2 = run_transport_guarded_items(
+            vec!["t1", "ok", "t2", "429", "t3"],
+            2,
+            |_, _, _| {},
+            |item| {
+                called2.push(item);
+                Box::pin(async move {
+                    match item {
+                        "ok" => (false, String::new(), Ok("ok".to_string())),
+                        "429" => (false, "429".into(), Err("429".to_string())),
+                        _ => (true, format!("{item} net"), Err(format!("{item} net"))),
+                    }
+                })
+            },
+            |_, skip_msg| Err(skip_msg),
+        )
+        .await;
+        assert_eq!(called2, vec!["t1", "ok", "t2", "429", "t3"]);
+        assert!(res2[1].is_ok());
+    }
+}

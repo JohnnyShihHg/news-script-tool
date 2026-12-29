@@ -7,10 +7,31 @@ pub(crate) fn fold_char(c: char) -> char {
     }
 }
 
+/// Fold fullwidth ASCII/space and collapse whitespace into `out` without extra allocations.
+pub(crate) fn fold_whitespace_into(s: &str, out: &mut String) {
+    out.clear();
+    let mut pending_space = false;
+    for raw in s.chars() {
+        let c = fold_char(raw);
+        if c.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(c);
+        }
+    }
+}
+
 /// Fold fullwidth ASCII/space and collapse whitespace (preserving case).
 pub(crate) fn fold_whitespace(s: &str) -> String {
-    let folded: String = s.chars().map(fold_char).collect();
-    folded.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    fold_whitespace_into(s, &mut out);
+    out
 }
 
 /// Trim, fold fullwidth ASCII/space, trim again, and lowercase.

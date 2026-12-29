@@ -60,12 +60,18 @@ pub struct SavedSession {
     pub day: String,
     pub last_show: Option<String>,
     pub swept_for: Option<String>,
-    /// 這個播出日跟過的非停播節次（重開後定時複查接續用）。
+    /// 這個播出日跟過的非停播節次（保留相容舊版存檔；定時複查改以 `swept_shows` 為準）。
     #[serde(default)]
     pub followed: Vec<String>,
     /// 已補掃但尚未完成協作文件比對的節次（重開後重新補回，避免漏記 `[別台寫入]`）。
     #[serde(default)]
     pub uncompared_sweeps: Vec<String>,
+    /// 這個播出日實際完成延遲補掃的節次（僅這些節次可進定時複查）。
+    #[serde(default)]
+    pub swept_shows: Vec<String>,
+    /// 這個播出日看過的「節次|slug」（重開接回，避免複查把已看過的舊稿全部當新稿）。
+    #[serde(default)]
+    pub seen_slugs: Vec<String>,
 }
 
 /// 一則被選中的稿件，給前端做單則變動偵測。

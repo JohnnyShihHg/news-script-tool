@@ -391,6 +391,42 @@
     return String(err).includes(COLLAB_NOT_READY);
   }
 
+  /** 將 `[未就緒]` 錯誤訊息整理成 `[等待文件]` 決策紀錄；非 `[未就緒]` 回空字串。 */
+  function notReadyLogLine(err) {
+    if (!isCollabNotReady(err)) return "";
+    const msg = String(err ?? "").replace(COLLAB_NOT_READY, "").trim();
+    return msg ? `[等待文件] ${msg}` : "[等待文件] 協作文件尚未就緒";
+  }
+
+  /** 找出本台寫入已超過 `graceMs`、尚未確認同步且 `pushedAt < writtenAt` 的不重複 slug。 */
+  function unpushedWriteSlugs(items, writeSync, guardSync, now, graceMs = 90_000, slugOf = cardSlug) {
+    const writtenAt = writeSync?.writtenAt;
+    if (!writtenAt || !writtenAt.size) return [];
+    const pushedAt = Number(guardSync?.pushedAt) || 0;
+    const out = [];
+    for (const i of items ?? []) {
+      const key = writtenKey(i);
+      if (!key || !writtenAt.has(key)) continue;
+      if (writeSync.synced?.has(key) || writeSync.deleted?.has(key)) continue;
+      const slug = slugOf(i);
+      if (!slug || writeSync.deletedSlugs?.has(slug)) continue;
+      const at = Number(writtenAt.get(key)) || 0;
+      if (!at || now - at < graceMs) continue;
+      if (pushedAt >= at) continue;
+      if (!out.includes(slug)) out.push(slug);
+    }
+    return out;
+  }
+
+  function unpushedWriteWarning(slugs, graceMs = 90_000) {
+    if (!slugs?.length) return "";
+    const secs = Math.max(1, Math.round(graceMs / 1000));
+    return (
+      `[同步警告] ${slugs.length} 則寫入已超過 ${secs} 秒仍未看到推送成功紀錄（他台可能看不到）：` +
+      slugs.join("、")
+    );
+  }
+
   const COLLAB_COMPARE_TIMEOUT = "[比對逾時]";
   function isCollabCompareTimeout(err) {
     const msg = String(err ?? "");
@@ -1086,6 +1122,9 @@
     noteChange,
     COLLAB_NOT_READY,
     isCollabNotReady,
+    notReadyLogLine,
+    unpushedWriteSlugs,
+    unpushedWriteWarning,
     COLLAB_COMPARE_TIMEOUT,
     isCollabCompareTimeout,
     resolveCompareOutcome,

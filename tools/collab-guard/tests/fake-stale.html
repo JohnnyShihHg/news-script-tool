@@ -25,7 +25,12 @@
      ?mode=stalenopush 開頁補讀尚未完成時（1.9.0）→ 不主動觸發 pagehide 推送，避免舊快取污染伺服器
      ?mode=alertguard 接收停擺時送合成 input／合成按鍵／修飾鍵／搜尋框打字（2.1.3）→ 紅框全程不亮
      ?mode=alerttyping 接收停擺時（模擬可信任按鍵，2.1.3）→ 非編輯鍵／搜尋框／input 不亮、編輯區打字／組字即亮、blur 與停手逾時熄滅
-     （cold、coldhidden、coldhang、stalenopush 以外的 mode 關掉開頁補讀，只測原本的偵測）
+     ?mode=netrecover 同步短暫 503／斷線後恢復 200（2.1.5）→ 自動補讀 after=0（cache: no-store），不重整
+     ?mode=nondompush 收到 1 筆沒變動 DOM 的小更新（未達 staleMinUpdates，2.1.5）→ pagehide 補送仍持續觸發
+     ?mode=snapblock 開頁補讀未完成前排 publishServerSnapshot（2.1.5）→ 擋下不執行；補讀完成後再排 → 正常執行
+     ?mode=offlinereload 狀態卡在「連線中」但 HEAD 探測回 200（2.1.5）→ 自動重整剛好一次並留紀錄
+     ?mode=offlinereal 狀態卡在「離線」且 HEAD 探測失敗（真斷網，2.1.5）→ 不重整
+     （cold、coldhidden、coldhang、stalenopush、snapblock 以外的 mode 關掉開頁補讀，只測原本的偵測）
      加 &frame=1 測 showAlertFrame 打開。window.__reqs 是頁面發出的拉取網址。
      測試前在 console 清掉：localStorage.clear(); sessionStorage.clear(); window.name = "" -->
 <div id="bar"><span id="s">已同步</span><input id="searchBox" type="text"></div>
@@ -41,11 +46,13 @@
     staleReload: mode !== "alertguard" && mode !== "alerttyping",
     allowUntrustedKeyboard: mode === "alerttyping",
     showAlertFrame: params.get("frame") === "1",
-    coldBackfill: mode === "cold" || mode === "coldhidden" || mode === "coldhang" || mode === "stalenopush",
-    backfillTimeoutSeconds: mode === "stalenopush" ? 30 : 2,
+    coldBackfill: mode === "cold" || mode === "coldhidden" || mode === "coldhang" || mode === "stalenopush" || mode === "snapblock",
+    backfillTimeoutSeconds: mode === "stalenopush" || mode === "snapblock" ? 30 : 2,
     coldRetrySeconds: 2,
-    pushEverySeconds: mode === "stalenopush" ? 1 : 10,
+    pushEverySeconds: mode === "stalenopush" || mode === "nondompush" ? 1 : 10,
     returnBackfillHiddenSeconds: mode === "tabreturn" ? 1 : 60,
+    networkRecoveryBackfillSeconds: mode === "netrecover" ? 3 : 60,
+    offlineReloadAfterSeconds: mode === "offlinereload" || mode === "offlinereal" ? 3 : 0,
     backfillWhenHidden: mode === "coldhidden",
   };
   let isHidden = mode === "hidden" || mode === "coldhidden" || mode === "tabreturn";
@@ -59,8 +66,18 @@
   window.__reqs = [];
   let serverCursor = 100;
   let cursor = 100;
+  if (mode === "offlinereload") document.getElementById("s").textContent = "連線中";
+  if (mode === "offlinereal") document.getElementById("s").textContent = "離線";
+  let netFailCount = 0;
+  let snapHoldRelease = false;
   window.fetch = async (input, init) => {
-    const isPost = (init?.method || "GET").toUpperCase() === "POST";
+    const method = (init?.method || "GET").toUpperCase();
+    if (method === "HEAD") {
+      window.__headProbes = (window.__headProbes || 0) + 1;
+      if (mode === "offlinereal") throw new Error("network down");
+      return new Response("", { status: 200 });
+    }
+    const isPost = method === "POST";
     if (isPost) {
       window.__posts = (window.__posts || 0) + 1;
       return new Response("{}", { status: 200 });
@@ -72,6 +89,33 @@
     }
     const after = Number(String(input).match(/after=(\d+)/)[1]);
     let body;
+    if (mode === "netrecover" && after > 0) {
+      netFailCount += 1;
+      if (netFailCount <= 2) return new Response("err", { status: 503 });
+      if (netFailCount === 3) throw new Error("connection reset");
+      body = { updates: [], nextCursor: cursor, hasMore: false };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (mode === "nondompush") {
+      if (!window.__sentOneNonDom) {
+        window.__sentOneNonDom = true;
+        serverCursor += 1;
+        body = { updates: [{ cursor: serverCursor, update: "AAEC" }], nextCursor: serverCursor, snapshotCursor: 100, hasMore: false };
+      } else {
+        body = { updates: [], nextCursor: serverCursor, snapshotCursor: 100, hasMore: false };
+      }
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (mode === "snapblock" && after === 0 && !snapHoldRelease) {
+      await new Promise((r) => {
+        const waitRelease = setInterval(() => {
+          if (snapHoldRelease) {
+            clearInterval(waitRelease);
+            r();
+          }
+        }, 50);
+      });
+    }
     if (after === 0 && mode === "stalenopush") {
       await new Promise((r) => setTimeout(r, 20000));
     }
@@ -112,6 +156,25 @@
       document.dispatchEvent(new Event("visibilitychange"));
     }, 2000);
   }
+  const snapDiag = { blockedRuns: 0, readyRuns: 0 };
+  if (mode === "snapblock") {
+    setTimeout(() => {
+      setTimeout(function publishServerSnapshot() {
+        snapDiag.blockedRuns += 1;
+      }, 100);
+    }, 500);
+    setTimeout(() => {
+      snapHoldRelease = true;
+      const waitReady = setInterval(() => {
+        if (window.__collabGuard?.coldBackfillDone) {
+          clearInterval(waitReady);
+          setTimeout(function publishServerSnapshot() {
+            snapDiag.readyRuns += 1;
+          }, 100);
+        }
+      }, 100);
+    }, 5000);
+  }
   setInterval(async () => {
     if (mode === "echo") await window.fetch("/api/sync", { method: "POST" });
     if (mode === "bigpush" && !window.__pushedOnce) {
@@ -133,7 +196,7 @@
     const isSnapshot = p.updates[0]?.update.length > 1000;
     const fixable = mode === "stale" || mode === "gap" || mode === "toolwrite";
     const shows =
-      mode === "ok" || mode === "gapok" || mode === "bigpush" || mode === "cold" || mode === "coldhidden" || mode === "coldhang" || mode === "snapshotok" || mode === "unloadbypass" ||
+      mode === "ok" || mode === "gapok" || mode === "bigpush" || mode === "cold" || mode === "coldhidden" || mode === "coldhang" || mode === "snapshotok" || mode === "unloadbypass" || mode === "snapblock" ||
       (isSnapshot && fixable) ||
       (fixable && window.__fixed);
     if (isSnapshot && fixable) window.__fixed = true;
@@ -355,20 +418,42 @@
         [alertDiag.phase4ImeShown === true && alertDiag.phase4ImeStillShown === true, "編輯區中文組字期間持續亮紅框"],
         [alertDiag.phase5TimeoutHidden === true, "結束輸入超過 3 秒後紅框自動熄滅"],
       ],
+      netrecover: () => [
+        [backfills().length >= 1, `斷線錯誤恢復後應自動補讀 after=0（實際 ${backfills().length} 次）`],
+        [window.__backfillInits.some((i) => i.cache === "no-store"), "補讀帶 cache: no-store"],
+        [events().some((k) => k === "排定背景補讀"), "記下補讀排程事件"],
+      ],
+      nondompush: () => [
+        [window.__sentOneNonDom === true, "有收到 1 筆未改變 DOM 的小更新"],
+        [window.__pagehides >= 3, `未達停擺門檻時 pagehide 補送應持續觸發（實際 ${window.__pagehides} 次）`],
+      ],
+      snapblock: () => [
+        [g().coldBackfillDone === true, "開頁補讀最後完成"],
+        [snapDiag.blockedRuns === 0, `補讀完成前不得執行 publishServerSnapshot（實際 ${snapDiag.blockedRuns}）`],
+        [snapDiag.readyRuns === 1, `補讀完成後應正常執行 publishServerSnapshot（實際 ${snapDiag.readyRuns}）`],
+      ],
+      offlinereload: () => [
+        [loads === 2, `卡在連線中且 HEAD 回 200 時應自動重整剛好一次（實際 loads=${loads}）`],
+        [!!g().autoReload && /連線中/.test(g().autoReload.status || ""), "重整後保留 autoReload 報告"],
+      ],
+      offlinereal: () => [
+        [(window.__headProbes || 0) >= 1, "有發送 HEAD 探測"],
+        [loads === 1, "真斷網（HEAD 失敗）時不得重整"],
+      ],
     };
     const show = (text) => {
       document.getElementById("verdict").textContent = text;
       window.__verdict = text;
     };
     if (!expect[mode]) { show(`FAIL ${mode}：沒有這個 mode 的判定`); return; }
-    if ((mode === "hard" || mode === "nochange" || mode === "reloadbypass") && loads === 1) {
+    if ((mode === "hard" || mode === "nochange" || mode === "reloadbypass" || mode === "offlinereload") && loads === 1) {
       // 第一次載入：應該在 JUDGE_MS 內自己重整；沒重整就是失敗。
       setTimeout(() => show(`FAIL ${mode}：${JUDGE_MS / 1000} 秒內沒有自動重整`), JUDGE_MS);
       return;
     }
     setTimeout(() => {
       const checks = expect[mode]();
-      if (mode !== "hard" && mode !== "nochange" && mode !== "reloadbypass") checks.push([loads === 1, "沒有重整"]);
+      if (mode !== "hard" && mode !== "nochange" && mode !== "reloadbypass" && mode !== "offlinereload") checks.push([loads === 1, "沒有重整"]);
       const bad = checks.filter(([ok]) => !ok).map(([, what]) => what);
       show(bad.length ? `FAIL ${mode}：${bad.join("、")}` : `PASS ${mode}`);
     }, JUDGE_MS);

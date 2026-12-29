@@ -3,7 +3,7 @@ use super::{
     broadcast_minute, clock_secs, find_slug_in_folded, is_claim_prefix, is_refresh_prefix,
     refresh_marker_minute, strip_tel_marker, MatchResult, MatchStatus, ShowRange,
 };
-use crate::text_fold::fold_whitespace;
+use crate::text_fold::{fold_whitespace, fold_whitespace_into};
 use once_cell::sync::Lazy;
 use regex::Regex;
 
@@ -88,7 +88,9 @@ struct LineCtx<'a> {
     show: &'a str,
     show_min: Option<i64>,
     range: Option<&'a ShowRange>,
-    div_hour: Option<u32>,
+    lines: &'a [&'a str],
+    line_idx: usize,
+    divider_position: crate::config::DividerPosition,
     refresh_keywords: &'a [String],
 }
 
@@ -108,6 +110,7 @@ fn match_entry_in_range_with_divider(
     let entry_time = padded_time(time);
     let show_min = show_minute(show);
     let lines: Vec<&str> = doc_text.lines().collect();
+    let mut hay = String::new();
     (0..lines.len())
         .rev()
         .find_map(|idx| {
@@ -117,10 +120,12 @@ fn match_entry_in_range_with_divider(
                 show,
                 show_min,
                 range,
-                div_hour: section_divider_hour(&lines, idx, divider_position),
+                lines: &lines,
+                line_idx: idx,
+                divider_position,
                 refresh_keywords,
             };
-            line_status(lines[idx], &ctx)
+            line_status_buf(lines[idx], &ctx, &mut hay)
         })
         .unwrap_or_default()
 }
@@ -137,12 +142,12 @@ fn show_minute(show: &str) -> Option<i64> {
 
 /// How one doc line reads for the slug `ctx.needle` (already normalized), or None when
 /// the slug is not on it.
-fn line_status(line: &str, ctx: &LineCtx<'_>) -> Option<MatchResult> {
-    let hay = fold_whitespace(line);
+fn line_status_buf(line: &str, ctx: &LineCtx<'_>, hay: &mut String) -> Option<MatchResult> {
+    fold_whitespace_into(line, hay);
     if hay.starts_with('#') {
         return None;
     }
-    let idx = find_slug_in_folded(&hay, ctx.needle)?;
+    let idx = find_slug_in_folded(hay, ctx.needle)?;
     let prefix = strip_tel_marker(&hay[..idx]);
     let prefix = prefix.as_str();
     let line_time = time_after(&hay[idx + ctx.needle.len()..]);
@@ -151,7 +156,7 @@ fn line_status(line: &str, ctx: &LineCtx<'_>) -> Option<MatchResult> {
             if let Some(r) = ctx.range {
                 return r.same_show_time(ls, ctx.entry_time.and_then(clock_secs));
             }
-            if let Some(dh) = ctx.div_hour {
+            if let Some(dh) = section_divider_hour(ctx.lines, ctx.line_idx, ctx.divider_position) {
                 return divider_matches_show(dh, ctx.show, None);
             }
             if let Some(sm) = ctx.show_min {
@@ -160,7 +165,7 @@ fn line_status(line: &str, ctx: &LineCtx<'_>) -> Option<MatchResult> {
             }
             return true;
         }
-        if let Some(dh) = ctx.div_hour {
+        if let Some(dh) = section_divider_hour(ctx.lines, ctx.line_idx, ctx.divider_position) {
             return divider_matches_show(dh, ctx.show, ctx.range);
         }
         true
@@ -260,13 +265,16 @@ pub fn match_in_days(
         show: q.show,
         show_min: show_minute(q.show),
         range: None,
-        div_hour: None,
+        lines: &[],
+        line_idx: 0,
+        divider_position: q.divider_position,
         refresh_keywords,
     };
+    let mut hay = String::new();
     (0..lines.len())
         .rev()
         .find_map(|i| {
-            let r = line_status(lines[i], &prev_ctx)?;
+            let r = line_status_buf(lines[i], &prev_ctx, &mut hay)?;
             let doc_title = lines[i + 1..].iter().find(|l| !l.trim().is_empty())?;
             (normalize_title(doc_title, strip) == wanted).then_some(r)
         })

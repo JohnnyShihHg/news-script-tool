@@ -276,3 +276,43 @@ U (勿上網) 合成領稿加勿網1700 SOT 17:17:00
     assert!(r_prev.cross_day);
     assert!(!r_prev.same_show_in_doc);
 }
+
+#[test]
+fn match_in_days_handles_large_document_fast_without_quadratic_divider_scan() {
+    use std::fmt::Write;
+    let mut doc = String::with_capacity(64 * 1024);
+    doc.push_str("==========1227==========\n==== 07 ====\n");
+    for i in 0..300 {
+        writeln!(doc, "昨日稿{i:03} SOT 07:00:00 社會\n昨日標題第{i}則").unwrap();
+    }
+    doc.push_str("==========1228==========\n");
+    for h in [7, 8, 9, 12, 14, 17, 18] {
+        writeln!(doc, "==== {h:02} ====").unwrap();
+        for i in 0..200 {
+            writeln!(doc, "合成稿{h:02}_{i:03} SOT {h:02}:10:00 社會\n合成標題{h:02}_{i:03}").unwrap();
+        }
+    }
+    let days = day_sections(&doc, "1228", "1227");
+    let r1800 = show_range("1800", 18, hm(17, 45), hm(19, 55), vec![hm(19, 0)]);
+    let strip = vec!["最新》".to_string()];
+
+    let t0 = std::time::Instant::now();
+    for i in 0..150 {
+        let slug = format!("未寫新稿{i:03}");
+        let q = EntryQuery {
+            slug: &slug,
+            time: "18:30:00",
+            title: "全新合成標題",
+            show: "1800",
+            range: Some(&r1800),
+            divider_position: DividerPosition::Before,
+        };
+        let res = match_in_days(q, &days, &doc, &kw(), Some(&strip));
+        assert_eq!(res.status, MatchStatus::ToCut);
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 1500,
+        "150 則對 1500+ 行比對過慢：{elapsed:?}"
+    );
+}

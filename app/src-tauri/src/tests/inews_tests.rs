@@ -1186,19 +1186,25 @@ fn p1_7c_reopen_restores_followed_for_same_day_recheck_and_clears_when_not_resum
     // 重開同一播出日：接回 followed，30 分鐘後複查能撿回 1100 的晚到稿 X。
     let mut reopened = InewsState::default();
     let parsed: SavedSession = serde_json::from_str(&saved_json).unwrap();
+    assert_eq!(parsed.swept_shows, vec!["1100".to_string()]);
+    assert!(parsed.seen_slugs.iter().any(|s| s == "1100|A模擬稿1100"));
     reopened.set_resume(Some(parsed));
     reopened.fetch(&c, &pw, hm(12, 5), auto(true)).unwrap();
     server.set_queue(q1100, &sim_rows("1100", 39300, &["A", "B", "C", "X"]));
     reopened.fetch(&c, &pw, hm(12, 36), auto(false)).unwrap();
     let r = reopened.fetch(&c, &pw, hm(12, 37), auto(false)).unwrap();
-    let x_offers: Vec<(Option<Hold>, bool)> = r
+    let rechecks: Vec<(&str, Option<Hold>)> = r
         .meta
         .stories
         .iter()
-        .filter(|s| s.file_name.starts_with("X模擬稿1100"))
-        .map(|s| (s.hold, s.recheck))
+        .filter(|s| s.recheck)
+        .map(|s| (s.file_name.as_str(), s.hold))
         .collect();
-    assert_eq!(x_offers, [(None, true)], "重開同播出日應接回 followed 並複查 1100");
+    assert_eq!(
+        rechecks,
+        [("X模擬稿1100.txt", None)],
+        "重開同播出日應接回 swept_shows 與 seen_slugs，只撿回新出現的 X，不可把舊稿 A/B/C 再倒出來"
+    );
     reopened.drop_session();
 
     // 隔日重開（無 resume，等同不同播出日過濾後 set_resume(None)）：不複查未跟過的 1100。
@@ -1236,7 +1242,7 @@ fn p0_4_previous_sweep_pending_and_atomic_session_persistence() {
         last_show: Some("0900".into()),
         swept_for: Some("0900".into()),
         followed: vec!["0800".into(), "0900".into()],
-        uncompared_sweeps: vec![],
+        ..Default::default()
     }));
     let r = backend_only.fetch(&c, &pw, hm(9, 10), auto(true)).unwrap();
     assert_eq!(r.meta.closed_show, None);
@@ -1250,7 +1256,7 @@ fn p0_4_previous_sweep_pending_and_atomic_session_persistence() {
         last_show: Some("0800".into()),
         swept_for: Some("0800".into()),
         followed: vec!["0800".into()],
-        uncompared_sweeps: vec![],
+        ..Default::default()
     }));
     let r = waiting.fetch(&c, &pw, hm(8, 56), auto(true)).unwrap();
     assert_eq!(r.meta.closed_show, None);
@@ -1271,6 +1277,8 @@ fn p0_4_previous_sweep_pending_and_atomic_session_persistence() {
         swept_for: Some("0900".into()),
         followed: vec!["0800".into(), "0900".into()],
         uncompared_sweeps: vec![],
+        swept_shows: vec!["0800".into()],
+        seen_slugs: vec!["0800|A".into()],
     };
     crate::inews_cmds::save_inews_session(&session_path, &saved).unwrap();
     assert!(session_path.exists());
@@ -1376,4 +1384,152 @@ fn uncompared_sweeps_persist_across_restart_until_marked_compared() {
     let r = reopened_again.fetch(&c, &pw, hm(9, 7), auto(true)).unwrap();
     assert!(!r.log_line.contains("補回未完成比對的補掃 0800"));
     assert!(r.meta.stories.iter().all(|s| s.show != "0800"));
+}
+
+#[test]
+fn recheck_skips_abandoned_unswept_show_after_restart() {
+    // 模擬 2026-12-28：09:10 在跟 0900 後中斷（沒補掃），中間隔了 1100，12:30 重開到 1200；
+    // 30 分鐘後複查不得把中斷未補掃的 0900 翻出來補寫。
+    let server = sim_server(&["0900", "1100", "1200"]);
+    let q0900 = "51新聞台.SHOWS.0900.ONAIR";
+    let q1100 = "51新聞台.SHOWS.1100.ONAIR";
+    server.set_queue(q0900, &sim_rows("0900", 32100, &["A", "B", "C"]));
+    server.set_queue(q1100, &sim_rows("1100", 39300, &["A"]));
+    server.set_queue(Q1200, &sim_rows("1200", 42900, &["A", "B"]));
+    let mut c = cfg(server.port);
+    c.slot_spans.clear();
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    let mut st = InewsState::default();
+    st.fetch(&c, &pw, hm(9, 10), auto(true)).unwrap();
+    let saved = st.saved("1228");
+    assert!(saved.followed.contains(&"0900".to_string()));
+    assert!(!saved.swept_shows.contains(&"0900".to_string()));
+    st.drop_session();
+
+    let mut reopened = InewsState::default();
+    reopened.set_resume(Some(saved));
+    reopened.fetch(&c, &pw, hm(12, 30), auto(true)).unwrap();
+    server.set_queue(q0900, &sim_rows("0900", 32100, &["A", "B", "C", "X"]));
+    reopened.fetch(&c, &pw, hm(13, 1), auto(false)).unwrap();
+    let r = reopened.fetch(&c, &pw, hm(13, 2), auto(false)).unwrap();
+    assert!(
+        !r.meta.stories.iter().any(|s| s.show == "0900"),
+        "未補掃的中斷節次 0900 不得在 13:02 被複查撿回"
+    );
+    assert!(
+        !r.meta.time_rows.iter().any(|t| t.show == "0900"),
+        "未補掃的中斷節次 0900 不得送出 time_rows"
+    );
+}
+
+#[test]
+fn recheck_skips_swept_show_older_than_two_hours() {
+    // 0900 於 09:55 結束、10:05 補掃完；12:30（結束超過 2 小時）即使 0900 多出 X 也不再複查或校時。
+    let server = sim_server(&["0900", "1000", "1200"]);
+    let q0900 = "51新聞台.SHOWS.0900.ONAIR";
+    let q1000 = "51新聞台.SHOWS.1000.ONAIR";
+    server.set_queue(q0900, &sim_rows("0900", 32100, &["A", "B"]));
+    server.set_queue(q1000, &sim_rows("1000", 35700, &["A"]));
+    server.set_queue(Q1200, &sim_rows("1200", 42900, &["A"]));
+    let mut c = cfg(server.port);
+    c.slot_spans.clear();
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    let mut st = InewsState::default();
+    st.fetch(&c, &pw, hm(9, 10), auto(true)).unwrap();
+    st.fetch(&c, &pw, hm(9, 56), auto(false)).unwrap();
+    let swept = st.fetch(&c, &pw, hm(10, 5), auto(false)).unwrap();
+    assert_eq!(swept.meta.closed_show.as_deref(), Some("0900"));
+    let saved = st.saved("1228");
+    assert!(saved.swept_shows.contains(&"0900".to_string()));
+    st.drop_session();
+
+    // 12:00 重開、12:31 複查：0900 結束時間 09:55 距 12:31 已 2h36m (> 2h)。
+    let mut later = InewsState::default();
+    later.set_resume(Some(saved));
+    later.fetch(&c, &pw, hm(12, 0), auto(true)).unwrap();
+    server.set_queue(q0900, &sim_rows("0900", 32100, &["A", "B", "X"]));
+    later.fetch(&c, &pw, hm(12, 31), auto(false)).unwrap();
+    let r = later.fetch(&c, &pw, hm(12, 32), auto(false)).unwrap();
+    assert!(
+        !r.meta.stories.iter().any(|s| s.show == "0900"),
+        "結束超過 2 小時的 0900 不得再複查"
+    );
+    assert!(
+        !r.meta.time_rows.iter().any(|t| t.show == "0900"),
+        "結束超過 2 小時的 0900 不得再送 time_rows"
+    );
+}
+
+#[test]
+fn recheck_age_handles_cross_midnight_shows() {
+    // 02:00 分界下，00:30 複查時：2300（23:55 結束，距 35 分）仍在 2 小時內，
+    // 2100（21:55 結束，距 2h35m）超過 2 小時應排除。
+    let server = sim_server(&["2100", "2200", "2300", "2400"]);
+    let q2100 = "51新聞台.SHOWS.2100.ONAIR";
+    let q2200 = "51新聞台.SHOWS.2200.ONAIR";
+    let q2300 = "51新聞台.SHOWS.2300.ONAIR";
+    let q2400 = "51新聞台.SHOWS.2400.ONAIR";
+    server.set_queue(q2100, &sim_rows("2100", 20 * 3600 + 55 * 60, &["A", "X"]));
+    server.set_queue(q2200, &sim_rows("2200", 21 * 3600 + 55 * 60, &["A"]));
+    server.set_queue(q2300, &sim_rows("2300", 22 * 3600 + 55 * 60, &["A", "Y"]));
+    server.set_queue(q2400, &sim_rows("2400", 23 * 3600 + 55 * 60, &["A"]));
+    let mut c = cfg(server.port);
+    c.slot_spans.clear();
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    let mut st = InewsState::default();
+    st.set_resume(Some(SavedSession {
+        day: "1228".into(),
+        last_show: Some("2400".into()),
+        swept_for: Some("2400".into()),
+        followed: vec!["2100".into(), "2300".into(), "2400".into()],
+        uncompared_sweeps: vec![],
+        swept_shows: vec!["2100".into(), "2300".into()],
+        seen_slugs: vec!["2100|A模擬稿2100".into(), "2300|A模擬稿2300".into()],
+    }));
+    st.fetch(&c, &pw, hm(0, 10), auto(true)).unwrap();
+    st.fetch(&c, &pw, hm(0, 41), auto(false)).unwrap();
+    let r = st.fetch(&c, &pw, hm(0, 42), auto(false)).unwrap();
+    let rechecks: Vec<&str> = r
+        .meta
+        .stories
+        .iter()
+        .filter(|s| s.recheck)
+        .map(|s| s.file_name.as_str())
+        .collect();
+    assert_eq!(rechecks, ["Y模擬稿2300.txt"], "跨午夜只複查 2 小時內的 2300，排除逾時的 2100");
+}
+
+#[test]
+fn legacy_session_without_swept_shows_does_not_dump_old_shows() {
+    // 舊版 inews-session.json 只有 followed，沒有 swept_shows / seen_slugs：
+    // 能正常反序列化，且重開後不會把舊節次全量當漏稿倒出。
+    let json = r#"{"day":"1228","last_show":"1200","swept_for":"1200","followed":["1100","1200"]}"#;
+    let parsed: SavedSession = serde_json::from_str(json).unwrap();
+    assert!(parsed.swept_shows.is_empty());
+    assert!(parsed.seen_slugs.is_empty());
+
+    let server = sim_server(&["1100", "1200"]);
+    let q1100 = "51新聞台.SHOWS.1100.ONAIR";
+    server.set_queue(q1100, &sim_rows("1100", 39300, &["A", "B"]));
+    server.set_queue(Q1200, &sim_rows("1200", 42900, &["A"]));
+    let mut c = cfg(server.port);
+    c.slot_spans.clear();
+    let auto = |start| FetchMode::Auto { session_start: start };
+    let pw = creds("secret");
+
+    let mut st = InewsState::default();
+    st.set_resume(Some(parsed));
+    st.fetch(&c, &pw, hm(12, 10), auto(true)).unwrap();
+    st.fetch(&c, &pw, hm(12, 41), auto(false)).unwrap();
+    let r = st.fetch(&c, &pw, hm(12, 42), auto(false)).unwrap();
+    assert!(
+        !r.meta.stories.iter().any(|s| s.recheck && s.show == "1100"),
+        "舊版 session 沒有 swept_shows/seen_slugs 時不得把 1100 全量倒出"
+    );
 }

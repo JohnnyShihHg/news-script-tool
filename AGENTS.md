@@ -55,7 +55,7 @@
 
 | 狀態 | 存在哪 | 重開後 |
 |---|---|---|
-| 讀 iNEWS 跟到哪一節、補掃過哪一節、跟過哪些節次（`followed`）、未完成比對的補掃節次（`uncompared_sweeps`） | 後端 `state\inews-session.json` | 同播出日接續（`resumed_show`、定時複查接回 `followed`、未比對補掃重開後補回直到 `compare_with_collab_doc` 成功）；換播出日清掉 |
+| 讀 iNEWS 跟到哪一節、補掃過哪一節、跟過哪些節次（`followed`）、已完成延遲補掃的節次（`swept_shows`）、看過的「節次\|slug」（`seen_slugs`）、未完成比對的補掃節次（`uncompared_sweeps`） | 後端 `state\inews-session.json` | 同播出日接續（`resumed_show`、定時複查僅看 `swept_shows` 且 2 小時內並接回 `seen_slugs`、舊檔缺 `swept_shows` 不倒出舊節次、未比對補掃重開後補回直到 `compare_with_collab_doc` 成功）；換播出日清掉 |
 | 上一則寫到哪一節、已收尾節次、節目分隔線 | 前端 `state\write-session.json` | 同播出日接回（`restoreWriteSession`） |
 | 今天寫過的稿的內容指紋（`writtenPrints`） | 前端 `state\write-session.json` | 同播出日接回；換播出日清掉 |
 | `writtenKeys`／`writtenSlugs`／`writtenStories` | 只在記憶體 | 靠比對文件＋內容指紋（`adoptWrittenPrints`）認回 |
