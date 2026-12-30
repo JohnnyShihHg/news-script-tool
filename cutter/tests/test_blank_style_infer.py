@@ -215,5 +215,136 @@ class BlankStyleInferenceTests(unittest.TestCase):
             self.assertEqual(recs["合成純空白1800"].reason, "類型「空白」不是 SOT")
 
 
+class StyleKeyAndDliveTests(unittest.TestCase):
+    def test_style_key_and_title_prefix_normalize_hyphens_spaces_and_fullwidth(self) -> None:
+        self.assertEqual(sources.style_key("D-LIVE"), "dlive")
+        self.assertEqual(sources.style_key("D LIVE"), "dlive")
+        self.assertEqual(sources.style_key("DLIVE"), "dlive")
+        self.assertEqual(sources.style_key("Ｓ－ＬＩＶＥ"), "slive")
+        self.assertEqual(sources.style_key("短-SOT"), "短sot")
+        with mock.patch.object(sources, "read_tool_config", return_value={}):
+            self.assertEqual(sources.title_prefix("", "D-LIVE", "合成溫泉會談標題"), "最新》")
+            self.assertEqual(sources.title_prefix("", "D LIVE", "合成溫泉會談標題"), "最新》")
+            self.assertEqual(sources.title_prefix("", "S-LIVE", "合成連線標題"), "最新》")
+            self.assertEqual(sources.title_prefix("", "D-LIVE", "最新》已有前綴"), "")
+
+    def test_process_day_cuts_dlive_and_variants_even_with_legacy_config(self) -> None:
+        from contextlib import ExitStack
+        from datetime import date, datetime
+        from pathlib import Path
+        import json
+        import tempfile
+        from unittest import mock
+        from news_cut import auto
+        from news_cut.recording import Segment
+        from news_cut.rundown import RundownStory
+
+        day = date(2026, 12, 30)
+        now = datetime(2026, 12, 30, 16, 45, 0)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = dict(auto.DEFAULTS)
+            cfg.update({
+                "output_root": str(root),
+                "render": False,
+                "start_trim_frames": 0,
+                # 模擬舊機 config.json：只有 dl，尚未有 dlive
+                "sot_styles": ["sot", "短sot", "sl", "dl", "slive"],
+            })
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / f"{day:%Y%m%d}.json").write_text(
+                json.dumps(
+                    {
+                        "(寰)合成溫泉會談1000": {
+                            "slug": "(寰)合成溫泉會談1000",
+                            "written": "16:35:00",
+                            "status": auto.SKIP,
+                            "reason": "類型「D-LIVE」不是 SOT",
+                            "show": "1600",
+                            "style": "D-LIVE",
+                            "title": "合成溫泉會談標題",
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            events = [
+                sources.WriteEvent(datetime(2026, 12, 30, 16, 35, 0), "(寰)合成溫泉會談1000", False, show="1600"),
+                sources.WriteEvent(datetime(2026, 12, 30, 16, 36, 0), "(寰)合成連線稿1200", False, show="1600"),
+                sources.WriteEvent(datetime(2026, 12, 30, 16, 37, 0), "合成連線變體1800", False, show="1600"),
+                sources.WriteEvent(datetime(2026, 12, 30, 16, 38, 0), "(寰)合成無帶長1200", False, show="1600"),
+            ]
+            rundowns = {
+                day: {
+                    "1600": [
+                        RundownStory("(寰)合成溫泉會談1000", "D-LIVE", 61, ["合成溫泉會談標題"], show="1600"),
+                        RundownStory("(寰)合成連線稿1200", "D", 90, ["合成連線稿標題"], show="1600"),
+                        RundownStory("合成連線變體1800", "S-LIVE", 80, ["合成連線變體標題"], show="1600"),
+                        RundownStory("(寰)合成無帶長1200", "D-LIVE", 0, ["合成無帶長標題"], show="1600"),
+                    ]
+                }
+            }
+            tapes = {
+                "(寰)合成連線稿1200": [_make_tape("20261230-301-X7_162000_合成連線稿1200.mxf", 95.0)],
+                "合成連線變體1800": [_make_tape("20261230-302-X5_162100_合成連線變體1800.mxf", 85.0)],
+            }
+            seg = Segment(path=root / "seg.mp4", start=16 * 3600)
+            modes: dict[str, str] = {}
+
+            def fake_cut_points(rec, *_args, **_kwargs):
+                modes[rec.slug] = "sot"
+                rec.start, rec.end = 59700.0, 59761.0
+                rec.start_clock, rec.end_clock = "16:35:00.000", "16:36:01.000"
+                rec.status, rec.check = auto.CUTTABLE, "對上"
+
+            def fake_cut_live(rec, *_args, **_kwargs):
+                modes[rec.slug] = "live"
+                rec.start, rec.end = 59880.0, 59950.0
+                rec.start_clock, rec.end_clock = "16:38:00.000", "16:39:10.000"
+                rec.status, rec.check = auto.CUTTABLE, "LIVE"
+
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(sources, "write_events", side_effect=lambda d: events if d == day else []))
+                stack.enter_context(mock.patch.object(sources, "extra_writes", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "renewed", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "load_tapes", return_value=tapes))
+                stack.enter_context(mock.patch.object(sources, "prelisted", return_value=set()))
+                stack.enter_context(mock.patch.object(sources, "stories", return_value={"(寰)合成連線稿1200": ("DL", "合成連線稿標題")}))
+                stack.enter_context(mock.patch.object(sources, "story_video_ids", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "read_tool_config", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "load_collab_titles", return_value=[]))
+                stack.enter_context(mock.patch.object(sources, "blocked_by_note", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 30, 15, 55, 0), "1600")]))
+                stack.enter_context(mock.patch.object(sources, "refresh_signals", return_value={}))
+                stack.enter_context(mock.patch.object(sources, "aired", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "load_rundowns", return_value=rundowns))
+                stack.enter_context(mock.patch.object(auto, "load_tops", return_value={}))
+                stack.enter_context(mock.patch.object(auto, "day_segments", return_value=[seg]))
+                stack.enter_context(mock.patch.object(auto, "recording_ready", return_value=True))
+                stack.enter_context(mock.patch.object(auto, "cut_points", side_effect=fake_cut_points))
+                stack.enter_context(mock.patch.object(auto, "cut_live", side_effect=fake_cut_live))
+                stack.enter_context(mock.patch.object(auto, "skip_dissolve_head"))
+                fake_idx = mock.MagicMock()
+                fake_idx.rows.return_value = []
+                recs = auto.process_day(day, cfg, fake_idx, lambda _m: None, now)
+
+            self.assertEqual(recs["(寰)合成溫泉會談1000"].status, auto.CUTTABLE)
+            self.assertEqual(modes["(寰)合成溫泉會談1000"], "sot")
+            self.assertTrue(any("iNEWS 帶長 61 秒" in n for n in recs["(寰)合成溫泉會談1000"].notes))
+
+            self.assertEqual(recs["(寰)合成連線稿1200"].style, "DLIVE")
+            self.assertEqual(recs["(寰)合成連線稿1200"].status, auto.CUTTABLE)
+            self.assertEqual(modes["(寰)合成連線稿1200"], "sot")
+
+            self.assertEqual(recs["合成連線變體1800"].status, auto.CUTTABLE)
+            self.assertEqual(modes["合成連線變體1800"], "sot")
+
+            self.assertEqual(recs["(寰)合成無帶長1200"].status, auto.CUTTABLE)
+            self.assertEqual(modes["(寰)合成無帶長1200"], "live")
+            self.assertTrue(any("改照 LIVE 標題條剪" in n for n in recs["(寰)合成無帶長1200"].notes))
+
+
 if __name__ == "__main__":
     unittest.main()

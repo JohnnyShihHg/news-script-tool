@@ -18,7 +18,7 @@ DEFAULTS = {
     "bar_png": "",
     "tape_dir": "",                       # 2B 帶長掃描的每日 txt 資料夾
     "rundown_url": "",                    # rundown XML 網址，{d}＝YYYYMMDD
-    "sot_styles": ["sot", "短sot", "sl", "dl", "slive"],
+    "sot_styles": ["sot", "短sot", "sl", "dl", "slive", "dlive"],
     "always_cut_prefixes": ["專"],        # slug prefixes cut regardless of style (e.g. 專題 BS)
     "always_cut_terms": ["氣象"],         # slug terms cut regardless of style (pre-recorded / LIVE weather)
     "bs_whole": True,                     # 專題/氣象 BS：從上一則回棚剪到下一則開始前整段（含主播）

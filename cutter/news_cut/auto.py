@@ -204,8 +204,10 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     tapes = sources.load_tapes(tape_days, cfg["tape_dir"])
     segs = day_segments(day, cfg["recording_root"])
     midnight = datetime.combine(day, datetime.min.time())
-    styles = {s.lower() for s in cfg["sot_styles"]}
-    live_styles = {s.lower() for s in cfg["live_styles"]}
+    styles = {sources.style_key(s) for s in cfg["sot_styles"]}
+    if "dl" in styles:
+        styles.add("dlive")
+    live_styles = {sources.style_key(s) for s in cfg["live_styles"]}
 
     plan = []
     bs_slugs: set[str] = set()
@@ -331,7 +333,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             if rec.title:
                 rec.notes.append(f"標題採協作文件修改版（原：{rec.title}）")
             rec.title = ct[0]
-        style_lower = eff_style.strip().lower()
+        style_lower = sources.style_key(eff_style)
         live = style_lower in live_styles
         if not raw_style and (style_lower == "推播" or "推播" in ev.slug) and live_styles:
             live = True

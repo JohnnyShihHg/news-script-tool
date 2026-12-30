@@ -444,9 +444,12 @@ def _fold(s: str) -> str:
     ).lower()
 
 
-def _style_key(s: str) -> str:
+def style_key(s: str) -> str:
     """Normalized style key matching core/src/clean.rs `style_key`."""
     return "".join(c for c in _fold(s) if c != "-" and not c.isspace())
+
+
+_style_key = style_key
 
 
 def _split_alias(entry: str) -> tuple[str, str] | None:
@@ -536,7 +539,7 @@ def title_prefix(note: str, style: str, title: str) -> str:
     note = note.strip()
     if any(t and t in note for t in ex_terms):
         chosen = ex
-    elif any(_fold(s) == _fold(style) for s in styles):
+    elif any(style_key(s) == style_key(style) for s in styles):
         chosen = latest
     else:
         return ""

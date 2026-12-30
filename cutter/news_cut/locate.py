@@ -24,6 +24,7 @@ except ImportError:
 
 from .index import Row
 from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, ffmpeg_timeout, open_range_args
+from .sources import style_key
 
 LIVE_STYLES = {"live", "slive", "sl", "4g", "sng", "推播", "推稿標", "連線", "旋風", "閃電", "海神", "dl", "dlive", "直進", "tel", "電連", "電聯", "d"}
 TITLE_HIT = 0.6            # bigram overlap for a confident match (same as the 關鍵 tool)
@@ -196,7 +197,7 @@ def locate(rows: list[Row], segments: list[Segment], title: str, style: str = ""
     result = Located(True, airings=len(airings), title_score=round(score, 2))
     if len(airings) > 1:
         result.notes.append(f"畫面上出現 {len(airings)} 次，取{'最接近文稿時間' if hint is not None else '第一次'}的那次")
-    live = style.strip().lower() in LIVE_STYLES
+    live = style_key(style) in LIVE_STYLES
     with tempfile.TemporaryDirectory(prefix="newscut_") as td:
         work = Path(td)
         t_hit = rows[first].t
