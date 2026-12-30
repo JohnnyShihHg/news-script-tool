@@ -5202,6 +5202,199 @@ test("evening preview: 不露出任何書寫框、產生關鍵字直接覆蓋舊
   assert.equal(doc.getElementById("evStatus").textContent, "日期已改為 2026-01-01，請按「抓晚報稿」重新抓取並比對。");
 });
 
+test("collectOtherWritten + docRefreshCount：PC B 錯過 keep_refresh 視窗仍補記 [別台寫入] ... ｜抓新，並對 PC A 與重開防誤報", () => {
+  const mkCard = (show, slug, key, version, opts = {}) => {
+    const [item] = L.inewsItemsFromSummary(inewsSummary(show, [{ slug, key, version, title: opts.title ?? "運勢標題" }]));
+    item.body = opts.body ?? "運勢內文";
+    item.matchStatus = opts.matchStatus ?? "in_doc";
+    item.alreadyInDoc = opts.alreadyInDoc ?? (item.matchStatus === "in_doc");
+    item.docInShow = opts.docInShow ?? true;
+    item.docRefreshCount = opts.docRefreshCount ?? 0;
+    item.matchedLine = opts.matchedLine ?? `${slug} 重播 13:39:11 生`;
+    item.time = opts.time ?? "13:39:11";
+    return item;
+  };
+  const timeOf = (i) => i.time ?? "";
+
+  // 情境 A：PC B 12:27 已記過 1200|合成運勢重播1200；13:41 才看到文件時已是重播新行（docRefreshCount = 1）。
+  const loggedB = new Set(["1200|合成運勢重播1200"]);
+  const cardB = mkCard("1200", "合成運勢重播1200", "R:2", "v2", { docRefreshCount: 1 });
+  const rB1 = L.collectOtherWritten([cardB], {
+    writtenStories: new Map(),
+    writtenSlugs: new Set(),
+    writtenPrints: new Set(),
+    writtenRefreshCounts: new Map(),
+    loggedSlugs: loggedB,
+    refreshArmed: new Set(),
+    slugOf: appSlugOf,
+    timeOf,
+  });
+  assert.equal(rB1.entries.length, 1);
+  assert.equal(rB1.entries[0].refresh, true);
+  assert.equal(rB1.logLine, "[別台寫入] 已在文件、不是這台寫的：1 則（合成運勢重播1200）｜播出 13:39:11｜抓新 合成運勢重播1200");
+
+  // 之後同事加上 AB 前綴變成 Removed + same_show_in_doc，且 docRefreshCount 仍為 1 → 冪等不再重複記。
+  const cardBClaimed = mkCard("1200", "合成運勢重播1200", "R:2", "v2", {
+    matchStatus: "removed",
+    alreadyInDoc: false,
+    docInShow: true,
+    docRefreshCount: 1,
+    matchedLine: "AB   合成運勢重播1200 重播 13:39:11 生",
+  });
+  const rB2 = L.collectOtherWritten([cardBClaimed], {
+    writtenStories: new Map(),
+    writtenSlugs: new Set(),
+    writtenPrints: new Set(),
+    writtenRefreshCounts: new Map(),
+    loggedSlugs: loggedB,
+    refreshArmed: new Set(),
+    slugOf: appSlugOf,
+    timeOf,
+  });
+  assert.equal(rB2.entries.length, 0);
+
+  // 情境 B：PC A 自己寫第 1 版（prior=0）並自己寫了第 2 版抓新（writtenRefreshCounts=1）→ 不誤記別台寫入。
+  const cardA = mkCard("1200", "合成運勢重播1200", "R:1", "v1", { docRefreshCount: 0 });
+  const recA = {
+    writtenKeys: new Set(),
+    writtenSlugs: new Set(),
+    writtenStories: new Map(),
+    writtenPrints: new Set(),
+    writtenRefreshCounts: new Map(),
+  };
+  L.recordAutoWrite([cardA], recA, appSlugOf);
+  assert.equal(recA.writtenRefreshCounts.get("1200|合成運勢重播1200"), 0);
+  const cardARef = mkCard("1200", "合成運勢重播1200", "R:2", "v2", {
+    matchStatus: "keep_refresh",
+    alreadyInDoc: false,
+    docRefreshCount: 0,
+  });
+  L.recordAutoWrite([cardARef], recA, appSlugOf);
+  assert.equal(recA.writtenRefreshCounts.get("1200|合成運勢重播1200"), 1);
+  const cardAAfter = mkCard("1200", "合成運勢重播1200", "R:2", "v2", { docRefreshCount: 1 });
+  const rA = L.collectOtherWritten([cardAAfter], {
+    ...recA,
+    loggedSlugs: new Set(),
+    refreshArmed: new Set(),
+    slugOf: appSlugOf,
+    timeOf,
+  });
+  assert.equal(rA.entries.length, 0);
+
+  // 情境 C：PC B 寫初版（ownWritten + writtenRefreshCounts=0），別台搶先寫抓新版（docRefreshCount=1）→ 仍補記 ｜抓新。
+  const recOwn = {
+    writtenKeys: new Set(),
+    writtenSlugs: new Set(),
+    writtenStories: new Map(),
+    writtenPrints: new Set(),
+    writtenRefreshCounts: new Map(),
+  };
+  L.recordAutoWrite([mkCard("1200", "合成運勢重播1200", "R:1", "v1", { docRefreshCount: 0 })], recOwn, appSlugOf);
+  const cardOtherRef = mkCard("1200", "合成運勢重播1200", "R:1", "v1", { docRefreshCount: 1 });
+  const rC = L.collectOtherWritten([cardOtherRef], {
+    ...recOwn,
+    loggedSlugs: new Set(),
+    refreshArmed: new Set(),
+    slugOf: appSlugOf,
+    timeOf,
+  });
+  assert.equal(rC.entries.length, 1);
+  assert.equal(rC.entries[0].refresh, true);
+  assert.match(rC.logLine, /｜抓新 合成運勢重播1200$/);
+
+  // 情境 D：重開後 ownWritten 為空、僅 writtenPrints 有同內容指紋 → 尊重 writtenPrints 防重開誤報。
+  const reopenedPrints = new Set([L.contentPrint(mkCard("1200", "合成運勢重播1200", "R:1", "v1"))]);
+  const rD = L.collectOtherWritten([mkCard("1200", "合成運勢重播1200", "R:2", "v2", { docRefreshCount: 1 })], {
+    writtenStories: new Map(),
+    writtenSlugs: new Set(),
+    writtenPrints: reopenedPrints,
+    writtenRefreshCounts: new Map(),
+    loggedSlugs: new Set(["1200|合成運勢重播1200"]),
+    refreshArmed: new Set(),
+    slugOf: appSlugOf,
+    timeOf,
+  });
+  assert.equal(rD.entries.length, 0);
+});
+
+test("noteOtherSynced + vanishedWrites + holdDeleted：[別台寫入] 被同事刪除後判 [被刪除] 不重寫，加 (抓新) 則釋放", () => {
+  const [card] = L.inewsItemsFromSummary(inewsSummary("1400", [{ slug: "合成列車事故2400", key: "B:1", version: "v1" }]));
+  card.matchStatus = "in_doc";
+  card.alreadyInDoc = true;
+  card.docInShow = true;
+  card.matchedLine = "合成列車事故2400 短SOT 13:55:40";
+  const writtenKeys = new Set();
+  const sync = { writtenAt: new Map(), synced: new Set(), deleted: new Set(), deletedSlugs: new Set(), otherKeys: new Set() };
+  const logged = new Set(["1400|合成列車事故2400"]);
+
+  const added = L.noteOtherSynced([card], writtenKeys, sync, logged, appSlugOf);
+  assert.deepEqual(added, ["B:1|v1"]);
+  assert.equal(writtenKeys.has("B:1|v1"), true);
+  assert.equal(sync.synced.has("B:1|v1"), true);
+  assert.equal(sync.otherKeys.has("B:1|v1"), true);
+
+  // 同事刪掉該行，連續 3 輪找不到 → 判成 deleted（不進 release）。
+  card.matchStatus = "to_cut";
+  card.alreadyInDoc = false;
+  card.docInShow = false;
+  card.matchedLine = null;
+  let r = { streaks: new Map() };
+  for (let n = 0; n < 3; n++) {
+    r = L.vanishedWrites([card], writtenKeys, r.streaks, 3, { ...sync, slugOf: appSlugOf });
+  }
+  assert.deepEqual(r.deleted, ["B:1|v1"]);
+  assert.deepEqual(r.release, []);
+  sync.deleted.add("B:1|v1");
+  sync.deletedSlugs.add("合成列車事故2400");
+  card.included = true;
+  assert.deepEqual(L.holdDeleted([card], sync.deletedSlugs, appSlugOf), [card]);
+  assert.equal(card.included, false);
+
+  // 文件改為 (抓新) 時自動解除 otherKeys／writtenKeys／sync.synced。
+  const [cardRef] = L.inewsItemsFromSummary(inewsSummary("1400", [{ slug: "合成列車事故2400", key: "B:1", version: "v1" }]));
+  cardRef.matchStatus = "keep_refresh";
+  cardRef.prelisted = false;
+  sync.deleted.delete("B:1|v1");
+  L.noteOtherSynced([cardRef], writtenKeys, sync, logged, appSlugOf);
+  assert.equal(writtenKeys.has("B:1|v1"), false);
+  assert.equal(sync.synced.has("B:1|v1"), false);
+  assert.equal(sync.otherKeys.has("B:1|v1"), false);
+});
+
+test("confirmSynced 同批 peer 確認與 hasReadySyncWindow：同批一則已確認同步時，另一則遭速刪也一併確認", () => {
+  const [bread, road] = L.inewsItemsFromSummary(inewsSummary("1400", [
+    { slug: "合成列車事故2400", key: "B:1", version: "v1" },
+    { slug: "合成國道事故1340", key: "R:1", version: "v1" },
+  ]));
+  const sync = { writtenAt: new Map(), synced: new Set(), deleted: new Set(), deletedSlugs: new Set(), otherKeys: new Set() };
+  L.noteWriteTimes([bread, road], 1_000_000, sync, appSlugOf);
+
+  // 尚未滿足推送 + 3 秒：hasReadySyncWindow 回空陣列。
+  assert.deepEqual(L.hasReadySyncWindow([bread, road], sync, { pushedAt: 1_001_000, syncedAt: 1_002_000 }), []);
+  // 已滿足推送 + 3 秒：回傳尚未確認的兩則。
+  const ready = L.hasReadySyncWindow([bread, road], sync, { pushedAt: 1_001_000, syncedAt: 1_004_000 });
+  assert.deepEqual(ready.map(appSlugOf), ["合成列車事故2400", "合成國道事故1340"]);
+
+  // 同事在輪詢間隔內刪掉合成列車事故2400，只剩同批的合成國道事故1340 在文件裡。
+  bread.matchStatus = "to_cut";
+  bread.matchedLine = null;
+  road.matchStatus = "in_doc";
+  road.matchedLine = "合成國道事故1340 SOT 14:04:23";
+
+  const confirmed = L.confirmSynced([bread, road], sync, { pushedAt: 1_001_000, syncedAt: 1_004_000 });
+  assert.deepEqual(confirmed.sort(), ["B:1|v1", "R:1|v1"]);
+  assert.equal(sync.synced.has("B:1|v1"), true);
+  assert.deepEqual(L.hasReadySyncWindow([bread, road], sync, { pushedAt: 1_001_000, syncedAt: 1_004_000 }), []);
+
+  // 單筆寫入且不在文件時，confirmedBatches 為空，仍不確認（保留防同步遺失保護）。
+  const [solo] = L.inewsItemsFromSummary(inewsSummary("1400", [{ slug: "單筆消失1400", key: "S:1", version: "v1" }]));
+  L.noteWriteTimes([solo], 2_000_000, sync, appSlugOf);
+  solo.matchStatus = "to_cut";
+  solo.matchedLine = null;
+  assert.deepEqual(L.confirmSynced([solo], sync, { pushedAt: 2_001_000, syncedAt: 2_004_000 }), []);
+  assert.equal(sync.synced.has("S:1|v1"), false);
+});
+
 
 
 

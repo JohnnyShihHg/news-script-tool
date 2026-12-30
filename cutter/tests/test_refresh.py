@@ -773,5 +773,253 @@ class DualTrackJsonlTests(unittest.TestCase):
             self.assertTrue(sources.has_refresh_near(sigs, "合成BOM首行1800", datetime(2026, 12, 19, 18, 5, 0)))
 
 
+class RerunRefreshCutTests(unittest.TestCase):
+    def _run_refresh_case(
+        self,
+        *,
+        slug: str,
+        title: str,
+        events: list[sources.WriteEvent],
+        story: RundownStory,
+        tapes: list[sources.Tape],
+        initial_state: dict[str, auto.Record] | None = None,
+        refresh_sigs: dict[str, list[datetime]] | None = None,
+        now: datetime | None = None,
+    ) -> tuple[dict[str, auto.Record], list[Path], Path]:
+        import contextlib
+        day = date(2026, 12, 30)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        cfg = dict(auto.DEFAULTS)
+        cfg.update({"output_root": str(root), "render": True, "bar_png": "bar.png", "ffmpeg": "ffmpeg", "start_trim_frames": 0})
+        if initial_state:
+            auto.save_state(root, day, initial_state)
+        render_calls: list[Path] = []
+
+        def fake_render(_segs, _s, _e, _bar, out_path, _ff):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"NEW_MP4_BYTES")
+            render_calls.append(out_path)
+            return out_path
+
+        def fake_cut_points(rec, *_a, **_kw):
+            rec.start, rec.end = 49151.0, 49250.0
+            rec.start_clock, rec.end_clock = "13:39:11.000", "13:40:50.000"
+            rec.check = "對上"
+
+        dummy_index = mock.MagicMock()
+        dummy_index.rows_between.return_value = []
+        with contextlib.ExitStack() as stack:
+            for p in (
+                mock.patch.object(sources, "write_events", side_effect=lambda d: events if d == day else []),
+                mock.patch.object(sources, "extra_writes", return_value=[]),
+                mock.patch.object(sources, "renewed", return_value=set()),
+                mock.patch.object(sources, "prelisted", return_value=set()),
+                mock.patch.object(sources, "stories", return_value={slug: ("", title)}),
+                mock.patch.object(sources, "blocked_by_note", return_value={}),
+                mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 30, 11, 40, 0), "1200")]),
+                mock.patch.object(sources, "aired", return_value={}),
+                mock.patch.object(sources, "refresh_signals", return_value=refresh_sigs or {}),
+                mock.patch.object(sources, "load_tapes", return_value={slug: tapes}),
+                mock.patch.object(auto, "load_rundowns", return_value={day: {"1200": [story]}}),
+                mock.patch.object(auto, "load_tops", return_value={}),
+                mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 48600.0)]),
+                mock.patch.object(auto, "recording_ready", return_value=True),
+                mock.patch.object(auto, "cut_points", side_effect=fake_cut_points),
+                mock.patch.object(auto, "skip_dissolve_head"),
+                mock.patch.object(auto, "check_tail"),
+                mock.patch.object(auto, "render", side_effect=fake_render),
+            ):
+                stack.enter_context(p)
+            recs = auto.process_day(day, cfg, dummy_index, lambda _m: None, now or datetime(2026, 12, 30, 13, 50, 0))
+            if len(render_calls) == 1:
+                recs2 = auto.process_day(day, cfg, dummy_index, lambda _m: None, datetime(2026, 12, 30, 13, 51, 0))
+                self.assertEqual(len(render_calls), 1)
+                self.assertEqual(recs2[slug].status, auto.DONE)
+        return recs, render_calls, root
+
+    def test_rerun_style_refresh_recuts_and_archives_old_clip(self) -> None:
+        day = date(2026, 12, 30)
+        slug = "合成生肖強運1200"
+        title = "合成強運標題"
+        with tempfile.TemporaryDirectory() as td:
+            old_root = Path(td)
+            old_mp4 = old_root / "1230" / "1200" / f"{title}.mp4"
+            old_mp4.parent.mkdir(parents=True, exist_ok=True)
+            old_mp4.write_bytes(b"OLD_MP4_BYTES")
+            cfg = dict(auto.DEFAULTS)
+            cfg.update({"output_root": str(old_root), "render": True, "bar_png": "bar.png", "ffmpeg": "ffmpeg", "start_trim_frames": 0})
+            old_rec = auto.Record(
+                slug=slug,
+                written="12:27:20",
+                status=auto.DONE,
+                show="1200",
+                style="SOT",
+                title=title,
+                tape_file="v1.mxf",
+                tape_seconds=104.0,
+                tape_modified="2026-12-30 12:00:00",
+                start=44800.0,
+                end=44899.0,
+                start_clock="12:26:40.000",
+                end_clock="12:28:19.000",
+                output=str(old_mp4),
+            )
+            auto.save_state(old_root, day, {slug: old_rec})
+            ev1 = sources.WriteEvent(datetime(2026, 12, 30, 12, 27, 20), slug, False, aired=datetime(2026, 12, 30, 12, 26, 40))
+            ev2 = sources.WriteEvent(datetime(2026, 12, 30, 13, 40, 57), slug, False, aired=datetime(2026, 12, 30, 13, 39, 11), refresh=True)
+            tp1 = sources.Tape("v1.mxf", 104.0, datetime(2026, 12, 30, 12, 0, 0))
+            tp2 = sources.Tape("v1.mxf", 104.0, datetime(2026, 12, 30, 13, 25, 0))
+            story = RundownStory(slug=slug, style="重播", tape_seconds=104, bars=[title], show="1200")
+            render_calls: list[Path] = []
+
+            def fake_render(_segs, _s, _e, _bar, out_path, _ff):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"NEW_MP4_BYTES")
+                render_calls.append(out_path)
+                return out_path
+
+            def fake_cut_points(rec, *_a, **_kw):
+                rec.start, rec.end = 49151.0, 49250.0
+                rec.start_clock, rec.end_clock = "13:39:11.000", "13:40:50.000"
+                rec.check = "對上"
+
+            import contextlib
+            dummy_index = mock.MagicMock()
+            dummy_index.rows_between.return_value = []
+            with contextlib.ExitStack() as stack:
+                for p in (
+                    mock.patch.object(sources, "write_events", side_effect=lambda d: [ev1, ev2] if d == day else []),
+                    mock.patch.object(sources, "extra_writes", return_value=[]),
+                    mock.patch.object(sources, "renewed", return_value=set()),
+                    mock.patch.object(sources, "prelisted", return_value=set()),
+                    mock.patch.object(sources, "stories", return_value={slug: ("", title)}),
+                    mock.patch.object(sources, "blocked_by_note", return_value={}),
+                    mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 30, 11, 40, 0), "1200")]),
+                    mock.patch.object(sources, "aired", return_value={}),
+                    mock.patch.object(sources, "refresh_signals", return_value={slug: [datetime(2026, 12, 30, 13, 40, 52)]}),
+                    mock.patch.object(sources, "load_tapes", return_value={slug: [tp1, tp2]}),
+                    mock.patch.object(auto, "load_rundowns", return_value={day: {"1200": [story]}}),
+                    mock.patch.object(auto, "load_tops", return_value={}),
+                    mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 48600.0)]),
+                    mock.patch.object(auto, "recording_ready", return_value=True),
+                    mock.patch.object(auto, "cut_points", side_effect=fake_cut_points),
+                    mock.patch.object(auto, "skip_dissolve_head"),
+                    mock.patch.object(auto, "check_tail"),
+                    mock.patch.object(auto, "render", side_effect=fake_render),
+                ):
+                    stack.enter_context(p)
+                recs = auto.process_day(day, cfg, dummy_index, lambda _m: None, datetime(2026, 12, 30, 13, 50, 0))
+                self.assertEqual(len(render_calls), 1)
+                self.assertEqual(recs[slug].status, auto.DONE)
+                self.assertEqual(recs[slug].written, "13:40:57")
+                self.assertEqual(recs[slug].style, "重播")
+                self.assertEqual(old_mp4.read_bytes(), b"NEW_MP4_BYTES")
+                archived = list((old_root / "1230" / "舊版").glob(f"{title}_*.mp4"))
+                self.assertEqual(len(archived), 1)
+                self.assertEqual(archived[0].read_bytes(), b"OLD_MP4_BYTES")
+                recs2 = auto.process_day(day, cfg, dummy_index, lambda _m: None, datetime(2026, 12, 30, 13, 51, 0))
+                self.assertEqual(len(render_calls), 1)
+                self.assertEqual(recs2[slug].status, auto.DONE)
+
+    def test_saved_skip_for_rerun_style_is_rejudged_after_upgrade(self) -> None:
+        slug = "合成舊跳過重播1200"
+        title = "合成舊跳過標題"
+        old_skip = auto.Record(
+            slug=slug,
+            written="13:40:57",
+            status=auto.SKIP,
+            reason="類型「重播」不是 SOT",
+            show="1200",
+            style="重播",
+            title=title,
+        )
+        ev1 = sources.WriteEvent(datetime(2026, 12, 30, 12, 27, 20), slug, False, aired=datetime(2026, 12, 30, 12, 26, 40))
+        ev2 = sources.WriteEvent(datetime(2026, 12, 30, 13, 40, 57), slug, False, aired=datetime(2026, 12, 30, 13, 39, 11), refresh=True)
+        story = RundownStory(slug=slug, style="重播", tape_seconds=104, bars=[title], show="1200")
+        tp = sources.Tape("v1.mxf", 104.0, datetime(2026, 12, 30, 13, 25, 0))
+        recs, render_calls, _ = self._run_refresh_case(
+            slug=slug,
+            title=title,
+            events=[ev1, ev2],
+            story=story,
+            tapes=[tp],
+            initial_state={slug: old_skip},
+            refresh_sigs={slug: [datetime(2026, 12, 30, 13, 40, 52)]},
+        )
+        self.assertEqual(len(render_calls), 1)
+        self.assertEqual(recs[slug].status, auto.DONE)
+
+    def test_non_weather_prerecorded_with_refresh_is_cut(self) -> None:
+        slug = "合成抓新預錄1200"
+        title = "合成預錄標題"
+        ev = sources.WriteEvent(datetime(2026, 12, 30, 13, 40, 57), slug, False, aired=datetime(2026, 12, 30, 13, 39, 11), refresh=True)
+        story = RundownStory(slug=slug, style="預錄", tape_seconds=100, bars=[title], show="1200")
+        tp = sources.Tape("v2.mxf", 100.0, datetime(2026, 12, 30, 13, 25, 0))
+        recs, render_calls, _ = self._run_refresh_case(
+            slug=slug,
+            title=title,
+            events=[ev],
+            story=story,
+            tapes=[tp],
+            refresh_sigs={slug: [datetime(2026, 12, 30, 13, 40, 52)]},
+        )
+        self.assertEqual(len(render_calls), 1)
+        self.assertEqual(recs[slug].status, auto.DONE)
+
+    def test_same_show_refresh_non_blocked_skip_restores_prev_done(self) -> None:
+        day = date(2026, 12, 30)
+        slug = "合成抓新誤跳過1200"
+        title = "合成誤跳過標題"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old_mp4 = root / "1230" / "1200" / f"{title}.mp4"
+            old_mp4.parent.mkdir(parents=True, exist_ok=True)
+            old_mp4.write_bytes(b"OLD_MP4_BYTES")
+            cfg = dict(auto.DEFAULTS)
+            cfg.update({"output_root": str(root), "render": True, "bar_png": "bar.png", "ffmpeg": "ffmpeg", "start_trim_frames": 0})
+            old_rec = auto.Record(
+                slug=slug,
+                written="12:27:20",
+                status=auto.DONE,
+                show="1200",
+                style="SOT",
+                title=title,
+                tape_file="v1.mxf",
+                tape_seconds=104.0,
+                tape_modified="2026-12-30 12:00:00",
+                output=str(old_mp4),
+            )
+            auto.save_state(root, day, {slug: old_rec})
+            ev1 = sources.WriteEvent(datetime(2026, 12, 30, 12, 27, 20), slug, False, aired=datetime(2026, 12, 30, 12, 26, 40))
+            ev2 = sources.WriteEvent(datetime(2026, 12, 30, 13, 40, 57), slug, False, aired=datetime(2026, 12, 30, 13, 39, 11), refresh=True)
+            story = RundownStory(slug=slug, style="奇怪樣式", tape_seconds=104, bars=[title], show="1200")
+            tp = sources.Tape("v1.mxf", 104.0, datetime(2026, 12, 30, 13, 25, 0))
+            import contextlib
+            dummy_index = mock.MagicMock()
+            with contextlib.ExitStack() as stack:
+                for p in (
+                    mock.patch.object(sources, "write_events", side_effect=lambda d: [ev1, ev2] if d == day else []),
+                    mock.patch.object(sources, "extra_writes", return_value=[]),
+                    mock.patch.object(sources, "renewed", return_value=set()),
+                    mock.patch.object(sources, "prelisted", return_value=set()),
+                    mock.patch.object(sources, "stories", return_value={slug: ("", title)}),
+                    mock.patch.object(sources, "blocked_by_note", return_value={}),
+                    mock.patch.object(sources, "sections", return_value=[(datetime(2026, 12, 30, 11, 40, 0), "1200")]),
+                    mock.patch.object(sources, "aired", return_value={}),
+                    mock.patch.object(sources, "refresh_signals", return_value={slug: [datetime(2026, 12, 30, 13, 40, 52)]}),
+                    mock.patch.object(sources, "load_tapes", return_value={slug: [tp]}),
+                    mock.patch.object(auto, "load_rundowns", return_value={day: {"1200": [story]}}),
+                    mock.patch.object(auto, "load_tops", return_value={}),
+                    mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 48600.0)]),
+                ):
+                    stack.enter_context(p)
+                recs = auto.process_day(day, cfg, dummy_index, lambda _m: None, datetime(2026, 12, 30, 13, 50, 0))
+            self.assertEqual(recs[slug].status, auto.DONE)
+            self.assertEqual(recs[slug].written, "12:27:20")
+            self.assertTrue(any("保留原版成品" in n for n in recs[slug].notes))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -105,6 +105,7 @@ struct MatchResultDto {
     cross_day: bool,
     prelisted: bool,
     same_show_in_doc: bool,
+    prior_refresh_count: u32,
 }
 
 #[derive(Serialize)]
@@ -604,11 +605,13 @@ pub async fn compare_with_collab_doc(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     entries: Vec<CompareEntry>,
+    quiet: Option<bool>,
 ) -> Result<CompareDto, String> {
     use news_script_core::doc_match::{
         day_sections, match_in_days, normalize_title, previous_day_lines, EntryQuery, MatchStatus,
     };
     require_main_window(&window)?;
+    let is_quiet = quiet.unwrap_or(false);
     let doc_text = scrape_collab_text(&app, &state)
         .await
         .map_err(|e| compare_error_for_frontend(&e))?;
@@ -616,8 +619,12 @@ pub async fn compare_with_collab_doc(
     let cfg = lock_or_recover(&state.config).clone();
     let now_tp = inews::taipei_now();
     let (today, previous) = inews::broadcast_days(now_tp, &cfg.inews.broadcast_day_start);
-    let bulk_hold_seconds = bulk_check(&state, &doc_text, &today, &cfg).unwrap_or(0);
-    if bulk_hold_seconds == 0 {
+    let bulk_hold_seconds = if is_quiet {
+        0
+    } else {
+        bulk_check(&state, &doc_text, &today, &cfg).unwrap_or(0)
+    };
+    if !is_quiet && bulk_hold_seconds == 0 {
         if let Some(dir) = app_subdir("collab-titles") {
             let now_ts = chrono::Utc::now().timestamp();
             if let Err(e) = persist_collab_titles(
@@ -723,55 +730,58 @@ pub async fn compare_with_collab_doc(
                 matched_line: r.matched_line,
                 cross_day: r.cross_day,
                 same_show_in_doc: r.same_show_in_doc,
+                prior_refresh_count: r.prior_refresh_count,
             }
         })
         .collect();
 
-    let found = |s: &Option<String>| {
-        s.as_ref()
-            .map_or("找不到".to_string(), |t| format!("{} 行", t.lines().count()))
-    };
-    let mut log = vec![format!(
-        "[比對] 播出日 {today}：{}・前一天 {previous}：{}・跨天標題比對{}・文件 {} 行｜{} 則：待處理 {}、已在文件 {}、要重貼 {}、已剔除 {}（其中跨天 {}）",
-        found(&days.today),
-        found(&days.previous),
-        if title_strip.is_some() { "開" } else { "關" },
-        doc_text.lines().count(),
-        entries.len(),
-        counts[0],
-        counts[1],
-        counts[2],
-        counts[3],
-        counts[4],
-    )];
-    if let Some(w) = &warning {
-        log.push(format!("[比對] 警告：{w}"));
-    }
-    log.extend(
-        suspects
-            .iter()
-            .map(|s| format!("[比對] 前一天有同 slug，當新稿寫：{s}")),
-    );
-    let log = log.join("\n");
-    let mut last = lock_or_recover(&state.last_compare_log);
-    if *last != log {
-        for line in log.lines() {
-            log_decision(line);
-        }
-        *last = log;
-    }
-    drop(last);
-
-    if days.today.is_some() || header_to_add.is_some() {
-        let to_save = {
-            let mut st = lock_or_recover(&state.inews);
-            st.mark_sweeps_compared(&today).then(|| st.saved(&today))
+    if !is_quiet {
+        let found = |s: &Option<String>| {
+            s.as_ref()
+                .map_or("找不到".to_string(), |t| format!("{} 行", t.lines().count()))
         };
-        if let (Some(saved), Some(path)) =
-            (to_save, crate::storage::state_file("inews-session.json"))
-        {
-            if let Err(e) = crate::inews_cmds::save_inews_session(&path, &saved) {
-                log_decision(&format!("[錯誤] 更新 inews-session.json 失敗：{e}"));
+        let mut log = vec![format!(
+            "[比對] 播出日 {today}：{}・前一天 {previous}：{}・跨天標題比對{}・文件 {} 行｜{} 則：待處理 {}、已在文件 {}、要重貼 {}、已剔除 {}（其中跨天 {}）",
+            found(&days.today),
+            found(&days.previous),
+            if title_strip.is_some() { "開" } else { "關" },
+            doc_text.lines().count(),
+            entries.len(),
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3],
+            counts[4],
+        )];
+        if let Some(w) = &warning {
+            log.push(format!("[比對] 警告：{w}"));
+        }
+        log.extend(
+            suspects
+                .iter()
+                .map(|s| format!("[比對] 前一天有同 slug，當新稿寫：{s}")),
+        );
+        let log = log.join("\n");
+        let mut last = lock_or_recover(&state.last_compare_log);
+        if *last != log {
+            for line in log.lines() {
+                log_decision(line);
+            }
+            *last = log;
+        }
+        drop(last);
+
+        if days.today.is_some() || header_to_add.is_some() {
+            let to_save = {
+                let mut st = lock_or_recover(&state.inews);
+                st.mark_sweeps_compared(&today).then(|| st.saved(&today))
+            };
+            if let (Some(saved), Some(path)) =
+                (to_save, crate::storage::state_file("inews-session.json"))
+            {
+                if let Err(e) = crate::inews_cmds::save_inews_session(&path, &saved) {
+                    log_decision(&format!("[錯誤] 更新 inews-session.json 失敗：{e}"));
+                }
             }
         }
     }

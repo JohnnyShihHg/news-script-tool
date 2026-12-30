@@ -345,3 +345,82 @@ fn hashtag_keyword_line_is_ignored_and_does_not_override_grab_new() {
     assert_eq!(r.status, MatchStatus::KeepRefresh);
     assert_eq!(r.matched_line.as_deref(), Some("(抓新)某案1800 SOT 18:00:00"));
 }
+
+#[test]
+fn prior_refresh_count_tracks_grab_new_lines_before_latest_match() {
+    let kw = crate::config::MarkersConfig::default().refresh_keywords;
+    // 只有 (抓新) 行、尚未重寫：命中行本身就在 index 0，prior_refresh_count = 0。
+    let doc_waiting = "(抓新)合成運勢重播1200 SOT 12:26:40 生\n";
+    let r0 = match_entry_in_show("合成運勢重播1200", "13:39:11", "1200", doc_waiting, &kw);
+    assert_eq!(r0.status, MatchStatus::KeepRefresh);
+    assert_eq!(r0.prior_refresh_count, 0);
+
+    // 兩行 (抓新)、第 2 行尚未重寫：命中第 2 行 KeepRefresh，prior_refresh_count = 1。
+    let doc_waiting_second = concat!(
+        "(抓新)合成運勢重播1200 SOT 12:26:40 生\n",
+        "(抓新)合成運勢重播1200 重播 13:39:11 生\n",
+    );
+    let r0_second = match_entry_in_show("合成運勢重播1200", "13:50:00", "1200", doc_waiting_second, &kw);
+    assert_eq!(r0_second.status, MatchStatus::KeepRefresh);
+    assert_eq!(r0_second.prior_refresh_count, 1);
+
+    // 下方已出現重播新行（未領稿 InDoc）：上面有 1 行 (抓新)。
+    let doc_rewritten = concat!(
+        "(抓新)合成運勢重播1200 SOT 12:26:40 生\n",
+        "標題一\n",
+        "合成運勢重播1200 重播 13:39:11 生\n",
+        "標題一\n",
+        "#合成運勢重播1200\n",
+    );
+    let r1 = match_entry_in_show("合成運勢重播1200", "13:39:11", "1200", doc_rewritten, &kw);
+    assert_eq!(r1.status, MatchStatus::InDoc);
+    assert!(r1.same_show_in_doc);
+    assert_eq!(r1.prior_refresh_count, 1);
+
+    // 同事已領稿加 AB 前綴（Removed + same_show_in_doc）：同樣為 1。
+    let doc_claimed = concat!(
+        "(抓新)合成運勢重播1200 SOT 12:26:40 生\n",
+        "標題一\n",
+        "AB   合成運勢重播1200 重播 13:39:11 生\n",
+    );
+    let r2 = match_entry_in_show("合成運勢重播1200", "13:39:11", "1200", doc_claimed, &kw);
+    assert_eq!(r2.status, MatchStatus::Removed);
+    assert!(r2.same_show_in_doc);
+    assert_eq!(r2.prior_refresh_count, 1);
+
+    // 經歷第二次 (抓新) 與重寫：prior_refresh_count = 2。
+    let doc_twice = concat!(
+        "(抓新)合成運勢重播1200 SOT 12:26:40 生\n",
+        "(抓新)合成運勢重播1200 重播 13:39:11 生\n",
+        "AB   合成運勢重播1200 重播 13:50:00 生\n",
+    );
+    let r3 = match_entry_in_show("合成運勢重播1200", "13:50:00", "1200", doc_twice, &kw);
+    assert_eq!(r3.status, MatchStatus::Removed);
+    assert!(r3.same_show_in_doc);
+    assert_eq!(r3.prior_refresh_count, 2);
+
+    // 跨天命中（previous 段落）不計入 prior_refresh_count。
+    let days = crate::doc_match::day_sections(
+        concat!(
+            "========1229========\n",
+            "(抓新)合成運勢重播1200 SOT 12:00:00\n",
+            "標題甲\n",
+            "00 合成運勢重播1200 SOT 12:30:00\n",
+            "標題甲\n",
+            "========1230========\n",
+        ),
+        "1230",
+        "1229",
+    );
+    let q = crate::doc_match::EntryQuery {
+        slug: "合成運勢重播1200",
+        time: "12:30:00",
+        title: "標題甲",
+        show: "1200",
+        range: None,
+        divider_position: crate::config::DividerPosition::After,
+    };
+    let r_cross = crate::doc_match::match_in_days(q, &days, "", &kw, Some(&[]));
+    assert!(r_cross.cross_day);
+    assert_eq!(r_cross.prior_refresh_count, 0);
+}

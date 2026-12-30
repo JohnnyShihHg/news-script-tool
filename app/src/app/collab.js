@@ -300,6 +300,7 @@
         writtenSlugs: S.writtenSlugs,
         writtenStories: S.writtenStories,
         writtenPrints: S.writtenPrints,
+        writtenRefreshCounts: S.writtenRefreshCounts,
       },
       slugOf,
     );
@@ -344,6 +345,7 @@
       writtenStories: S.writtenStories,
       writtenSlugs: S.writtenSlugs,
       writtenPrints: S.writtenPrints,
+      writtenRefreshCounts: S.writtenRefreshCounts,
       loggedSlugs: otherWrittenLogged.slugs,
       refreshArmed: S.refreshArmed,
       slugOf,
@@ -410,12 +412,14 @@
         item.prelisted = !!r.prelisted;
         item.alreadyInDoc = L.isAlreadyInDoc(r);
         item.docInShow = typeof r.same_show_in_doc === "boolean" ? r.same_show_in_doc : item.alreadyInDoc;
+        item.docRefreshCount = Number(r.prior_refresh_count) || 0;
         item.included = L.decideInclusion(r, item.defaultIncluded, item.userIncluded);
         if (L.isOutputBucket(item.bucket) || item.included) matched.push(r);
       }
       reconcileConfirmedWrites(targets);
       L.holdDeleted(targets, S.writeSync.deletedSlugs, slugOf);
       noteOtherWritten(targets);
+      L.noteOtherSynced(targets, S.writtenKeys, S.writeSync, otherWrittenLogged.slugs, slugOf);
       for (const item of targets) {
         if (item.inews?.compareAfterHold) item.inews.compareAfterHold = false;
       }

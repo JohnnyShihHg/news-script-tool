@@ -79,16 +79,23 @@
     );
   }
 
-  /** 整理本輪應記進 `[別台寫入]` 的項目與紀錄行（含清除 `keep_refresh` 的舊紀錄，及 `refreshArmed` 解鎖二次寫入）。 */
+  /**
+   * 整理本輪應記進 `[別台寫入]` 的項目與紀錄行：
+   * - 保留 `keep_refresh` 清除舊紀錄並以 `refreshArmed` 解鎖二次寫入。
+   * - 若文件命中行之前已有 `(抓新)` 行（`docRefreshCount > 0`）且本輪未記過該次 `refTag`，
+   *   代表別台可能已搶先寫完抓新並離開短暫的 `keep_refresh` 視窗，照樣解鎖補記 `[別台寫入] ... ｜抓新`。
+   */
   function collectOtherWritten(
     targets,
-    { writtenStories, writtenSlugs, writtenPrints, loggedSlugs, refreshArmed, slugOf, timeOf } = {},
+    { writtenStories, writtenSlugs, writtenPrints, writtenRefreshCounts, loggedSlugs, refreshArmed, slugOf, timeOf } = {},
   ) {
     const ownWritten = new Set();
     for (const s of writtenStories?.values?.() ?? []) {
       if (s?.slug) ownWritten.add(s.show ? `${s.show}|${s.slug}` : s.slug);
     }
-    const effectivePrints = refreshArmed?.size ? new Set(writtenPrints ?? []) : writtenPrints;
+    let effectivePrints = refreshArmed?.size ? new Set(writtenPrints ?? []) : writtenPrints;
+    const effectiveLogged = new Set(loggedSlugs ?? []);
+    const docRefreshedTags = new Map();
     const clearedSlugs = [];
     for (const t of targets ?? []) {
       const s = slugOf(t);
@@ -97,6 +104,7 @@
       const showKey = t.inews?.show ? `${t.inews.show}|${s}` : s;
       if (isRefreshItem(t)) {
         loggedSlugs?.delete(showKey);
+        effectiveLogged.delete(showKey);
         clearedSlugs.push(showKey);
         if (!t.alreadyInDoc) refreshArmed?.add(showKey);
       }
@@ -104,14 +112,40 @@
         ownWritten.delete(showKey);
         if (!t?.inews) ownWritten.delete(s);
         loggedSlugs?.delete(showKey);
+        effectiveLogged.delete(showKey);
         const print = contentPrint(t);
         if (print) effectivePrints?.delete(print);
       }
+      const inDocThisShow = t.alreadyInDoc
+        ? t.docInShow !== false
+        : t.matchStatus === "removed" && t.docInShow === true;
+      const refCount = Number(t.docRefreshCount) || 0;
+      if (inDocThisShow && !t.crossDay && !t.prelisted && !t.inews?.hold && refCount > 0) {
+        const refTag = `${showKey}#refresh#${refCount}`;
+        if (!loggedSlugs?.has(refTag)) {
+          if (!ownWritten.has(showKey)) {
+            effectiveLogged.delete(showKey);
+            docRefreshedTags.set(showKey, refTag);
+          } else if ((writtenRefreshCounts?.get(showKey) ?? 0) < refCount) {
+            ownWritten.delete(showKey);
+            if (!t?.inews) ownWritten.delete(s);
+            effectiveLogged.delete(showKey);
+            const print = contentPrint(t);
+            if (print && effectivePrints) {
+              if (effectivePrints === writtenPrints) effectivePrints = new Set(writtenPrints);
+              effectivePrints.delete(print);
+            }
+            docRefreshedTags.set(showKey, refTag);
+          }
+        }
+      }
     }
-    const entries = otherWrittenEntries(targets, ownWritten, loggedSlugs ?? new Set(), slugOf, effectivePrints);
+    const entries = otherWrittenEntries(targets, ownWritten, effectiveLogged, slugOf, effectivePrints);
     for (const e of entries) {
       loggedSlugs?.add(e.showKey);
-      e.refresh = Boolean(refreshArmed?.has(e.showKey));
+      const refTag = docRefreshedTags.get(e.showKey);
+      if (refTag) loggedSlugs?.add(refTag);
+      e.refresh = Boolean(refreshArmed?.has(e.showKey) || refTag);
       refreshArmed?.delete(e.showKey);
     }
     return {

@@ -162,6 +162,7 @@ NOCLIP = "不出片"
 DRAFT = "草稿"                            # Record.check: cut points are a guess, waits for a person
 NOT_SEEN = "畫面上找不到這則（可能沒播）"   # NOCLIP reason: no bar, first frame or credit seen at all
 CUTTABLE = "可剪"                         # decided, render pending / disabled
+RERUN_STYLES = ("重播", "預錄")           # same rerun/prerecorded family as app/src/logic/inews.js
 
 # Per-machine settings preserved across CONFIG_VERSION upgrades.
 LOCAL_KEYS = {"output_root", "recording_root", "ffmpeg", "bar_png", "tape_dir", "rundown_url", "deliver_root",
@@ -284,6 +285,7 @@ __all__ = [
     "Logger",
     "NOCLIP",
     "NOT_SEEN",
+    "RERUN_STYLES",
     "Record",
     "SKIP",
     "WAIT",

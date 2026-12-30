@@ -26,6 +26,73 @@
 
   const inewsStatus = (text, kind = "") => setBanner("inewsStatus", text, kind);
 
+  const POST_WRITE_SYNC_DELAYS_MS = [5_000, 7_000];
+  let postWriteSyncTimer = null;
+  let postWriteSyncGen = 0;
+
+  function clearPostWriteSyncTimer() {
+    postWriteSyncGen += 1;
+    clearTimeout(postWriteSyncTimer);
+    postWriteSyncTimer = null;
+  }
+
+  function schedulePostWriteSyncCheck(step = 0, gen = null) {
+    if (gen === null) {
+      clearPostWriteSyncTimer();
+      gen = postWriteSyncGen;
+    } else if (gen !== postWriteSyncGen) {
+      return;
+    } else {
+      clearTimeout(postWriteSyncTimer);
+      postWriteSyncTimer = null;
+    }
+    const delay = POST_WRITE_SYNC_DELAYS_MS[step];
+    if (delay == null) return;
+    postWriteSyncTimer = setTimeout(() => {
+      postWriteSyncTimer = null;
+      probePostWriteSync(step, gen);
+    }, delay);
+  }
+
+  async function probePostWriteSync(step, gen) {
+    if (gen !== postWriteSyncGen || S.inewsBusy || isObserveMode() || !S.collabDocReady || L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
+      return;
+    }
+    try {
+      const r = await invoke("collab_idle_seconds");
+      if (gen !== postWriteSyncGen) return;
+      if (r?.syncedAt || r?.pushedAt) {
+        S.guardSync = { syncedAt: r.syncedAt ?? 0, pushedAt: r.pushedAt ?? 0 };
+      }
+      const readyItems = L.hasReadySyncWindow(S.items, S.writeSync, S.guardSync);
+      if (!readyItems.length) {
+        schedulePostWriteSyncCheck(step + 1, gen);
+        return;
+      }
+      const entries = readyItems.map((i) => {
+        const f = i.dto[i.kind] ?? i.dto;
+        const show = i.inews?.manualFor || i.inews?.show || S.inewsShow || "";
+        return { slug: f.slug, time: f.time ?? "", title: i.title ?? "", show };
+      });
+      const { results } = await invoke("compare_with_collab_doc", { entries, quiet: true });
+      if (gen !== postWriteSyncGen) return;
+      const probeItems = readyItems.map((item, idx) => {
+        const match = results?.[idx];
+        return {
+          inews: item.inews,
+          matchStatus: match?.status ?? null,
+          matchedLine: match?.matched_line ?? null,
+        };
+      });
+      L.confirmSynced(probeItems, S.writeSync, S.guardSync);
+      if (L.hasReadySyncWindow(S.items, S.writeSync, S.guardSync).length > 0) {
+        schedulePostWriteSyncCheck(step + 1, gen);
+      }
+    } catch (err) {
+      console.warn("寫入後同步確認失敗（下一輪正常比對再確認）", err);
+    }
+  }
+
   function currentRefreshMode() {
     return L.inewsRefreshMode({
       autoToggle: el("inewsAutoToggle").checked,
@@ -274,12 +341,15 @@
         S.writtenKeys.clear();
         S.writtenSlugs.clear();
         S.writtenStories.clear();
+        S.writtenRefreshCounts.clear();
         S.vanishStreaks.clear();
         App.clearUnknownSeen?.();
         S.writeSync.writtenAt.clear();
         S.writeSync.synced.clear();
         S.writeSync.deleted.clear();
         S.writeSync.deletedSlugs.clear();
+        S.writeSync.otherKeys.clear();
+        clearPostWriteSyncTimer();
         S.lastWrittenShow = "";
         S.closedShows.clear();
         S.programDividers.clear();
@@ -502,6 +572,7 @@
     clearTimeout(S.inewsTimer);
     S.inewsTimer = null;
     S.nextRoundAt = null;
+    clearPostWriteSyncTimer();
     if (message) {
       inewsStatus(message, "error");
       logDecision(`[停止] 自動刷新已停止：${String(message).replace(/^⚠\s*/, "").replace(/\n+/g, " ")}`);
@@ -591,7 +662,9 @@
           item.included = false;
         }
         logDecision(
-          `[被刪除] ${item ? slugOf(item) : key}：工具寫過、也已經同步到協作工具，之後從文件消失 ${VANISH_ROUNDS} 次比對，` +
+          `[被刪除] ${item ? slugOf(item) : key}：` +
+            (S.writeSync.otherKeys.has(key) ? "別台已寫入協作文件" : "工具寫過、也已經同步到協作工具") +
+            `，之後從文件消失 ${VANISH_ROUNDS} 次比對，` +
             `當作有人刪除，不重寫（要補寫請勾選後手動寫入，或在文件那一行加「抓新」）`,
         );
       }
@@ -844,6 +917,7 @@
         writtenSlugs: S.writtenSlugs,
         writtenStories: S.writtenStories,
         writtenPrints: S.writtenPrints,
+        writtenRefreshCounts: S.writtenRefreshCounts,
       }, slugOf, droppedSlugs);
       for (const i of actualWritten) {
         const s = slugOf(i);
@@ -852,6 +926,7 @@
       L.noteWriteTimes(actualWritten, writeAt, S.writeSync, slugOf);
       S.lastWrittenShow = lastShow;
       saveWriteSession();
+      if (wrote && actualWritten.length > 0) schedulePostWriteSyncCheck(0);
       if (wrote) noteWriteForStatusBar(actualWritten.length);
       hideInewsConfirm();
       let statusText;
@@ -1014,6 +1089,7 @@
     writeLogNote,
     hideInewsConfirm,
     toggleInewsAuto,
+    schedulePostWriteSyncCheck,
     initInewsAuto,
   });
 })(window);

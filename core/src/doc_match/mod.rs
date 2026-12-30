@@ -55,6 +55,9 @@ pub struct MatchResult {
     /// 命中行確實屬於「本節次」寫入紀錄（`InDoc` 或同事已加領稿代號如 `U`/`UP`/`kk` 的 `Removed`，
     /// 非前節遺留、非未到點 `(抓18)`、非不上網標記），供 `[別台寫入]` 通知剪輯且防誤送舊稿。
     pub same_show_in_doc: bool,
+    /// 今天文件裡在命中行之前的同 slug 抓新行數（僅當 `same_show_in_doc` 且狀態為 `InDoc`/`Removed` 時計算）。
+    /// 讓錯過短暫 `keep_refresh` 視窗的其他電腦也能辨識該則剛經歷抓新重寫並補記 `[別台寫入] ... ｜抓新`。
+    pub prior_refresh_count: u32,
 }
 
 /// 一節的範圍，判斷沒帶時間的抓新行是不是「同一次播出」；合併時段依整點再切開。

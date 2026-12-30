@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import sources
 from .cut_config import (CONFIG_VERSION, CUTTABLE, DEFAULTS, DONE, DRAFT, ENV_KEYS, LOCAL_KEYS,
-                         NOCLIP, NOT_SEEN, SKIP, WAIT, Logger, Record, day_clock, load_config,
+                         NOCLIP, NOT_SEEN, RERUN_STYLES, SKIP, WAIT, Logger, Record, day_clock, load_config,
                          load_state, save_state, show_start, slug_core, state_path)
 from .cutting import (EDGE_CELLS, WEATHER_RE, Texts, _changes, _other_row, _pick_bar_chain, _transitions,
                       bar_chains, bar_starts, bar_support, change_runs, check_tail, credit_spans,
@@ -259,7 +259,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 if note is None:
                     continue
                 if saved and str(saved.get("written", "")) >= ev_clock and saved.get("status") in (DONE, SKIP, NOCLIP) \
-                        and not (saved.get("status") == NOCLIP and redo):
+                        and not (saved.get("status") == NOCLIP and redo) \
+                        and not (saved.get("status") == SKIP and str(saved.get("reason", "")).startswith("類型「")):
                     recs[key] = Record(**saved)
                     continue
                 refresh_note = note
@@ -344,11 +345,15 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             rec.notes.append(f"{label} {eff_style or 'BS'}：從上一則結束回棚剪到下一則開始前（含主播）")
             live = True
             bs_slugs.add(ev.slug)
+        is_refresh_ev = bool(refresh_note or ev.refresh or sources.has_refresh_near(refreshes, ev.slug, ev.when))
+        rerun_cut = (style_lower == "重播") or (style_lower == "預錄" and is_refresh_ev)
         if style_lower not in styles and not live:
-            if not always_cut:
+            if rerun_cut:
+                rec.notes.append(f"類型「{eff_style}」，照 SOT 剪輯流程處理")
+            elif not always_cut:
                 rec.status, rec.reason = SKIP, f"類型「{eff_style or '空白'}」不是 SOT"
                 continue
-            if prefixed:
+            elif prefixed:
                 rec.notes.append(f"類型「{eff_style or '空白'}」不是 SOT，但 slug 是「{bare[0]}」字頭，照 SOT 剪")
             else:
                 rec.notes.append(f"類型「{eff_style or '空白'}」不是 SOT，但 slug 含「{matched_term}」，照剪輯流程處理")
@@ -362,7 +367,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         if tp is None:
             waited = now - ev.when
             live_fb_min = cfg.get("live_fallback_after_minutes", cfg["inews_length_after_minutes"])
-            weather_live_style = bool(matched_term) and style_lower not in styles and style_lower != "預錄"
+            weather_live_style = bool(matched_term) and style_lower not in styles and style_lower not in RERUN_STYLES
             if weather_live_style and waited >= timedelta(minutes=live_fb_min):
                 # Live/studio weather (e.g. blank style or 直進) with no 2B: cut as LIVE even if iNEWS has estimated seconds.
                 live = True
@@ -677,7 +682,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         list(ex.map(output, jobs))
     rendered_keys = {key_of_rec.get(id(rec), rec.slug) for rec, _ in jobs}
     for k, r in list(recs.items()):
-        if r.status == NOCLIP and k in prev_done:
+        if r.status in (NOCLIP, SKIP) and k in prev_done and not r.reason.startswith("不上網"):
             old_out_p = prev_done[k].get("output") or ""
             if old_out_p and Path(old_out_p).exists():
                 restored = Record(**prev_done[k])

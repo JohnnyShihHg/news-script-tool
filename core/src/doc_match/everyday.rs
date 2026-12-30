@@ -64,8 +64,8 @@ fn show_divider_hour(line: &str) -> Option<u32> {
 
 fn section_divider_hour(lines: &[&str], idx: usize, pos: crate::config::DividerPosition) -> Option<u32> {
     match pos {
-        crate::config::DividerPosition::Before => lines[..idx].iter().rev().find_map(|l| show_divider_hour(l)),
-        crate::config::DividerPosition::After => lines[idx + 1..].iter().find_map(|l| show_divider_hour(l)),
+        crate::config::DividerPosition::Before => lines.get(..idx)?.iter().rev().find_map(|l| show_divider_hour(l)),
+        crate::config::DividerPosition::After => lines.get(idx + 1..)?.iter().find_map(|l| show_divider_hour(l)),
     }
 }
 
@@ -111,23 +111,42 @@ fn match_entry_in_range_with_divider(
     let show_min = show_minute(show);
     let lines: Vec<&str> = doc_text.lines().collect();
     let mut hay = String::new();
-    (0..lines.len())
-        .rev()
-        .find_map(|idx| {
-            let ctx = LineCtx {
-                needle: &needle,
-                entry_time: entry_time.as_deref(),
-                show,
-                show_min,
-                range,
-                lines: &lines,
-                line_idx: idx,
-                divider_position,
-                refresh_keywords,
-            };
-            line_status_buf(lines[idx], &ctx, &mut hay)
-        })
-        .unwrap_or_default()
+    let hit = (0..lines.len()).rev().find_map(|idx| {
+        let ctx = LineCtx {
+            needle: &needle,
+            entry_time: entry_time.as_deref(),
+            show,
+            show_min,
+            range,
+            lines: &lines,
+            line_idx: idx,
+            divider_position,
+            refresh_keywords,
+        };
+        line_status_buf(lines[idx], &ctx, &mut hay).map(|r| (idx, r))
+    });
+    let Some((hit_idx, mut result)) = hit else {
+        return MatchResult::default();
+    };
+    if matches!(result.status, MatchStatus::KeepRefresh)
+        || (result.same_show_in_doc && matches!(result.status, MatchStatus::InDoc | MatchStatus::Removed))
+    {
+        let mut count = 0u32;
+        for line in &lines[..hit_idx] {
+            fold_whitespace_into(line, &mut hay);
+            if hay.starts_with('#') {
+                continue;
+            }
+            if let Some(j_idx) = find_slug_in_folded(&hay, &needle) {
+                let prefix = strip_tel_marker(&hay[..j_idx]);
+                if is_refresh_prefix(prefix.as_str(), refresh_keywords) {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        result.prior_refresh_count = count;
+    }
+    result
 }
 
 /// 節次資料夾名稱（`1800`、`0100`）→ 播出日裡的第幾分鐘；不是四位數字回 None。
@@ -198,7 +217,13 @@ fn line_status_buf(line: &str, ctx: &LineCtx<'_>, hay: &mut String) -> Option<Ma
     } else {
         (MatchStatus::Removed, is_claim_prefix(prefix) && time_in_show(line_time.as_deref()))
     };
-    Some(MatchResult { status, matched_line: Some(line.trim().to_string()), cross_day: false, same_show_in_doc })
+    Some(MatchResult {
+        status,
+        matched_line: Some(line.trim().to_string()),
+        cross_day: false,
+        same_show_in_doc,
+        prior_refresh_count: 0,
+    })
 }
 
 /// 比對一則稿件需要的東西。

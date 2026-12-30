@@ -10,6 +10,7 @@
 })(typeof self !== "undefined" ? self : globalThis, function ({
   fieldsOf,
   formatAiredPart,
+  isOutputBucket,
   canOutputBucket,
   isNoUpload,
   isTelStyle,
@@ -121,7 +122,7 @@
   /** 推送完成後要再看到「已同步」多久，才算這次寫入真的推上伺服器（毫秒）。 */
   const SYNC_CONFIRM_MARGIN_MS = 3000;
 
-  /** 寫入（自動或手動）後記下時間，作廢舊的同步／刪除狀態以便重新確認。 */
+  /** 寫入（自動或手動）後記下時間，作廢舊的同步／刪除／別台寫入狀態以便重新確認。 */
   function noteWriteTimes(written, now, sync, slugOf) {
     for (const i of written ?? []) {
       const key = writtenKey(i);
@@ -129,18 +130,42 @@
         sync.writtenAt.set(key, now);
         sync.synced.delete(key);
         sync.deleted.delete(key);
+        sync.otherKeys?.delete(key);
       }
       if (slugOf) sync.deletedSlugs?.delete(slugOf(i));
       delete i.deletedFromDoc;
     }
   }
 
-  /** 確認寫入的稿已推上伺服器（文件找得到且守門員推送後已同步超過 MARGIN）。 */
+  /**
+   * 找出已符合同步時間窗（寫入後推送成功且推送後「已同步」超過 MARGIN）
+   * 卻尚未確認進 `sync.synced` 或 `sync.deleted` 的卡片，供寫入後短延遲靜默確認使用。
+   */
+  function hasReadySyncWindow(items, sync, guard) {
+    const syncedAt = Number(guard?.syncedAt) || 0;
+    const pushedAt = Number(guard?.pushedAt) || 0;
+    if (!syncedAt || !pushedAt) return [];
+    const out = [];
+    for (const i of items ?? []) {
+      const key = writtenKey(i);
+      if (!key || sync?.synced?.has(key) || sync?.deleted?.has(key) || !sync?.writtenAt?.has(key)) continue;
+      const at = sync.writtenAt.get(key);
+      if (pushedAt >= at && syncedAt >= pushedAt + SYNC_CONFIRM_MARGIN_MS) out.push(i);
+    }
+    return out;
+  }
+
+  /**
+   * 確認寫入的稿已推上伺服器（文件找得到且守門員推送後已同步超過 MARGIN）。
+   * 若同批（同 `writtenAt`）已有至少一則在文件裡確認同步，代表同一筆 `insertText` 已推送成功，
+   * 同批另一則即使在輪詢間隔內被同事速刪，也一併視為已同步，避免被誤判成同步遺失而重複寫入。
+   */
   function confirmSynced(items, sync, guard) {
     const syncedAt = Number(guard?.syncedAt) || 0;
     const pushedAt = Number(guard?.pushedAt) || 0;
     const confirmed = [];
     if (!syncedAt || !pushedAt) return confirmed;
+    const confirmedBatches = new Set();
     for (const i of items ?? []) {
       const key = writtenKey(i);
       if (!key || sync.synced.has(key) || !sync.writtenAt.has(key)) continue;
@@ -149,9 +174,58 @@
       if (pushedAt >= at && syncedAt >= pushedAt + SYNC_CONFIRM_MARGIN_MS) {
         sync.synced.add(key);
         confirmed.push(key);
+        confirmedBatches.add(at);
+      }
+    }
+    if (confirmedBatches.size > 0) {
+      for (const i of items ?? []) {
+        const key = writtenKey(i);
+        if (!key || sync.synced.has(key) || !sync.writtenAt.has(key)) continue;
+        const at = sync.writtenAt.get(key);
+        if (confirmedBatches.has(at) && pushedAt >= at && syncedAt >= pushedAt + SYNC_CONFIRM_MARGIN_MS) {
+          sync.synced.add(key);
+          confirmed.push(key);
+        }
       }
     }
     return confirmed;
+  }
+
+  /**
+   * 別台已寫入協作文件且本台已在 `[別台寫入]` 紀錄確認過的項目：
+   * 納入 `writtenKeys` + `sync.synced` + `sync.otherKeys`，讓同事刪掉後走 3 輪 `[被刪除]` 保護而不直接重寫；
+   * 若文件出現 `(抓新)`（`isRefreshItem`）則自動從 `otherKeys`／`writtenKeys`／`sync.synced` 解除，照常重寫。
+   */
+  function noteOtherSynced(items, writtenKeys, sync, loggedShowKeys, slugOf) {
+    const added = [];
+    if (!items?.length) return added;
+    for (const i of items) {
+      const key = writtenKey(i);
+      if (!key) continue;
+      if (isRefreshItem(i)) {
+        if (sync?.otherKeys?.has(key)) {
+          writtenKeys?.delete(key);
+          sync.synced?.delete(key);
+          sync.otherKeys.delete(key);
+        }
+        continue;
+      }
+      if (sync?.writtenAt?.has(key) || sync?.deleted?.has(key)) continue;
+      const slug = slugOf ? slugOf(i) : cardSlug(i);
+      if (!slug || i.crossDay || i.prelisted || i.inews?.hold || !isOutputBucket(i.bucket)) continue;
+      const inDocThisShow = i.alreadyInDoc
+        ? i.docInShow !== false
+        : i.matchStatus === "removed" && i.docInShow === true;
+      if (!inDocThisShow) continue;
+      const showKey = i.inews?.show ? `${i.inews.show}|${slug}` : slug;
+      if (!loggedShowKeys?.has(showKey) && !loggedShowKeys?.has(slug)) continue;
+      if (writtenKeys?.has(key) && sync?.synced?.has(key)) continue;
+      writtenKeys?.add(key);
+      sync?.synced?.add(key);
+      sync?.otherKeys?.add(key);
+      added.push(key);
+    }
+    return added;
   }
 
   /** 被人刪掉的稿（同 slug 換 key/版本也不自動寫）；文件出現「抓新」或人工勾選時放行。 */
@@ -335,7 +409,17 @@
       rec.writtenSlugs.add(`${slug}|${i.inews?.version ?? ""}`);
       if (i.inews) rec.writtenStories.set(i.inews.key, { slug, show: i.inews.show });
       const print = contentPrint(i);
-      if (print) rec.writtenPrints.add(print);
+      if (print && rec.writtenPrints) rec.writtenPrints.add(print);
+      if (rec.writtenRefreshCounts) {
+        const showKey = i.inews?.show ? `${i.inews.show}|${slug}` : slug;
+        const prior = Number(i.docRefreshCount) || 0;
+        if (isRefreshItem(i)) {
+          const prevCount = rec.writtenRefreshCounts.get(showKey) ?? 0;
+          rec.writtenRefreshCounts.set(showKey, Math.max(prevCount + 1, prior + 1));
+        } else if (!rec.writtenRefreshCounts.has(showKey)) {
+          rec.writtenRefreshCounts.set(showKey, prior);
+        }
+      }
     }
     return actual;
   }
@@ -1095,7 +1179,9 @@
     vanishedWrites,
     SYNC_CONFIRM_MARGIN_MS,
     noteWriteTimes,
+    hasReadySyncWindow,
     confirmSynced,
+    noteOtherSynced,
     holdDeleted,
     matchLabelOf,
     reopenForRewrite,

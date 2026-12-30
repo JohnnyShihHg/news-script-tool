@@ -643,6 +643,7 @@
         writtenSlugs: S.writtenSlugs,
         writtenStories: S.writtenStories,
         writtenPrints: S.writtenPrints,
+        writtenRefreshCounts: S.writtenRefreshCounts,
       }, slugOf, droppedSlugs);
       for (const i of actualOutgoing) {
         const s = slugOf(i);
@@ -650,6 +651,7 @@
       }
       L.noteWriteTimes(actualOutgoing, writeAt, S.writeSync, slugOf);
       App.saveWriteSession();
+      if (wrote && actualOutgoing.length > 0) App.schedulePostWriteSyncCheck?.();
       if (wrote) App.noteWriteForStatusBar(actualOutgoing.length);
       setBanner(
         "compareStatus",
