@@ -13,8 +13,8 @@ use day_ops::{
 };
 #[cfg(test)]
 use media::{
-    cleanup_part_mp4s, iso_day, last_json_line, media_name, old_cutter_hint, trim_previews,
-    valid_iso_day, EveningCutState, FRAME,
+    cleanup_part_mp4s, is_clamped_media, iso_day, last_json_line, media_name, old_cutter_hint,
+    reuse_media, trim_previews, valid_iso_day, EveningCutState, FRAME,
 };
 #[cfg(test)]
 use watch_video::{parse_range, percent_decode, serve_video, watch_view};

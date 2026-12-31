@@ -336,6 +336,7 @@ pub(super) fn write_request(
     });
     let json = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
     crate::atomic_write(&path, &json)?;
+    wake_deliver(root);
     Ok(name)
 }
 

@@ -378,9 +378,11 @@
           if (r.type === "divider") return `<div class="cut-divider">==== ${escapeHtml(r.hour || "？")} ====</div>`;
           const secs = L.cutSeconds(r.rec);
           const deliver = cutDeliverFor(r.slug, r.rec, nowMs);
-          const rowLabel = L.cutLabel(r.rec, S.cutDay.reviews[r.slug], deliver);
+          const req = L.cutRequestState(r.slug, S.cutDay.pending, S.cutDay.results, nowMs);
+          const rowLabel = L.cutLabel(r.rec, S.cutDay.reviews[r.slug], deliver, req);
           const busy = pendingSlugs.has(r.slug) || r.rec.status === "等待中" || deliver.busy;
-          const rowTitle = deliver.text ? ` title="${escapeHtml(deliver.text)}"` : "";
+          const tip = deliver.text || (req.kind === "waiting" ? req.text : "");
+          const rowTitle = tip ? ` title="${escapeHtml(tip)}"` : "";
           return `<button class="cut-row${r.slug === S.cutSelected ? " selected" : ""}${busy ? " cut-row-busy" : ""}${deliver.alert ? " cut-row-alert" : ""}" data-slug="${escapeHtml(r.slug)}"${rowTitle}>
             <span class="mono" title="${escapeHtml(`寫入 ${r.written}`)}">${escapeHtml(L.cutClock(r.rec.start_clock || r.written))}</span>
             <span class="cut-slug">${escapeHtml(r.slug)}</span>
@@ -407,12 +409,13 @@
     const review = S.cutDay.reviews[S.cutSelected];
     const right = review?.verdict === "對";
     const deliver = cutDeliverFor(S.cutSelected, rec);
-    const label = L.cutLabel(rec, review, deliver);
+    const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now());
+    const label = L.cutLabel(rec, review, deliver, req);
     const headTag = el("cutHeadTag");
     if (headTag) {
       headTag.className = `cut-tag cut-${label.kind}`;
       headTag.textContent = label.text;
-      headTag.title = deliver.text || "";
+      headTag.title = deliver.text || (req.kind === "waiting" ? req.text : "");
     }
     const btn = el("cutRightBtn");
     if (btn) {
@@ -457,7 +460,8 @@
       box.innerHTML = `<div class="empty-state">左邊點一則來看成品。</div>`;
       return;
     }
-    const label = L.cutLabel(rec, review);
+    const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now());
+    const label = L.cutLabel(rec, review, null, req);
     const secs = L.cutSeconds(rec);
     const title = L.cutDetailTitle(rec);
     const kv = (k, v) => (v ? `<div class="cut-kv"><small>${k}</small><span>${escapeHtml(String(v))}</span></div>` : "");
@@ -476,7 +480,7 @@
           </div>
           <div class="cut-transport">
             <div class="cut-seg">
-              <button id="cutShowProductBtn">成品</button>
+              <button id="cutShowProductBtn"${rec.output ? "" : " disabled"}>成品</button>
               <button id="cutShowPreviewBtn">ch04</button>
             </div>
             <div class="cut-shuttle-btns">
@@ -504,6 +508,7 @@
             </div>
             <div class="cut-tl-head" id="cutTlHead"><span></span></div>
           </div>
+          <div id="cutClampNotice" class="cut-clamp-notice hidden"></div>
           <div class="cut-hint">J／K／L 倒轉／暫停／快轉（連按至 16x，按住 K＋J／L 慢動作微調）　↑↓ 跳切點　← → 一格　Shift＋← → 一秒　I／O 設起訖　空白 播放　滾輪 平移／Ctrl 縮放</div>
         </div>`
       : "";
@@ -534,6 +539,7 @@
         ${kv("節次", rec.show)}
         ${kv("樣式", rec.style)}
         ${kv("寫入", rec.written)}
+        ${kv("播出時間", rec.aired)}
         ${kv("起訖", rec.start_clock ? `${rec.start_clock} – ${rec.end_clock}` : "")}
         ${kv("長度", secs === null ? "" : `${secs} 秒`)}
         ${kv("2B 帶子", rec.tape_file)}

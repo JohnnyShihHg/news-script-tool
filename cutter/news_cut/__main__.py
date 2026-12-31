@@ -174,27 +174,33 @@ def main() -> int:
             day = date.fromisoformat(a.day)
             segs = day_segments(day, cfg["recording_root"])
             # 監看已經轉好的預覽檔（proxy.py）涵蓋這段就從那裡做：解 540p 比解 1080i 原檔快很多
-            from .proxy import swap
             lo, hi = sec(a.a), sec(a.b)
-            fast = swap(segs, root, lo, hi)
-            if not fast:
-                not_ready = review.preview_not_ready_reason(
-                    segs, lo, hi, day, datetime.now(), cfg.get("recording_settle_seconds", 30)
-                )
-                if not_ready:
-                    emit({"ok": False, "error": not_ready})
-                    return 1
-            src = fast or segs
+            resolved = review.resolve_preview_range(
+                segs, lo, hi, day, datetime.now(), cfg.get("recording_settle_seconds", 30), root
+            )
+            if not resolved["ok"]:
+                emit({"ok": False, "error": resolved["error"]})
+                return 1
+            eff_hi = resolved["hi"]
+            fast = resolved["fast"]
+            src = resolved["src"]
+            clamp_extra: dict = {}
+            if resolved["clamped_to"] is not None:
+                clamp_extra = {
+                    "clamped_to": resolved["clamped_to"],
+                    "clamped_clock": resolved["clamped_clock"],
+                    "clamped_notice": resolved["clamped_notice"],
+                }
             if a.cmd == "preview":
                 from .recording import FRAME, frame_time
                 # 預覽檔每 15 格一個關鍵格：對齊關鍵格直接剪接（約 0.3–0.5 秒）；沒有就照舊從 ch04 做（5–10 秒）
                 if fast:
-                    pv = review.preview_copy(fast, lo, hi, Path(a.out), cfg["ffmpeg"])
+                    pv = review.preview_copy(fast, lo, eff_hi, Path(a.out), cfg["ffmpeg"])
                     out, pv_start, pv_frames, pv_first_pts = pv["out"], pv["start"], pv["frames"], pv["first_pts"]
                 else:
-                    out = review.preview(segs, lo, hi, Path(a.out), cfg["ffmpeg"])
+                    out = review.preview(segs, lo, eff_hi, Path(a.out), cfg["ffmpeg"])
                     pv_start = round(frame_time(segs, lo), 6)
-                    pv_frames = max(round((hi - lo) / FRAME), 1)
+                    pv_frames = max(round((eff_hi - lo) / FRAME), 1)
                     pv_first_pts = 0.0
                 marks: dict = {}
                 if not a.no_marks:
@@ -205,10 +211,11 @@ def main() -> int:
                 # the page counts frames from here (spec §4.4.1): frame i of the clip is start + i × FRAME
                 emit({"ok": True, "out": str(out), "start": pv_start,
                       "frames": pv_frames, "frame": FRAME, "firstPts": pv_first_pts,
-                      "source": "proxy" if fast else "ch04", **marks})
+                      "source": "proxy" if fast else "ch04", **marks, **clamp_extra})
             else:
                 emit({"ok": True, "source": "proxy" if fast else "ch04",
-                      "items": review.thumbs(src, lo, hi, a.count, Path(a.out), cfg["ffmpeg"])})
+                      "items": review.thumbs(src, lo, eff_hi, a.count, Path(a.out), cfg["ffmpeg"]),
+                      **clamp_extra})
             return 0
         except Exception as e:  # noqa: BLE001 — the page shows it
             emit({"ok": False, "error": str(e)})

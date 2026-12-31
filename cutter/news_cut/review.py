@@ -21,11 +21,12 @@ from pathlib import Path
 
 from .recording import (FRAME, HALF_FRAME, NO_WINDOW, archive_old_clip, concat_list, covering, ffmpeg_timeout,
                         ffprobe_keyframes, format_clock, frame_time, open_range_args, read_json_dict,
-                        segments_between, write_json)
+                        ready_until, segments_between, write_json)
 from .render import has_nvenc, render, render_atomic, safe_name
 
 HUMAN = "人工"                 # Record.check of a clip cut by hand: never recomputed
 PREVIEW_DIR = Path(tempfile.gettempdir()) / "news-cut-preview"
+MIN_CLAMPED_PREVIEW_SECONDS = 3.0
 
 
 def load_reviews(root: Path, day: date) -> dict[str, dict]:
@@ -65,10 +66,23 @@ def _pending(folder: Path) -> list[tuple[Path, dict]]:
     return out
 
 
-def _finish(p: Path, result: dict) -> None:
+def pending_request_keys(root: Path, day: date) -> set[str]:
+    """Return rec_keys that currently have an unresolved manual request (including `.wait.json` ones)."""
+    folder = root / "requests" / f"{day:%Y%m%d}"
+    if not folder.is_dir():
+        return set()
+    return {
+        str(o.get("slug") or "").strip()
+        for _p, o in _pending(folder)
+        if str(o.get("slug") or "").strip()
+    }
+
+
+def _finish(p: Path, result: dict, *, now: datetime | None = None) -> None:
     done = p.parent / "done"
     done.mkdir(exist_ok=True)
-    write_json(done / (p.stem + ".result.json"), {**result, "finished": f"{datetime.now():%Y-%m-%d %H:%M:%S}"})
+    ts = now or datetime.now()
+    write_json(done / (p.stem + ".result.json"), {**result, "finished": f"{ts:%Y-%m-%d %H:%M:%S}"})
     os.replace(p, done / p.name)
     wait = p.with_name(p.stem + ".wait.json")
     if wait.exists():
@@ -91,9 +105,9 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
         for p, o in reqs:                       # several for one slug: the last sent wins
             s = o.get("slug", "")
             if s in latest and str(latest[s][1].get("at", "")) <= str(o.get("at", "")):
-                _finish(latest[s][0], {"ok": False, "error": "被較新的重剪需求取代"})
+                _finish(latest[s][0], {"ok": False, "error": "被較新的重剪需求取代"}, now=now)
             elif s in latest:
-                _finish(p, {"ok": False, "error": "被較新的重剪需求取代"})
+                _finish(p, {"ok": False, "error": "被較新的重剪需求取代"}, now=now)
                 continue
             latest[s] = (p, o)
         state = load_state(root, day)
@@ -105,14 +119,14 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
                 # frames (spec §4.4.1 rule 4) win over end: the page counts frames, end is for people
                 end = start + int(o["frames"]) * FRAME if o.get("frames") else float(o["end"])
             except (KeyError, TypeError, ValueError):
-                _finish(p, {"ok": False, "error": "需求檔缺起點或終點"})
+                _finish(p, {"ok": False, "error": "需求檔缺起點或終點"}, now=now)
                 continue
             frames = max(round((end - start) / FRAME), 1)
             if slug not in state:
-                _finish(p, {"ok": False, "error": f"{day:%m/%d} 的剪輯狀態裡沒有 {slug}"})
+                _finish(p, {"ok": False, "error": f"{day:%m/%d} 的剪輯狀態裡沒有 {slug}"}, now=now)
                 continue
             if not 3.0 <= end - start <= 900.0:
-                _finish(p, {"ok": False, "error": f"長度 {end - start:.1f} 秒不在 3～900 秒"})
+                _finish(p, {"ok": False, "error": f"長度 {end - start:.1f} 秒不在 3～900 秒"}, now=now)
                 continue
             if not recording_ready(segs, start, end, day, now, cfg["recording_settle_seconds"]):
                 write_json(p.with_name(p.stem + ".wait.json"), {"waiting": "ch04 錄影還沒錄完這段，錄完自動出片"})
@@ -120,26 +134,42 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
             rec = Record(**state[slug])
             folder_out = root / f"{day:%m%d}" / (rec.show or "未知節次")
             out = folder_out / (safe_name(rec.title or rec.slug) + ".mp4")
-            old = Path(rec.output) if rec.output else None
+            archive_cands: list[Path] = []
+            seen_archive: set[str] = set()
+            for raw_old in (rec.output, rec.replace_old):
+                if not raw_old:
+                    continue
+                cand = Path(raw_old)
+                if not cand.exists():
+                    continue
+                norm = os.path.normcase(str(cand.resolve()))
+                if norm in seen_archive:
+                    continue
+                seen_archive.add(norm)
+                archive_cands.append(cand)
             before = f"{rec.start_clock}–{rec.end_clock}" if rec.start is not None else "沒有成品"
             try:
-                render_atomic(
+                archived = render_atomic(
                     segs, start, end, cfg["bar_png"], out, cfg["ffmpeg"],
                     day_dir=root / f"{day:%m%d}",
-                    archive_paths=(old,) if old else (),
+                    archive_paths=tuple(archive_cands),
                     render_fn=render,
                     archive_fn=archive_old_clip,
+                    log=log,
                 )
             except Exception as e:  # noqa: BLE001 — reported back to the page and the log
-                _finish(p, {"ok": False, "error": f"出片失敗：{e}"})
+                _finish(p, {"ok": False, "error": f"出片失敗：{e}"}, now=now)
                 log(f"人工重剪失敗 {slug}：{e}")
                 continue
             by = o.get("by", "")
             rec.start, rec.end = round(start, 3), round(end, 3)
             rec.start_clock, rec.end_clock = format_clock(start), format_clock(end)
             rec.status, rec.reason, rec.check, rec.output = DONE, "", HUMAN, str(out)
+            rec.hold, rec.replace_old = False, ""
             rec.picture_end = None
-            rec.finished = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+            rec.finished = f"{now:%Y-%m-%d %H:%M:%S}"
+            if archived:
+                rec.notes.append(f"舊版已移至 舊版\\{'、'.join(a.name for a in archived)}")
             rec.notes.append(f"人工重剪（{by} {o.get('at', '')}，原本 {before}）")
             try:
                 fc = frame_check(segs, start, frames, out, cfg["ffmpeg"])
@@ -152,7 +182,7 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
             changed = True
             cut += 1
             _finish(p, {"ok": True, "output": str(out), "start": rec.start, "end": rec.end, "frames": frames,
-                        "frame_check": fc})
+                        "frame_check": fc}, now=now)
             _clear_deliver_stop(root, day, slug)
             log(f"人工重剪 {slug} {rec.start_clock}-{rec.end_clock} → {out}")
         if changed:
@@ -292,6 +322,48 @@ def preview_not_ready_reason(segs, a: float, b: float, day: date, now: datetime,
     if now < ready_at:
         return f"ch04 錄影檔還沒有資料（該段錄影中，預計 {ready_at:%H:%M} 封檔後可預覽，請稍後重試）"
     return ""
+
+
+def resolve_preview_range(
+    segs,
+    lo: float,
+    hi: float,
+    day: date,
+    now: datetime,
+    settle: float,
+    root: Path,
+) -> dict:
+    """Resolve effective preview/thumbs range `[lo, eff_hi]`, clamping tail to latest sealed segment."""
+    from .proxy import swap
+
+    fast = swap(segs, root, lo, hi)
+    if fast:
+        return {
+            "ok": True, "lo": lo, "hi": hi, "fast": fast, "src": fast,
+            "clamped_to": None, "clamped_clock": "", "clamped_notice": "",
+        }
+    not_ready = preview_not_ready_reason(segs, lo, hi, day, now, settle)
+    if not not_ready:
+        return {
+            "ok": True, "lo": lo, "hi": hi, "fast": None, "src": segs,
+            "clamped_to": None, "clamped_clock": "", "clamped_notice": "",
+        }
+    ru = ready_until(segs, lo, day, now, settle)
+    if ru is not None and ru < hi and (ru - lo) >= MIN_CLAMPED_PREVIEW_SECONDS:
+        eff_hi = ru
+        fast_clamped = swap(segs, root, lo, eff_hi)
+        midnight = datetime.combine(day, datetime.min.time())
+        clock_dt = midnight + timedelta(seconds=eff_hi)
+        clamped_clock = f"{clock_dt:%H:%M:%S}"
+        if now < midnight + timedelta(seconds=eff_hi + 600 + settle):
+            notice = f"{clamped_clock} 之後仍在錄影封檔中，目前已載入至最新封檔位置"
+        else:
+            notice = f"{clamped_clock} 之後缺少錄影檔，目前已載入至最後可用位置"
+        return {
+            "ok": True, "lo": lo, "hi": eff_hi, "fast": fast_clamped, "src": fast_clamped or segs,
+            "clamped_to": round(eff_hi, 3), "clamped_clock": clamped_clock, "clamped_notice": notice,
+        }
+    return {"ok": False, "error": not_ready}
 
 
 def _ffmpeg_error_message(exc: subprocess.CalledProcessError) -> str:

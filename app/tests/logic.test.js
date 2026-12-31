@@ -2399,8 +2399,13 @@ test("cut timeline for 不出片: a rough range people can cut by hand, and 移�
   // 有自動猜的位置就從那裡；沒帶長用 90 秒
   assert.equal(L.cutEditForRecord({ status: "不出片", written: "13:42:48", guess: 48000 }).origin, 48000);
   assert.equal(Math.round((L.cutEditForRecord({ status: "不出片", written: "13:42:48" }).outF + 1) * L.CUT_FRAME), 90);
-  // 等待中不給時間軸；不處理允許預設範圍手動定位重剪；有成品的照舊
-  assert.equal(L.cutEditForRecord({ status: "等待中", written: "13:42:48" }), null);
+  // 等待中與不處理皆允許預設範圍手動定位介入；有成品的照舊
+  const waiting = L.cutEditForRecord({ status: "等待中", written: "13:42:48" });
+  assert.ok(waiting);
+  assert.equal(waiting.origin, 13 * 3600 + 42 * 60 + 48);
+  assert.equal(waiting.rough, true);
+  assert.equal(Math.round((waiting.outF + 1) * L.CUT_FRAME), 90);
+  assert.equal(L.cutEditForRecord({ status: "等待中", written: "" }), null);
   const skipped = L.cutEditForRecord({ status: "不處理", written: "19:25:33" });
   assert.ok(skipped);
   assert.equal(skipped.origin, 19 * 3600 + 25 * 60 + 33);
@@ -5664,6 +5669,112 @@ test("720p 防抖動回歸檢查：單列 topbar／cut-transport、隱藏捲軸 
   assert.match(inewsAutoJs, /keepBanner:\s*true/);
   assert.match(scriptListJs, /lastListRowsHtml/);
   assert.match(scriptListJs, /lastEditorHtml/);
+});
+
+test("waiting manual cut: anchor priority, untouchedRough edit preservation, tail clamp notice, and pending lock labels", () => {
+  // Anchor priority: guess > aired > written (supports 24:xx cross-midnight strings and numbers)
+  const wGuess = L.cutEditForRecord({
+    status: "等待中",
+    guess: 79200,
+    aired: "22:05:10",
+    written: "22:08:00",
+    tape_seconds: 120,
+    start: null,
+    end: null,
+  });
+  assert.ok(wGuess);
+  assert.equal(wGuess.origin, 79200);
+  assert.equal(wGuess.rough, true);
+  assert.equal(wGuess.untouchedRough, true);
+  assert.equal(Math.round((wGuess.outF + 1) * L.CUT_FRAME), 120);
+  assert.equal(L.cutEdited(wGuess), true, "等待中初始粗糙範圍應可直接按送出");
+  assert.equal(L.cutHasUnsubmittedEdit(wGuess, "合成甲2200", null), false, "未拉動頭尾前不應擋切換稿件或輪詢更新");
+
+  // Moving edge or cutEditMoveTo marks it as a genuine unsubmitted edit
+  const dragged = L.cutSetEdge(wGuess, "in", wGuess.inF + 10);
+  assert.equal(L.cutHasUnsubmittedEdit(dragged, "合成甲2200", null), true);
+  const moved = L.cutEditMoveTo(wGuess, L.cutParseClock("22:03:00"));
+  assert.equal(L.cutHasUnsubmittedEdit(moved, "合成甲2200", null), true);
+
+  // aired string (including 24:xx) wins over written when guess is absent
+  const wAired = L.cutEditForRecord({
+    status: "等待中",
+    aired: "24:05:10",
+    written: "24:08:00",
+    tape_seconds: 0,
+    start: null,
+    end: null,
+  });
+  assert.ok(wAired);
+  assert.equal(wAired.origin, 24 * 3600 + 5 * 60 + 10);
+  assert.equal(Math.round((wAired.outF + 1) * L.CUT_FRAME), 90);
+  assert.ok(Number.isFinite(L.cutRequestOf(wAired).start));
+  assert.ok(Number.isFinite(L.cutRequestOf(wAired).end));
+
+  // written fallback when guess and aired are absent
+  const wWritten = L.cutEditForRecord({
+    status: "等待中",
+    written: "22:08:00",
+    start: null,
+    end: null,
+  });
+  assert.ok(wWritten);
+  assert.equal(wWritten.origin, 22 * 3600 + 8 * 60);
+
+  // Numeric aired anchor works too
+  const wAiredNum = L.cutEditForRecord({
+    status: "等待中",
+    aired: 79500,
+    written: "22:08:00",
+  });
+  assert.equal(wAiredNum.origin, 79500);
+
+  // All anchors missing -> null (no NaN)
+  assert.equal(L.cutEditForRecord({ status: "等待中", written: "" }), null);
+  assert.equal(L.cutEditForRecord({ status: "等待中" }), null);
+
+  // Tail clamping notice & retry eligibility
+  assert.equal(
+    L.cutPreviewClampNotice({ clampedTo: 79200, clampedClock: "22:00:00", clampedNotice: "22:00:00 之後仍在錄影封檔中，目前已載入至最新封檔位置" }),
+    "22:00:00 之後仍在錄影封檔中，目前已載入至最新封檔位置",
+  );
+  assert.equal(
+    L.cutPreviewClampNotice({ clampedTo: 79200, clampedClock: "22:00:00" }),
+    "22:00:00 之後仍在錄影封檔中，目前已載入至最新封檔位置",
+  );
+  assert.equal(L.cutPreviewClampNotice({}), "");
+  assert.equal(L.cutShouldRetryPreview({ pv: { clampedTo: 79200 }, edit: wGuess }), true);
+
+  // Pending manual request waiting for recording seal shows range, label, and stepper text
+  const nowMs = Date.parse("2026-12-31T22:10:00");
+  const reqWait = L.cutRequestState(
+    "合成等待2200",
+    [{
+      slug: "合成等待2200",
+      at: "2026-12-31 22:08:00",
+      start: 79500,
+      end: 79560,
+      waiting: "ch04 錄影還沒錄完這段，錄完自動出片",
+    }],
+    {},
+    nowMs,
+  );
+  assert.equal(reqWait.kind, "waiting");
+  assert.equal(reqWait.waitingRecording, true);
+  assert.match(reqWait.text, /等錄影/);
+  assert.match(reqWait.text, /22:05:00/);
+  assert.match(reqWait.text, /22:06:00/);
+
+  assert.deepEqual(
+    L.cutLabel({ status: "等待中" }, null, null, reqWait),
+    { text: "等封檔出片", kind: "wait" },
+  );
+  assert.deepEqual(
+    L.cutLabel({ status: "等待中" }, null, null, { kind: "waiting", waitingRecording: false, text: "出片中…" }),
+    { text: "出片中", kind: "moving" },
+  );
+  const prog = L.cutProgressState({ status: "等待中" }, null, reqWait);
+  assert.match(prog.sub, /已鎖定人工剪點/);
 });
 
 

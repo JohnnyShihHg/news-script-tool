@@ -24,7 +24,7 @@ from .index import Index, Row, cache_path, index_segment
 from .recording import (DEFAULT_FFMPEG, DEFAULT_ROOT, Segment, archive_old_clip, covering, day_segments,
                         format_clock, list_segments, read_json_dict, ready_until, recording_ready, write_json)
 from .render import render, render_atomic, safe_name
-from .review import HUMAN, apply_requests, cleanup, load_reviews, promote_confirmed
+from .review import HUMAN, apply_requests, cleanup, load_reviews, pending_request_keys, promote_confirmed
 from .rundown import (DEFAULT_DIR as RUNDOWN_DIR, RundownStory, bar_score, find_story, load_json,
                       load_rundowns, load_tops, pick_version, story_bars)
 from .watch import (WATCH_BEAT_SECONDS, WATCH_FRESH_SECONDS, WATCH_LOOKBACK_MINUTES, WATCH_STATUS, WATCH_STOP,
@@ -68,6 +68,39 @@ def _same_airing_already_cut(ev: sources.WriteEvent, prev_rec: Record, day: date
     return day_clock(ev.aired, day) <= prev_rec.written
 
 
+def _parse_finished_dt(finished: str) -> datetime | None:
+    """Parse `Record.finished` ('YYYY-MM-DD HH:MM:SS') into datetime, or None if invalid/missing."""
+    text = str(finished or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text[:19], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _protected_reair_key(reair_key: str, old: dict[str, dict], pending_reqs: set[str]) -> bool:
+    """True when a cross-show key `slug｜show` holds a manual/completed/pending clip and must not fold."""
+    if reair_key in pending_reqs:
+        return True
+    existing = old.get(reair_key)
+    if not existing:
+        return False
+    return existing.get("check") == HUMAN or existing.get("status") == DONE
+
+
+def _is_orphan_auto_wait(reair_key: str, on_file: dict[str, dict], pending_reqs: set[str]) -> bool:
+    """True when `slug｜show` is a pure automatic WAIT record with no pending manual request."""
+    if reair_key in pending_reqs:
+        return False
+    existing = on_file.get(reair_key)
+    if not existing:
+        return False
+    return existing.get("status") == WAIT and existing.get("check") != HUMAN
+
+
 def _same_show_refresh_reason(
     ev: sources.WriteEvent,
     prev_rec: Record,
@@ -78,12 +111,25 @@ def _same_show_refresh_reason(
     """Why a second write of the same slug in the same show is a real 抓新 (empty = treat as re-paste)."""
     if prev_rec.status == SKIP or day_clock(ev.when, day) <= prev_rec.written:
         return ""
-    prev_dt = _clock_to_dt(day, prev_rec.written)
-    newer_tape = _has_newer_tape(tp, prev_rec, day)
+    if prev_rec.check == HUMAN:
+        finished_dt = _parse_finished_dt(prev_rec.finished)
+        if finished_dt is not None:
+            if ev.when <= finished_dt:
+                return ""
+            newer_tape = bool(tp is not None and tp.file and tp.modified > finished_dt)
+            has_refresh = bool(ev.refresh or sources.has_refresh_near(refreshes, ev.slug, ev.when, after=finished_dt))
+        else:
+            prev_dt = _clock_to_dt(day, prev_rec.written)
+            newer_tape = _has_newer_tape(tp, prev_rec, day)
+            has_refresh = bool(ev.refresh or sources.has_refresh_near(refreshes, ev.slug, ev.when, after=prev_dt))
+    else:
+        prev_dt = _clock_to_dt(day, prev_rec.written)
+        newer_tape = _has_newer_tape(tp, prev_rec, day)
+        has_refresh = bool(ev.refresh or sources.has_refresh_near(refreshes, ev.slug, ev.when, after=prev_dt))
     if not newer_tape and _same_airing_already_cut(ev, prev_rec, day):
         return ""
     reasons: list[str] = []
-    if ev.refresh or sources.has_refresh_near(refreshes, ev.slug, ev.when, after=prev_dt):
+    if has_refresh:
         reasons.append("文稿標記抓新")
     if newer_tape:
         reasons.append(f"2B 新帶 {tp.seconds:.1f} 秒")
@@ -166,6 +212,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     old = load_state(root, day)
     # Keep earlier records already on file so a later `since` start never drops prior clips or manual cuts.
     on_file = dict(old)
+    pending_reqs = pending_request_keys(root, day)
     if redo:
         old = {k: v for k, v in old.items() if v.get("check") == HUMAN}
     prev = {ev.slug: {"written": f"{ev.when:%H:%M:%S}"}
@@ -254,6 +301,7 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     ev_of_rec: dict[int, sources.WriteEvent] = {}
     replace_old: dict[str, str] = {}
     prev_done: dict[str, dict] = {}
+    absorbed_keys: set[str] = set()
     for ev, (hint, air, used_air, r, r_notes) in zip(events, ev_hints):
         retry = False
         refresh_note = ""
@@ -263,17 +311,28 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         if ev.slug in last_key:
             p = recs[last_key[ev.slug]]
             sec = ev_show
-            if p.status == NOCLIP and p.reason.startswith(NOT_SEEN) and ev_clock > p.written:
+            reair_key = f"{ev.slug}｜{sec}" if (cfg["cut_reairs"] and sec and sec != p.show) else ""
+            if p.status == NOCLIP and p.reason.startswith(NOT_SEEN) and ev_clock > p.written \
+                    and last_key[ev.slug] not in pending_reqs:
                 # Earlier write was an unaired backup; later write means it actually aired.
-                key = last_key[ev.slug]
-                del recs[key]
-                retry = True
+                # Rule A: never fold back over a HUMAN/DONE/pending cross-show key.
+                if reair_key and _protected_reair_key(reair_key, old, pending_reqs):
+                    key = reair_key
+                else:
+                    key = last_key[ev.slug]
+                    del recs[key]
+                    retry = True
+                    # Rule B: clean up superseded automatic orphan WAIT under `slug｜節次`.
+                    if reair_key and reair_key != key and _is_orphan_auto_wait(reair_key, on_file, pending_reqs):
+                        absorbed_keys.add(reair_key)
             elif cfg["cut_reairs"] and sec and p.show and sec != p.show and p.status != SKIP:
                 # Cross-show re-air: track separately as `slug｜節次`.
                 key = f"{ev.slug}｜{sec}"
             else:
                 key = last_key[ev.slug]
             if not retry and key in recs:
+                if key in pending_reqs:
+                    continue
                 p_cur = recs[key]
                 saved = old.get(key)
                 note = _prepare_same_show_refresh(key, p_cur, asdict(p_cur), ev, tapes, refreshes, day,
@@ -290,11 +349,23 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 retry = True
         elif cfg["cut_reairs"]:
             q, sec = old.get(ev.slug), ev_show
+            reair_key = f"{ev.slug}｜{sec}" if sec else ""
             if q and q.get("show") and sec and q["show"] != sec and q.get("status") != SKIP \
-                    and str(q.get("written", "")) < ev_clock \
-                    and not (q.get("status") == NOCLIP and str(q.get("reason", "")).startswith(NOT_SEEN)):
-                key = f"{ev.slug}｜{sec}"
+                    and str(q.get("written", "")) < ev_clock:
+                q_not_seen = q.get("status") == NOCLIP and str(q.get("reason", "")).startswith(NOT_SEEN)
+                if not q_not_seen or ev.slug in pending_reqs \
+                        or (reair_key and _protected_reair_key(reair_key, old, pending_reqs)):
+                    key = reair_key
+                elif reair_key and _is_orphan_auto_wait(reair_key, on_file, pending_reqs):
+                    absorbed_keys.add(reair_key)
+            elif key == ev.slug and reair_key and q and q.get("show") == sec \
+                    and reair_key not in recs and _is_orphan_auto_wait(reair_key, on_file, pending_reqs):
+                absorbed_keys.add(reair_key)
         if only and ev.slug not in only:
+            continue
+        if key in pending_reqs and key in on_file:
+            last_key[ev.slug] = key
+            recs[key] = Record(**on_file[key])
             continue
         o = None if retry else old.get(key)
         if o and str(o.get("written", "")) > ev_clock:
@@ -316,7 +387,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             recs[key] = Record(**o)
             continue
         rec = Record(ev.slug, ev_clock, ev.manual, title=found.get(ev.slug, ("", ""))[1],
-                     updated=f"{now:%Y-%m-%d %H:%M:%S}", replace_old=replace_old.get(key, ""))
+                     updated=f"{now:%Y-%m-%d %H:%M:%S}", replace_old=replace_old.get(key, ""),
+                     aired=day_clock(air, day) if air is not None else "")
         if refresh_note:
             rec.notes.append(refresh_note)
         recs[key] = rec
@@ -665,14 +737,30 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
                 folder = folder / "待確認"
             jobs.append((rec, folder / (rec.show or "未知節次") / (safe_name(rec.title or rec.slug) + ".mp4")))
 
+    # C1 in-flight yield #1: re-check pending manual requests before rendering jobs.
+    live_pending = pending_request_keys(root, day)
+    key_of_rec = {id(v): k for k, v in recs.items()}
+    if live_pending:
+        jobs = [job for job in jobs if key_of_rec.get(id(job[0]), job[0].slug) not in live_pending]
+        for k in list(live_pending):
+            if k not in recs:
+                continue
+            if k in on_file:
+                recs[k] = Record(**on_file[k])
+            else:
+                recs.pop(k, None)
+            log(f"偵測到人工重剪需求，自動剪輯讓路：{k}")
+
     if cfg["render"]:
         reviews = load_reviews(root, day)
         for k, v in recs.items():
+            if k in live_pending:
+                continue
             if v.hold and v.status == DONE and not v.output and v.start is not None and v.end is not None and \
                     (reviews.get(k) or {}).get("verdict") == "對":
                 jobs.append((v, root / f"{day:%m%d}" / (v.show or "未知節次") / (safe_name(v.title or v.slug) + ".mp4")))
         for k, raw in on_file.items():
-            if k in recs:
+            if k in recs or k in live_pending:
                 continue
             if only and raw.get("slug") not in only:
                 continue
@@ -689,6 +777,9 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     def output(job) -> None:
         rec, out = job
         rec_key = key_of_rec.get(id(rec), rec.slug)
+        if rec_key in pending_request_keys(root, day):
+            log(f"偵測到人工重剪需求，取消自動輸出：{rec_key}")
+            return
         old_out = replace_old.get(rec_key, "")
         try:
             archived = render_atomic(
@@ -713,7 +804,16 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     with ThreadPoolExecutor(max(1, cfg["render_threads"])) as ex:
         list(ex.map(output, jobs))
     rendered_keys = {key_of_rec.get(id(rec), rec.slug) for rec, _ in jobs}
+    # C1 in-flight yield #3: re-check pending manual requests before finalizing/saving state.
+    final_pending = pending_request_keys(root, day)
+    for k in final_pending:
+        if k in on_file:
+            recs[k] = Record(**on_file[k])
+        else:
+            recs.pop(k, None)
     for k, r in list(recs.items()):
+        if k in final_pending:
+            continue
         if r.status in (NOCLIP, SKIP) and k in prev_done and not r.reason.startswith("不上網"):
             old_out_p = prev_done[k].get("output") or ""
             if old_out_p and Path(old_out_p).exists():
@@ -740,7 +840,8 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
         for r in recs.values():
             log(f"[測試] {r.slug} {r.status} {r.start_clock}-{r.end_clock} {r.reason} {'；'.join(r.notes)}")
         return recs
-    kept = keep_unjudged(on_file, recs)
+    drop_keys = absorbed_keys - final_pending
+    kept = keep_unjudged(on_file, recs, drop_keys=drop_keys)
     if collab_titles:
         sync_collab_titles(
             kept, collab_titles, log,
@@ -764,8 +865,11 @@ def render_confirmed_holds(
     """Render `hold=True` clips confirmed 「對」 after `process_day()` no longer re-evaluates them."""
     if not cfg.get("render", True):
         return False
+    pending_reqs = pending_request_keys(root, day)
     targets: list[tuple[str, Record]] = []
     for k, raw in st.items():
+        if k in pending_reqs:
+            continue
         if (reviews.get(k) or {}).get("verdict") != "對":
             continue
         rec = Record(**raw)
@@ -910,9 +1014,14 @@ def _resolve_search_hint(ev: sources.WriteEvent, airs: dict[str, list[tuple[date
     return hint, air, False
 
 
-def keep_unjudged(on_file: dict[str, dict], recs: dict[str, Record]) -> dict[str, Record]:
+def keep_unjudged(
+    on_file: dict[str, dict],
+    recs: dict[str, Record],
+    drop_keys: set[str] | None = None,
+) -> dict[str, Record]:
     """Merge this round's records with prior records on file that were not re-judged."""
-    out = {k: Record(**v) for k, v in on_file.items() if k not in recs}
+    dropped = drop_keys or set()
+    out = {k: Record(**v) for k, v in on_file.items() if k not in recs and k not in dropped}
     out.update(recs)
     return out
 

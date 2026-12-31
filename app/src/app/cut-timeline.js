@@ -143,10 +143,14 @@
       .then((r) => {
         if (S.cutThumbs?.token !== token) return;
         const items = (r.items || []).map((it) => ({
-          url: convertFileSrc(`${r.dir}\\${it.file}`, "cutvideo"),
+          url: `${convertFileSrc(`${r.dir}\\${it.file}`, "cutvideo")}?t=${token}`,
           f: Math.round((it.t - edit.origin) / L.CUT_FRAME),
         }));
-        S.cutThumbs = { token, items };
+        S.cutThumbs = {
+          token,
+          items,
+          clampedTo: Number.isFinite(r.clamped_to) ? r.clamped_to : null,
+        };
         renderCutTimeline();
       })
       .catch((err) => {
@@ -159,15 +163,22 @@
       .then((r) => {
         if (S.cutPv?.token !== token || !S.cutEdit) return;
         const map = L.cutPreviewMap(S.cutEdit, r);
+        const clampedTo = Number.isFinite(r.clamped_to) ? r.clamped_to : null;
         S.cutPv = {
           token,
-          url: convertFileSrc(r.out, "cutvideo"),
+          url: `${convertFileSrc(r.out, "cutvideo")}?t=${token}`,
           map,
           ready: false,
           shots: [],
           wave: "",
           source: r.source || "",
+          clampedTo,
+          clampedClock: r.clamped_clock || "",
+          clampedNotice: r.clamped_notice || "",
         };
+        if (clampedTo !== null && map.frames > 0 && S.cutEdit.head >= map.offset + map.frames) {
+          S.cutEdit = L.cutSetHead(S.cutEdit, Math.max(map.offset, map.offset + map.frames - 1));
+        }
         if (S.cutPlayer === "preview") cutUsePreview();
         renderCutTimeline();
         const slug = S.cutSelected;
@@ -175,7 +186,7 @@
           .then((m) => {
             if (S.cutPv?.token !== token) return;
             S.cutPv.shots = (m.cuts || []).map((c) => c + map.offset);
-            S.cutPv.wave = m.wave ? convertFileSrc(m.wave, "cutvideo") : "";
+            S.cutPv.wave = m.wave ? `${convertFileSrc(m.wave, "cutvideo")}?t=${token}` : "";
             renderCutTimeline();
           })
           .catch((err) => logDecision(`[剪輯] 鏡頭切點／波形沒做出來：${slug}　${err}`));
@@ -789,9 +800,13 @@
       strip.dataset.sig = thumbSig;
       if (S.cutThumbs?.items?.length) {
         const items = S.cutThumbs.items;
+        const clampEnd = Number.isFinite(S.cutThumbs.clampedTo)
+          ? Math.round((S.cutThumbs.clampedTo - edit.origin) / L.CUT_FRAME)
+          : edit.view.b + 1;
+        const tailEnd = Math.min(edit.view.b + 1, Math.max(clampEnd, items[items.length - 1].f + 1));
         strip.innerHTML = items
           .map((it, i) => {
-            const next = i + 1 < items.length ? items[i + 1].f : edit.view.b + 1;
+            const next = i + 1 < items.length ? items[i + 1].f : tailEnd;
             return `<img alt="" src="${escapeHtml(it.url)}" data-left="${pct(it.f)}" data-width="${(pos(next) - pos(it.f)).toFixed(4)}%">`;
           })
           .join("");
@@ -860,19 +875,33 @@
     el("cutMonitorSrc").textContent = S.cutPlayer === "preview" ? "ch04 預覽" : "成品";
     renderCutShuttleUi();
 
+    const curRec = S.cutDay.state[S.cutSelected];
     const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now());
     const busy = req.kind === "waiting" || req.kind === "stale";
     const mismatch = S.cutShownFrame && S.cutShownFrame.got !== null && S.cutShownFrame.got !== S.cutShownFrame.want;
     const recut = el("cutRecutBtn");
     recut.disabled = !edited || busy || mismatch;
     recut.classList.toggle("primary", edited && !busy && !mismatch);
-    recut.title = busy ? "上一個重剪需求還在處理" : mismatch ? "預覽畫面的格號跟時間軸對不上，不能送出" : "用時間軸上的起訖重新輸出影片（舊成品搬到 舊版\\）";
+    recut.title = busy
+      ? "上一個重剪需求還在處理"
+      : mismatch
+        ? "預覽畫面的格號跟時間軸對不上，不能送出"
+        : curRec?.status === "等待中"
+          ? "直接用時間軸上的起訖手動出片並鎖定為人工（區間未封檔則排隊等封檔後自動出片）"
+          : "用時間軸上的起訖重新輸出影片（舊成品搬到 舊版\\）";
     el("cutUndoBtn").disabled = !edited;
     const canWiden = L.cutCanWiden(edit);
     el("cutWidenBtn").disabled = !canWiden;
     el("cutWidenBtn").title = canWiden ? "時間軸前後各多 30 秒（起點錯很多時用）" : "已達預覽最大範圍上限（20 分鐘）";
+    el("cutShowProductBtn").disabled = !curRec?.output;
     el("cutShowProductBtn").classList.toggle("active", S.cutPlayer === "product");
     el("cutShowPreviewBtn").classList.toggle("active", S.cutPlayer === "preview");
+    const clampEl = el("cutClampNotice");
+    if (clampEl) {
+      const clampText = S.cutPlayer === "preview" ? L.cutPreviewClampNotice(S.cutPv) : "";
+      clampEl.textContent = clampText;
+      clampEl.classList.toggle("hidden", !clampText);
+    }
     renderCutFrameNote();
   }
 

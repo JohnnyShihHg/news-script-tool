@@ -118,12 +118,20 @@ pub(super) fn media_name(kind: &str, day: &str, from: f64, to: f64, count: u32) 
     format!("{kind}{day}_{}_{}_{count}", ms(from), ms(to))
 }
 
+/// 判斷預覽或縮圖結果是否因錄影未封檔而被尾端截斷（不得永久快取）。
+pub(super) fn is_clamped_media(v: &serde_json::Value) -> bool {
+    v.get("clamped_to").is_some_and(|x| !x.is_null())
+}
+
 /// 做過的結果（`memo`）和檔案都還在就直接重用，並更新時間避免被當成舊檔清除。
-fn reuse_media(memo: &Path, file: &Path) -> Option<serde_json::Value> {
+pub(super) fn reuse_media(memo: &Path, file: &Path) -> Option<serde_json::Value> {
     if !file.exists() {
         return None;
     }
     let v = read_json(memo).ok()?;
+    if is_clamped_media(&v) {
+        return None;
+    }
     let now = std::time::SystemTime::now();
     for p in [memo, file] {
         let touched = std::fs::File::options().write(true).open(p).and_then(|f| f.set_modified(now));
@@ -134,6 +142,14 @@ fn reuse_media(memo: &Path, file: &Path) -> Option<serde_json::Value> {
         }
     }
     Some(v)
+}
+
+fn remove_stale_file(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("[剪輯] 清理過期快取檔失敗：{}：{e}", path.display());
+        }
+    }
 }
 
 fn remember_media(memo: &Path, v: &serde_json::Value) {
@@ -420,10 +436,16 @@ pub async fn cut_preview(
         // 切點／波形另外由 cut_marks 做，讓預覽片段先回傳播放。
         "--no-marks".into(),
     ];
+    let marks_memo = dir.join(format!("{name}.marks.json"));
     tauri::async_runtime::spawn_blocking(move || {
         trim_previews(&dir, KEEP_PREVIEWS);
         let v = run_news_cut(&cutter, &args)?;
-        remember_media(&memo, &v);
+        remove_stale_file(&marks_memo);
+        if is_clamped_media(&v) {
+            remove_stale_file(&memo);
+        } else {
+            remember_media(&memo, &v);
+        }
         Ok(v)
     })
     .await
@@ -502,7 +524,11 @@ pub async fn cut_thumbs(
         if let Some(o) = v.as_object_mut() {
             o.insert("dir".into(), out.display().to_string().into());
         }
-        remember_media(&memo, &v);
+        if is_clamped_media(&v) {
+            remove_stale_file(&memo);
+        } else {
+            remember_media(&memo, &v);
+        }
         Ok(v)
     })
     .await

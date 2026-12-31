@@ -609,3 +609,46 @@ fn evening_cut_state_prevents_overlap_and_tracks_cancel() {
     st.clear_if_pid(1234);
     assert_eq!(st.take_for_cancel(), None);
 }
+
+#[test]
+fn write_request_creates_wake_flag() {
+    let root = temp_root("req-wake");
+    write_request(
+        &root,
+        "20261231",
+        "合成喚醒2200",
+        79500.0,
+        1800,
+        &sender("1", "2026-12-31 22:05:00"),
+    )
+    .unwrap();
+    assert!(root.join("delivered").join(".wake").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn reuse_media_skips_clamped_memos_and_reuses_normal_memos() {
+    let dir = temp_root("clamped-memo");
+    let media_file = dir.join("pv.mp4");
+    std::fs::write(&media_file, b"mp4").unwrap();
+
+    let memo_clamped = dir.join("pv_clamped.json");
+    let clamped_val = serde_json::json!({ "ok": true, "out": "pv.mp4", "clamped_to": 79200.0 });
+    std::fs::write(&memo_clamped, clamped_val.to_string()).unwrap();
+    assert!(is_clamped_media(&clamped_val));
+    assert!(reuse_media(&memo_clamped, &media_file).is_none());
+
+    let memo_null = dir.join("pv_null.json");
+    let null_val = serde_json::json!({ "ok": true, "out": "pv.mp4", "clamped_to": null });
+    std::fs::write(&memo_null, null_val.to_string()).unwrap();
+    assert!(!is_clamped_media(&null_val));
+    assert!(reuse_media(&memo_null, &media_file).is_some());
+
+    let memo_ok = dir.join("pv_ok.json");
+    let ok_val = serde_json::json!({ "ok": true, "out": "pv.mp4" });
+    std::fs::write(&memo_ok, ok_val.to_string()).unwrap();
+    assert!(!is_clamped_media(&ok_val));
+    assert!(reuse_media(&memo_ok, &media_file).is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

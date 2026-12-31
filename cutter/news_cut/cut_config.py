@@ -227,6 +227,7 @@ class Record:
     check: str = ""                  # 2B tail frame check: "對上" / "對不上" / ""
     hold: bool = False               # 前一天寫過又抓新：只算起訖不出片，剪輯頁按「對」才出片
     replace_old: str = ""            # 同節次抓新跨 WAIT 輪次保留的舊成品路徑，成功出片時歸檔進 舊版\
+    aired: str = ""                  # 播出時間（HH:MM:SS，跨午夜 >= 24），供等待中手動介入定位
 
 
 class Logger:
