@@ -795,7 +795,7 @@ def _other_row(
     """This keyframe's bar is clearly some other story's (not this one's, not the temperature box)."""
     if _same_live_credit(r, credit_samples):
         return False
-    t = WEATHER_RE.sub("", r.text)
+    t = re.sub(r"[^\w]|_", "", WEATHER_RE.sub("", r.text))
     cjk = sum("一" <= c <= "鿿" for c in t)
     return (len(t) >= cfg["others_min_chars"] and cjk >= 0.6 * len(t)
             and row_score(texts, r, cfg) < cfg["match_min"])
@@ -927,7 +927,15 @@ def cut_bs(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, hint
                      f"{end - start:.0f} 秒" + ("" if cuts else "（結尾找不到切換，用最後一格）"))
 
 
-def _transitions(segs: list[Segment], lo: float, hi: float, work: Path, cfg: dict) -> list[tuple[float, float, float]]:
+def _transitions(
+    segs: list[Segment],
+    lo: float,
+    hi: float,
+    work: Path,
+    cfg: dict,
+    *,
+    dissolve: str = "",
+) -> list[tuple[float, float, float]]:
     """Cuts and short dissolves/wipes in [lo, hi], every frame: (first new frame, last changing frame, peak)."""
     if hi - lo < 0.1:
         return []
@@ -954,6 +962,25 @@ def _transitions(segs: list[Segment], lo: float, hi: float, work: Path, cfg: dic
         if len(run) <= cfg["live_cut_frames"] and max(d for _, d in run) >= cfg["live_cut_min"]:
             out.append((run[0][0], run[-1][0], max(d for _, d in run)))
         i = j + 1
+    if dissolve == "include" or (dissolve == "fallback" and not out):
+        extra, i = [], 0
+        while i < len(diffs):
+            if diffs[i][1] < 6.0:
+                i += 1
+                continue
+            j = i
+            while j + 1 < len(diffs) and diffs[j + 1][1] >= 6.0:
+                j += 1
+            run = diffs[i:j + 1]
+            peak = max(d for _, d in run)
+            total = sum(d for _, d in run)
+            if 3 <= len(run) <= 12 and peak >= 8.5 and total >= 40.0:
+                r0, r1 = run[0][0], run[-1][0]
+                if not any(r0 <= e1 + 0.05 and r1 >= e0 - 0.05 for e0, e1, _ in out):
+                    extra.append((r0, r1, peak))
+            i = j + 1
+        if extra:
+            out = sorted(out + extra, key=lambda x: x[0])
     return out
 
 
@@ -1023,7 +1050,14 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
             cred = next((r for r in rows if start <= r.t <= start + 60.0
                          and any(w in r.credit for w in cfg["live_credit_words"])), None)
             if cred is not None:
-                cuts = _transitions(segs, max(start + 1.0, cred.t - 4.6), cred.t + 0.1, work, cfg) if cred.t - start > 3.0 else []
+                lead_before = [r for r in rows if start <= r.t < cred.t and (r.dual or r.credit.startswith("BR"))]
+                search_lo = max(start + 1.0, lead_before[-1].t if lead_before else 0.0, cred.t - 4.6)
+                search_hi = cred.t + 0.8
+                cuts = (
+                    _transitions(segs, search_lo, search_hi, work, cfg, dissolve="include")
+                    if cred.t - start > 3.0 and search_hi > search_lo
+                    else []
+                )
                 new = cuts[-1][1] + 1 / 29.97 if cuts else start
                 why = f"記者署名在 {format_clock(cred.t)[:8]} 出現"
             else:
@@ -1034,7 +1068,7 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
                 lim = min([first.t + 60.0] + o_after)
                 lead = [r for r in rows if lead_lo < r.t <= lim and (r.credit.startswith("BR") or r.dual)]
                 if lead:
-                    cuts = _transitions(segs, lead[-1].t, lead[-1].t + 4.0, work, cfg)
+                    cuts = _transitions(segs, lead[-1].t, lead[-1].t + 4.0, work, cfg, dissolve="include")
                     if cuts:
                         new = cuts[0][1] + 1 / 29.97
                         why = f"雙框到 {format_clock(lead[-1].t)[:8]}"
@@ -1055,18 +1089,24 @@ def cut_live(rec: Record, rows: list[Row], segs: list[Segment], texts: Texts, ot
                 rec.notes.append(f"跳過主播導言（{why}），從 {format_clock(new)[:8]} 開始")
             start = new
         # Start 1.6s before last.t because the bar may linger past the cut.
-        cuts = _transitions(segs, last.t - 1.6, hi + 0.1, work, cfg)
-    big = [c for c in cuts if c[2] >= cfg["live_cut_big"]]
+        cuts = _transitions(segs, last.t - 1.6, hi + 0.1, work, cfg, dissolve="fallback")
+    big = [
+        c for c in cuts
+        if c[2] >= cfg["live_cut_big"] or (c[1] - c[0] >= 0.06 and c[2] >= cfg["live_cut_min"])
+    ]
     pool = big or cuts
+    after_last = [c for c in pool if c[0] >= last.t]
+    pick_pool = after_last or pool
+    pick_mode = "first" if after_last else "last"
     spans: list[tuple[float, float]] | None = None
     spans_fetched = False
-    if pool:
-        cands = [c[0] for c in pool]
+    if pick_pool:
+        cands = [c[0] for c in pick_pool]
         if len(cands) > 1:
             spans = vad.speech_segments(segs, min(cands) - 2.0, max(cands) + 2.0, cfg["ffmpeg"])
             spans_fetched = True
-        end = vad.pick_gap_cut(cands, spans, pick="last")
-        cut = next(c for c in reversed(pool) if c[0] == end)
+        end = vad.pick_gap_cut(cands, spans, pick=pick_mode)
+        cut = next(c for c in (pick_pool if pick_mode == "first" else reversed(pick_pool)) if c[0] == end)
     else:
         cut = None
         end = last.t + 1.0

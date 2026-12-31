@@ -56,6 +56,19 @@ class TextMatchTests(unittest.TestCase):
             self.assertEqual(similarity("短", "合成本則新聞標題"), 0.0)
             self.assertEqual(similarity("合成本則新聞標題", "20/26 東森新聞 LIVE"), 0.0)
 
+    def test_short_ocr_fragment_does_not_false_match_long_headline(self) -> None:
+        title = "迎2027！台北合成跨年大咖登台 掀粉絲卡位潮"
+        for mode_label, fuzz_obj in (
+            ("difflib", None),
+            ("mock_rapidfuzz", types.SimpleNamespace(partial_ratio=lambda x, y: 100.0 if (x in y or y in x) else 75.0)),
+        ):
+            with self.subTest(mode=mode_label), mock.patch.object(locate, "_fuzz", fuzz_obj):
+                self.assertLess(similarity(title, "2026"), DEFAULTS["match_min"])
+                self.assertLess(similarity(title, "2027"), DEFAULTS["match_min"])
+                # Real full headline and short headline (len(a) <= len(b)) are unaffected
+                self.assertGreaterEqual(similarity(title, "迎2027台北合成跨年大咖登台掀粉絲卡位潮"), 0.99)
+                self.assertGreaterEqual(similarity("合成短標", "合成短標現場報導畫面"), 0.99)
+
     def test_match_margin_discrimination_between_similar_distinct_stories(self) -> None:
         cfg = dict(DEFAULTS)
         story_a = "合成測試主標題內容文字一二三"

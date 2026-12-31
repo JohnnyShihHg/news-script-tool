@@ -134,8 +134,9 @@ def similarity(title: str, bar: str) -> float:
     if not a_bi or not b_bi:
         return 0.0
     common = len(a_bi & b_bi)
-    bigram_score = max(common / len(a_bi), common / len(b_bi))
-    partial_score = _partial_ratio(a, b)
+    short_factor = min(1.0, len(b) / min(len(a), 7)) if len(b) < len(a) else 1.0
+    bigram_score = max(common / len(a_bi), (common / len(b_bi)) * short_factor)
+    partial_score = _partial_ratio(a, b) * short_factor
     return 0.35 * partial_score + 0.65 * bigram_score
 
 

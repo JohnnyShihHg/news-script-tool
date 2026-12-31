@@ -178,6 +178,89 @@ class LiveCutTests(unittest.TestCase):
         self.assertEqual(rec.status, auto.WAIT)
         self.assertEqual(called, {"sot": 0, "live": 0})
 
+    def test_other_row_strips_ocr_dashes_but_ignores_stock_ticker(self) -> None:
+        cfg = dict(auto.DEFAULTS)
+        texts = cutting.Texts(["迎2027合成跨年大咖登台掀粉絲卡位潮"], [])
+        noisy_other = _row(1000.0, "「跨--年備-戰-!-------24-hi紅-茶-牛-一奶名店備料多3")
+        ticker = _row(1001.0, "38835.27台股加權240.64")
+        self.assertTrue(cutting._other_row(noisy_other, texts, cfg))
+        self.assertFalse(cutting._other_row(ticker, texts, cfg))
+
+    def test_transitions_dissolve_include_and_fallback_modes(self) -> None:
+        cfg = dict(auto.DEFAULTS, ffmpeg="ffmpeg")
+        n_px = 32 * 14
+
+        def make_frames(deltas: list[int]):
+            val = 0
+            frames = [(0.0, bytes([val]) * n_px)]
+            for idx, d in enumerate(deltas, start=1):
+                val = (val + d) % 256
+                frames.append((idx / 30.0, bytes([val]) * n_px))
+            return frames
+
+        # 6-frame smooth dissolve (peak 9, total 54 >= 40)
+        dissolve_deltas = [0, 0, 9, 9, 9, 9, 9, 9, 0, 0]
+        with mock.patch.object(cutting, "decode", return_value=make_frames(dissolve_deltas)):
+            self.assertEqual(cutting._transitions([], 0.0, 1.0, Path("."), cfg), [])
+            inc = cutting._transitions([], 0.0, 1.0, Path("."), cfg, dissolve="include")
+            fb = cutting._transitions([], 0.0, 1.0, Path("."), cfg, dissolve="fallback")
+        self.assertEqual(len(inc), 1)
+        self.assertEqual(len(fb), 1)
+        self.assertGreaterEqual(inc[0][2], 8.5)
+
+        # Single-frame jitter (len=1) and weak sway (peak=7 < 8.5) must be ignored
+        jitter_deltas = [0, 9, 0, 7, 7, 7, 7, 7, 7, 0]
+        with mock.patch.object(cutting, "decode", return_value=make_frames(jitter_deltas)):
+            self.assertEqual(cutting._transitions([], 0.0, 1.0, Path("."), cfg, dissolve="include"), [])
+
+        # When a hard cut exists, fallback returns only the hard cut while include returns both
+        mixed_deltas = [0, 9, 9, 9, 9, 9, 9, 0, 0, 30, 0, 0]
+        with mock.patch.object(cutting, "decode", return_value=make_frames(mixed_deltas)):
+            fb_mixed = cutting._transitions([], 0.0, 1.0, Path("."), cfg, dissolve="fallback")
+            inc_mixed = cutting._transitions([], 0.0, 1.0, Path("."), cfg, dissolve="include")
+        self.assertEqual(len(fb_mixed), 1)
+        self.assertGreaterEqual(fb_mixed[0][2], 25.0)
+        self.assertEqual(len(inc_mixed), 2)
+
+    def test_cut_live_skips_br_box_cut_and_picks_first_exit_dissolve_after_last_bar(self) -> None:
+        bar = "合成跨年現場連線標題完整版"
+        rows = [
+            _row(1000.0, bar),
+            _row(1001.5, bar, credit="BR"),
+            _row(1003.0, bar, credit="BR"),
+            _row(1005.0, bar, credit="記者測試/現場"),
+            *[_row(1006.5 + i * 3.0, bar, credit="記者測試/現場") for i in range(12)],
+            _row(1041.0, bar, credit="記者測試/現場"),   # last.t
+            _row(1042.5, "", has_bar=False),              # blank studio row (hi)
+        ]
+        rec = auto.Record(slug="合成旋風1400", written="14:00:00")
+        texts = cutting.Texts([bar], [])
+        cfg = dict(auto.DEFAULTS)
+        seen_calls: list[tuple[float, float, str]] = []
+
+        def fake_trans(_segs, lo, hi, _work, _cfg, *, dissolve=""):
+            seen_calls.append((lo, hi, dissolve))
+            if len(seen_calls) == 1:
+                return []
+            if len(seen_calls) == 2:
+                # Start window must start at or after the last BR row (1003.0)
+                return [(1004.2, 1004.4, 9.2)]
+            # Exit window has both a 4-frame studio dissolve (15.7) and a later next-story hard cut (31.4)
+            return [(1041.2, 1041.3, 15.7), (1042.4, 1042.4, 31.4)]
+
+        with (
+            mock.patch.object(cutting, "_transitions", side_effect=fake_trans),
+            mock.patch.object(cutting.vad, "speech_segments", return_value=[]),
+            mock.patch.object(cutting.vad, "guard_end_tail", side_effect=lambda end, _s, **_k: (end, 0.0)),
+        ):
+            cutting.cut_live(rec, rows, [], texts, [], 990.0, 1050.0, {}, cfg)
+
+        self.assertGreaterEqual(seen_calls[1][0], 1003.0)
+        self.assertEqual(seen_calls[1][2], "include")
+        self.assertEqual(seen_calls[2][2], "fallback")
+        self.assertAlmostEqual(rec.start, 1004.4 + 1 / 29.97, places=2)
+        self.assertAlmostEqual(rec.end, 1041.2, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

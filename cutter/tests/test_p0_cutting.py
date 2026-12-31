@@ -128,7 +128,7 @@ class P0CuttingTests(unittest.TestCase):
         rec = Record(slug="合成連線測試1000", written="10:00:00")
         trans_calls: list[tuple[float, float]] = []
 
-        def fake_trans(_segs, lo, hi, _work, _cfg):
+        def fake_trans(_segs, lo, hi, _work, _cfg, **_kwargs):
             trans_calls.append((lo, hi))
             if len(trans_calls) == 1:
                 return [(999.8, 999.9, 30.0)]
