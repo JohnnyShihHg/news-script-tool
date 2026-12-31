@@ -302,6 +302,9 @@
     if (req && req.kind === "waiting") {
       return req.waitingRecording ? { text: "等封檔出片", kind: "wait" } : { text: "出片中", kind: "moving" };
     }
+    if (req && req.kind === "stale" && req.waitingRecording) {
+      return { text: "暫停等封檔", kind: "pending" };
+    }
     const status = rec && rec.status;
     if (status === "已剪輯") {
       const verdict = review && review.verdict;
@@ -496,12 +499,37 @@
   }
 
   function cutParseClock(text) {
-    const s = String(text ?? "").trim();
-    const m = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(s) || /^(\d{2})(\d{2})(\d{2})?$/.exec(s);
+    const raw = String(text ?? "").trim();
+    const m = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(raw) || /^(\d{2})(\d{2})(\d{2})?$/.exec(raw);
     if (!m) return null;
     const [h, mi, se] = [Number(m[1]), Number(m[2]), Number(m[3] || 0)];
     if (h > 29 || mi > 59 || se > 59) return null;
     return h * 3600 + mi * 60 + se + (m[4] ? Number(`0.${m[4]}`) : 0);
+  }
+
+  /**
+   * 解析「移到」時間輸入；在跨午夜脈絡（24 節或錨點 >= 21:00）輸入 00:00:00～05:59:59 時自動補 +86400。
+   */
+  function cutResolveGotoClock(text, rec, edit) {
+    const sec = cutParseClock(text);
+    if (sec === null) return null;
+    if (sec >= 6 * 3600) return sec;
+    const showHourText = cutShowHour(rec?.show);
+    const showHourNum = showHourText ? Number(showHourText) : NaN;
+    let anchor = null;
+    if (edit && Number.isFinite(edit.origin)) anchor = edit.origin;
+    else if (rec && Number.isFinite(rec.start)) anchor = rec.start;
+    else if (rec && Number.isFinite(rec.guess)) anchor = rec.guess;
+    else {
+      const parsedAired = cutParseAnchorTime(rec?.aired);
+      if (parsedAired !== null) anchor = parsedAired;
+      else {
+        const writtenSec = cutAiredAt(rec);
+        if (writtenSec >= 0) anchor = writtenSec;
+      }
+    }
+    const overnight = (Number.isFinite(showHourNum) && showHourNum >= 24) || (anchor !== null && anchor >= 21 * 3600);
+    return overnight ? sec + 86400 : sec;
   }
 
   function cutCanWiden(edit) {
@@ -574,7 +602,17 @@
         : make("working", 62, "輸出中", req.text || "正在重新裁切並加上新聞 BAR，完成後會自動換上新片", "階段 2 / 4 · 重新輸出中", true, ["done", "active", "todo", "todo"]);
     }
     if (req?.kind === "stale") {
-      return make("warn", 25, "等待中", req.text, "階段 1 / 4 · 剪輯程式未回應", false, ["warn", "todo", "todo", "todo"]);
+      return req.waitingRecording
+        ? make(
+            "warn",
+            20,
+            "未啟動",
+            req.text,
+            "階段 1 / 4 · 自動剪輯未啟動，啟動後才會繼續等封檔出片",
+            false,
+            ["warn", "todo", "todo", "todo"],
+          )
+        : make("warn", 25, "等待中", req.text, "階段 1 / 4 · 剪輯程式未回應", false, ["warn", "todo", "todo", "todo"]);
     }
     if (req?.kind === "error") {
       return make("error", 85, "需留意", req.text, "階段 3 / 4 · 檢查或重剪異常", false, ["done", "done", "error", "todo"]);
@@ -935,6 +973,36 @@
     return !!edit && (!!edit.rough || edit.inF !== edit.baseIn || edit.outF !== edit.baseOut);
   }
 
+  function cutCanUndo(edit) {
+    if (!edit || !cutEdited(edit)) return false;
+    if (edit.untouchedRough && edit.inF === edit.baseIn && edit.outF === edit.baseOut) return false;
+    return true;
+  }
+
+  function cutProductHeadFrame(edit, rec, productTimeSec) {
+    const t = Number.isFinite(productTimeSec) ? productTimeSec : 0;
+    const frameOffset = Math.max(0, Math.floor((t + CUT_FRAME * 0.25) / CUT_FRAME));
+    if (!edit) return frameOffset;
+    const base = rec && Number.isFinite(rec.start) ? Math.round((rec.start - edit.origin) / CUT_FRAME) : edit.baseIn;
+    return base + frameOffset;
+  }
+
+  function cutCanPatchDetail({ prevSlug, nextSlug, hasEditorDom, hasEdit } = {}) {
+    return Boolean(prevSlug && prevSlug === nextSlug && hasEditorDom && hasEdit);
+  }
+
+  function cutEditKeyOf(slug, rec) {
+    const slugKey = String(slug || "");
+    if (rec && Number.isFinite(rec.start) && Number.isFinite(rec.end) && rec.end > rec.start) {
+      return `${slugKey}|${rec.start}|${rec.end}`;
+    }
+    const guessVal = rec && Number.isFinite(rec.guess) ? rec.guess : "";
+    const airedVal = rec?.aired ?? "";
+    const writtenVal = rec?.written ?? "";
+    const tapeVal = rec && Number.isFinite(rec.tape_seconds) ? rec.tape_seconds : 0;
+    return `${slugKey}|rough|${guessVal}|${airedVal}|${writtenVal}|${tapeVal}`;
+  }
+
   function cutRequestOf(edit) {
     const frames = edit.outF - edit.inF + 1;
     return { start: Math.round(cutTimeOf(edit, edit.inF) * 1e6) / 1e6, frames, end: cutTimeOf(edit, edit.inF + frames) };
@@ -960,11 +1028,13 @@
     return true;
   }
 
-  /** 背景輪詢更新時，是否應保留現有時間軸編輯狀態（不覆蓋未送出的起訖）。 */
-  function cutShouldPreserveEdit({ edit, editKey, slug, nextKey, submitted } = {}) {
+  /** 背景輪詢更新時，是否應保留現有時間軸編輯狀態（不覆蓋未送出的起訖或進行中的互動）。 */
+  function cutShouldPreserveEdit({ edit, editKey, slug, nextKey, submitted, activeInteraction = false } = {}) {
     if (!edit || !editKey) return false;
     if (editKey === nextKey) return true;
-    return editKey.startsWith(`${slug}|`) && cutHasUnsubmittedEdit(edit, slug, submitted);
+    if (!editKey.startsWith(`${slug}|`)) return false;
+    if (activeInteraction) return true;
+    return cutHasUnsubmittedEdit(edit, slug, submitted);
   }
 
   function cutPreviewMap(edit, pv) {
@@ -990,30 +1060,105 @@
     return clamped + map.offset;
   }
 
-  function cutRequestState(slug, pending, results, nowMs) {
+  function cutRequestState(slug, pending, results, nowMs, opts = {}) {
+    const watchRunning = opts && typeof opts === "object" ? opts.watchRunning : undefined;
     const mine = (pending || []).filter((p) => p && p.slug === slug);
     if (mine.length) {
-      const p = mine.reduce((x, y) => (String(y.at || "") > String(x.at || "") ? y : x));
+      const p = mine.reduce((x, y) => {
+        const ax = String(x.at || "");
+        const ay = String(y.at || "");
+        if (ay !== ax) return ay > ax ? y : x;
+        return String(y.file || "") > String(x.file || "") ? y : x;
+      });
+      const pendingMeta = {
+        start: Number.isFinite(p.start) ? p.start : null,
+        frames: Number.isFinite(p.frames) ? p.frames : null,
+        file: String(p.file || ""),
+      };
       if (p.waiting) {
         const range = Number.isFinite(p.start) && Number.isFinite(p.end)
           ? `（${cutClockText(p.start, false)}–${cutClockText(p.end, false)}）`
           : "";
-        return { kind: "waiting", waitingRecording: true, text: `等錄影${range}：${p.waiting}` };
+        if (watchRunning === false) {
+          return {
+            kind: "stale",
+            waitingRecording: true,
+            ...pendingMeta,
+            text: `等錄影${range}：自動剪輯未在運作，啟動後才會繼續等封檔出片`,
+          };
+        }
+        return { kind: "waiting", waitingRecording: true, ...pendingMeta, text: `等錄影${range}：${p.waiting}` };
+      }
+      if (watchRunning === false) {
+        return {
+          kind: "stale",
+          waitingRecording: false,
+          ...pendingMeta,
+          text: "自動剪輯未在運作，啟動後才會處理重剪需求",
+        };
       }
       const at = Date.parse(String(p.at || "").replace(" ", "T"));
       if (Number.isFinite(at) && nowMs - at > 2 * 60 * 1000) {
-        return { kind: "stale", text: "剪輯程式好像沒在跑，重剪需求會等它開了再處理" };
+        return {
+          kind: "stale",
+          waitingRecording: false,
+          ...pendingMeta,
+          text: "剪輯程式好像沒在跑，重剪需求會等它開了再處理",
+        };
       }
-      return { kind: "waiting", text: "出片中…" };
+      return { kind: "waiting", waitingRecording: false, ...pendingMeta, text: "出片中…" };
     }
     const r = (results || {})[slug];
     if (!r || !r.result) return { kind: "none", text: "" };
     const res = r.result;
+    if (res.cancelled === true) return { kind: "none", text: "" };
     const when = String(res.finished || "").slice(11, 16);
     if (!res.ok) return { kind: "error", text: `重剪失敗${when ? `（${when}）` : ""}：${res.error || "原因不明"}` };
     const fc = res.frame_check;
     const check = fc ? `，頭尾格比對：${fc.result}` : "";
     return { kind: fc && fc.result !== "對上" ? "error" : "ok", text: `已換新片${when ? `（${when}）` : ""}${check}` };
+  }
+
+  function cutRecutActionState({ edit, rec, req, shownFrame } = {}) {
+    const edited = cutEdited(edit);
+    const mismatch = Boolean(shownFrame && shownFrame.got !== null && shownFrame.got !== shownFrame.want);
+    const isRendering = Boolean(req && req.kind === "waiting" && !req.waitingRecording);
+    const isQueuedEditable = Boolean(req && (req.waitingRecording || req.kind === "stale"));
+    const cur = edit ? cutRequestOf(edit) : null;
+    const sameAsQueued = Boolean(
+      isQueuedEditable &&
+        cur &&
+        Number.isFinite(req.start) &&
+        Number.isFinite(req.frames) &&
+        Math.abs(cur.start - req.start) < 1e-4 &&
+        cur.frames === req.frames,
+    );
+    const text = isQueuedEditable ? "▶ 更新排隊剪點" : "▶ 重新輸出影片";
+    const disabled = !edited || mismatch || isRendering || (isQueuedEditable && sameAsQueued);
+    const primary = !disabled;
+    let title = "";
+    if (isRendering) {
+      title = "上一個重剪需求正在轉檔出片";
+    } else if (mismatch) {
+      title = "預覽畫面的格號跟時間軸對不上，不能送出";
+    } else if (isQueuedEditable) {
+      title = sameAsQueued
+        ? "目前時間軸起訖與排隊中的需求相同；調整起訖後可更新排隊剪點，或按「取消排隊」"
+        : "用目前調整後的起訖覆蓋排隊中的舊需求，重新等封檔出片";
+    } else if (rec?.status === "等待中") {
+      title = "直接用時間軸上的起訖手動出片並鎖定為人工（區間未封檔則排隊等封檔後自動出片）";
+    } else {
+      title = "用時間軸上的起訖重新輸出影片（舊成品搬到 舊版\\）";
+    }
+    return {
+      disabled,
+      primary,
+      text,
+      title,
+      showCancel: isQueuedEditable,
+      sameAsQueued,
+      isQueuedEditable,
+    };
   }
 
   function cutWatchView(w, starting, refreshNote = "") {
@@ -1022,7 +1167,20 @@
     const span = st.since
       ? `（${st.since} 起補，做到 ${st.until || "不限"}）`
       : st.from || st.until ? `（${st.from || "?"}–${st.until || "不限"}）` : "";
+    if (w.stopping && w.outdated) {
+      return { kind: "stopping", text: "自動剪輯：偵測到舊版，平滑重啟交棒中…", button: "重啟中…", action: "" };
+    }
     if (w.stopping) return { kind: "stopping", text: "自動剪輯：停止中，這一輪做完就停", button: "停止中…", action: "" };
+    if (w.running && w.outdated) {
+      const oldVer = st.version ? `v${st.version}` : "舊版（無版號）";
+      const newVer = w.expected_version ? `v${w.expected_version}` : "新版";
+      return {
+        kind: "outdated",
+        text: `自動剪輯：背景仍為 ${oldVer}（請重啟套用 ${newVer}）${span}`,
+        button: "重啟更新",
+        action: "restart",
+      };
+    }
     if (w.running) {
       const round = st.round ? `，上一輪 ${st.round}` : "";
       const note = refreshNote ? `｜${refreshNote}` : "";
@@ -1211,6 +1369,7 @@
     cutEditForRecord,
     cutEditMoveTo,
     cutParseClock,
+    cutResolveGotoClock,
     CUT_PREVIEW_MAX_SECONDS,
     cutCanWiden,
     cutWiden,
@@ -1251,6 +1410,10 @@
     cutTicks,
     cutTimeOf,
     cutEdited,
+    cutCanUndo,
+    cutProductHeadFrame,
+    cutCanPatchDetail,
+    cutEditKeyOf,
     cutRequestOf,
     cutDetailSig,
     cutHasUnsubmittedEdit,
@@ -1260,6 +1423,7 @@
     cutFrameOfMedia,
     cutFrameOfSeekTime,
     cutRequestState,
+    cutRecutActionState,
     cutWatchView,
     cutRuntimeStep,
     cutRuntimeConfirmText,

@@ -158,6 +158,37 @@ fn remember_media(memo: &Path, v: &serde_json::Value) {
     }
 }
 
+/// 僅在對應 `pv*.json` memo 存在且非截斷預覽時，才允許讀寫 `*.marks.json`。
+pub(super) fn preview_memo_allows_marks_cache(pv_memo: &Path) -> bool {
+    read_json(pv_memo)
+        .ok()
+        .is_some_and(|v| !is_clamped_media(&v))
+}
+
+pub(super) fn reuse_marks_cache(
+    pv_memo: &Path,
+    marks_memo: &Path,
+    clip: &Path,
+) -> Option<serde_json::Value> {
+    if !preview_memo_allows_marks_cache(pv_memo) {
+        return None;
+    }
+    reuse_media(marks_memo, clip)
+}
+
+pub(super) fn remember_marks_cache(
+    pv_memo: &Path,
+    marks_memo: &Path,
+    v: &serde_json::Value,
+) -> bool {
+    if !preview_memo_allows_marks_cache(pv_memo) {
+        remove_stale_file(marks_memo);
+        return false;
+    }
+    remember_media(marks_memo, v);
+    true
+}
+
 pub(super) fn preview_root(cfg: &news_script_core::config::CutConfig) -> PathBuf {
     let set = cfg.preview_dir.trim();
     if set.is_empty() {
@@ -469,15 +500,16 @@ pub async fn cut_marks(
         .filter(|_| clip.parent() == Some(dir.as_path()) && clip.extension().is_some_and(|e| e == "mp4"))
         .ok_or_else(|| format!("不是預覽片段：{}", clip.display()))?;
     let name = valid_name(name)?.to_string();
+    let pv_memo = dir.join(format!("{name}.json"));
     let memo = dir.join(format!("{name}.marks.json"));
-    if let Some(v) = reuse_media(&memo, &clip) {
+    if let Some(v) = reuse_marks_cache(&pv_memo, &memo, &clip) {
         return Ok(v);
     }
     let cutter = crate::cutter::resolve(window.app_handle(), &cfg)?;
     let args = vec!["marks".into(), "--clip".into(), clip.display().to_string()];
     tauri::async_runtime::spawn_blocking(move || {
         let v = run_news_cut(&cutter, &args)?;
-        remember_media(&memo, &v);
+        remember_marks_cache(&pv_memo, &memo, &v);
         Ok(v)
     })
     .await

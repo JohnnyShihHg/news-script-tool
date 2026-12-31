@@ -5777,6 +5777,597 @@ test("waiting manual cut: anchor priority, untouchedRough edit preservation, tai
   assert.match(prog.sub, /已鎖定人工剪點/);
 });
 
+test("Phase 1 (P1-A): cutEditKeyOf, cutShouldPreserveEdit, cutCanUndo, cutProductHeadFrame, cutCanPatchDetail", () => {
+  // Waiting record initially without guess/tape_seconds
+  const wInit = {
+    status: "等待中",
+    written: "22:08:00",
+    tape_seconds: 0,
+    guess: null,
+    aired: "",
+    start: null,
+    end: null,
+  };
+  const keyInit = L.cutEditKeyOf("合成等待2200", wInit);
+  const wFilled = {
+    ...wInit,
+    tape_seconds: 48,
+    guess: 79510,
+  };
+  const keyFilled = L.cutEditKeyOf("合成等待2200", wFilled);
+  assert.notEqual(keyInit, keyFilled, "等待中補入 tape_seconds / guess 時 key 必須改變");
+
+  const editInit = L.cutEditForRecord(wInit);
+  assert.equal(editInit.untouchedRough, true);
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: editInit,
+      editKey: keyInit,
+      slug: "合成等待2200",
+      nextKey: keyFilled,
+      submitted: null,
+    }),
+    false,
+    "untouchedRough 時補入 guess/tape_seconds 應允許更新時間軸",
+  );
+
+  // Active interaction (drag / shuttle) preserves untouchedRough on same slug, not on different slug
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: editInit,
+      editKey: keyInit,
+      slug: "合成等待2200",
+      nextKey: keyFilled,
+      submitted: null,
+      activeInteraction: true,
+    }),
+    true,
+    "拖曳或走帶播放中應保留同稿件 S.cutEdit 不中斷看片",
+  );
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: editInit,
+      editKey: keyInit,
+      slug: "合成別則2200",
+      nextKey: L.cutEditKeyOf("合成別則2200", wFilled),
+      submitted: null,
+      activeInteraction: true,
+    }),
+    false,
+    "切換至不同稿件時不可因 activeInteraction 保留舊稿件 S.cutEdit",
+  );
+
+  // Only reason/notes changing keeps the exact same editKey
+  const keyNotes = L.cutEditKeyOf("合成等待2200", { ...wInit, reason: "等帶子中", notes: ["重試"] });
+  assert.equal(keyNotes, keyInit);
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: editInit,
+      editKey: keyInit,
+      slug: "合成等待2200",
+      nextKey: keyNotes,
+      submitted: null,
+    }),
+    true,
+  );
+
+  // Once user drags edge or moves via goto, unsubmitted edit MUST be preserved even if auto-cut finishes
+  const dragged = L.cutSetEdge(editInit, "in", editInit.inF + 10);
+  const doneRec = { status: "已剪輯", start: 79512, end: 79560, output: "E:\\out.mp4" };
+  const keyDone = L.cutEditKeyOf("合成等待2200", doneRec);
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: dragged,
+      editKey: keyInit,
+      slug: "合成等待2200",
+      nextKey: keyFilled,
+      submitted: null,
+    }),
+    true,
+  );
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: dragged,
+      editKey: keyInit,
+      slug: "合成等待2200",
+      nextKey: keyDone,
+      submitted: null,
+    }),
+    true,
+  );
+  const moved = L.cutEditMoveTo(editInit, 79500);
+  assert.equal(
+    L.cutShouldPreserveEdit({
+      edit: moved,
+      editKey: keyInit,
+      slug: "合成等待2200",
+      nextKey: keyDone,
+      submitted: null,
+    }),
+    true,
+  );
+
+  // cutCanUndo
+  assert.equal(L.cutCanUndo(null), false);
+  assert.equal(L.cutCanUndo(editInit), false, "untouchedRough 未拉動前 undo 應 disabled");
+  assert.equal(L.cutCanUndo(dragged), true, "拉動後 undo 應可用");
+  assert.equal(L.cutCanUndo(moved), true, "移到後 undo 應可用");
+  const doneEdit = L.cutEditForRecord(doneRec);
+  assert.equal(L.cutCanUndo(doneEdit), false, "正式成品未改時 undo 應 disabled");
+  assert.equal(L.cutCanUndo(L.cutSetEdge(doneEdit, "out", doneEdit.outF - 5)), true);
+
+  // cutProductHeadFrame maps product playback time against edit.origin
+  const roughEdit = L.cutEditMoveTo(null, 79500, 60);
+  assert.equal(L.cutProductHeadFrame(roughEdit, doneRec, 0), Math.round((79512 - 79500) / L.CUT_FRAME));
+  assert.equal(L.cutProductHeadFrame(doneEdit, doneRec, 0), 0);
+  assert.equal(L.cutProductHeadFrame(doneEdit, doneRec, L.CUT_FRAME * 10), 10);
+
+  // cutCanPatchDetail
+  assert.equal(L.cutCanPatchDetail({ prevSlug: "合成甲", nextSlug: "合成甲", hasEditorDom: true, hasEdit: true }), true);
+  assert.equal(L.cutCanPatchDetail({ prevSlug: "合成甲", nextSlug: "合成乙", hasEditorDom: true, hasEdit: true }), false);
+  assert.equal(L.cutCanPatchDetail({ prevSlug: "合成甲", nextSlug: "合成甲", hasEditorDom: false, hasEdit: true }), false);
+  assert.equal(L.cutCanPatchDetail({ prevSlug: "合成甲", nextSlug: "合成甲", hasEditorDom: true, hasEdit: false }), false);
+});
+
+test("Phase 1 (P0-A / P0-B): cutRequestState watchRunning/tie-break/cancel, cutRecutActionState, labels", () => {
+  const nowMs = Date.parse("2026-12-31T22:10:00");
+  const queued = {
+    slug: "合成等待2200",
+    at: "2026-12-31 22:08:00",
+    file: "合成等待2200__20261231-220800_100.json",
+    start: 79500,
+    frames: 1800,
+    end: 79500 + 1800 * L.CUT_FRAME,
+    waiting: "ch04 錄影還沒錄完這段",
+  };
+  const stWaitOn = L.cutRequestState("合成等待2200", [queued], {}, nowMs, { watchRunning: true });
+  assert.equal(stWaitOn.kind, "waiting");
+  assert.equal(stWaitOn.waitingRecording, true);
+  assert.equal(stWaitOn.start, 79500);
+  assert.equal(stWaitOn.frames, 1800);
+  assert.equal(stWaitOn.file, queued.file);
+
+  const stWaitOff = L.cutRequestState("合成等待2200", [queued], {}, nowMs, { watchRunning: false });
+  assert.equal(stWaitOff.kind, "stale");
+  assert.equal(stWaitOff.waitingRecording, true);
+  assert.match(stWaitOff.text, /自動剪輯未在運作，啟動後才會繼續等封檔出片/);
+  assert.deepEqual(L.cutLabel({ status: "等待中" }, null, null, stWaitOff), { text: "暫停等封檔", kind: "pending" });
+  const progOff = L.cutProgressState({ status: "等待中" }, null, stWaitOff);
+  assert.equal(progOff.kind, "warn");
+  assert.equal(progOff.animated, false);
+
+  // Same-second non-waiting request with watch stopped -> stale immediately
+  const nonWait = { slug: "合成等轉2200", at: "2026-12-31 22:09:50", file: "合成等轉2200__1.json" };
+  assert.equal(L.cutRequestState("合成等轉2200", [nonWait], {}, nowMs, { watchRunning: false }).kind, "stale");
+  assert.equal(L.cutRequestState("合成等轉2200", [nonWait], {}, nowMs, { watchRunning: true }).kind, "waiting");
+
+  // Same `at` tie-break picks lexicographically newer `file`
+  const q1 = { ...queued, file: "合成等待2200__20261231-220800_100.json", start: 79500 };
+  const q2 = { ...queued, file: "合成等待2200__20261231-220800_250.json", start: 79520 };
+  assert.equal(L.cutRequestState("合成等待2200", [q1, q2], {}, nowMs, { watchRunning: true }).start, 79520);
+  assert.equal(L.cutRequestState("合成等待2200", [q2, q1], {}, nowMs, { watchRunning: true }).start, 79520);
+  const s1 = { ...queued, file: "合成等待2200__1.json", start: 79500 };
+  const s2 = { ...queued, file: "合成等待2200__1_001.json", start: 79530 };
+  assert.equal(L.cutRequestState("合成等待2200", [s1, s2], {}, nowMs, { watchRunning: true }).start, 79530);
+
+  // Cancelled result hides red error banner
+  const cancelled = { 合成取消2200: { result: { ok: false, cancelled: true, error: "使用者已取消排隊" } } };
+  assert.deepEqual(L.cutRequestState("合成取消2200", [], cancelled, nowMs), { kind: "none", text: "" });
+
+  // cutRecutActionState
+  const editBase = L.cutEditFor({ start: 79500, end: 79500 + 1800 * L.CUT_FRAME });
+  const editSame = { ...editBase, rough: true };
+  const editDiff = L.cutEditMoveTo(editBase, 79510);
+  const rec = { status: "等待中" };
+  const renderingReq = { kind: "waiting", waitingRecording: false, text: "出片中…" };
+  const actRendering = L.cutRecutActionState({ edit: editDiff, rec, req: renderingReq });
+  assert.equal(actRendering.disabled, true);
+  assert.equal(actRendering.showCancel, false);
+
+  const actSameQueued = L.cutRecutActionState({ edit: editSame, rec, req: stWaitOn });
+  assert.equal(actSameQueued.disabled, true);
+  assert.equal(actSameQueued.showCancel, true);
+  assert.equal(actSameQueued.sameAsQueued, true);
+  assert.match(actSameQueued.text, /更新排隊剪點/);
+
+  const actDiffQueued = L.cutRecutActionState({ edit: editDiff, rec, req: stWaitOn });
+  assert.equal(actDiffQueued.disabled, false);
+  assert.equal(actDiffQueued.primary, true);
+  assert.equal(actDiffQueued.showCancel, true);
+  assert.match(actDiffQueued.text, /更新排隊剪點/);
+
+  const actStaleWait = L.cutRecutActionState({ edit: editDiff, rec, req: stWaitOff });
+  assert.equal(actStaleWait.disabled, false);
+  assert.equal(actStaleWait.showCancel, true);
+
+  const actMismatch = L.cutRecutActionState({ edit: editDiff, rec, req: stWaitOn, shownFrame: { want: 10, got: 11 } });
+  assert.equal(actMismatch.disabled, true);
+});
+
+test("Phase 1 (P0-C / P2): cutWatchView outdated handoff and cutResolveGotoClock cross-midnight alignment", () => {
+  const outdated = L.cutWatchView({
+    running: true,
+    outdated: true,
+    expected_version: "0.5.24",
+    status: { version: "0.5.23" },
+  });
+  assert.equal(outdated.kind, "outdated");
+  assert.equal(outdated.action, "restart");
+  assert.match(outdated.button, /重啟/);
+  assert.match(outdated.text, /0\.5\.23/);
+  assert.match(outdated.text, /0\.5\.24/);
+
+  const handoff = L.cutWatchView({
+    running: true,
+    outdated: true,
+    stopping: true,
+    status: { version: "0.5.23" },
+  });
+  assert.equal(handoff.kind, "stopping");
+  assert.equal(handoff.action, "");
+  assert.match(handoff.text, /平滑重啟/);
+
+  const fresh = L.cutWatchView({
+    running: true,
+    outdated: false,
+    expected_version: "0.5.24",
+    status: { version: "0.5.24", round: "10:00:00" },
+  });
+  assert.equal(fresh.kind, "on");
+  assert.equal(fresh.action, "stop");
+
+  // cutResolveGotoClock
+  assert.equal(L.cutResolveGotoClock("00:05:10", { show: "2400" }, null), 86710);
+  assert.equal(L.cutResolveGotoClock("00:05:10", { show: "" }, { origin: 86500 }), 86710);
+  assert.equal(L.cutResolveGotoClock("24:05:10", { show: "2400" }, null), 86710);
+  assert.equal(L.cutResolveGotoClock("23:58:00", { show: "2400" }, null), 86280);
+  assert.equal(L.cutResolveGotoClock("05:50:00", { show: "0900" }, { origin: 32400 }), 21000);
+  assert.equal(L.cutResolveGotoClock("abc", { show: "2400" }, null), null);
+});
+
+test("Phase 3 (P1-A / P1-B): renderCutDetail patches editor DOM without rebuilding video/tl/goto, undo resets untouchedRough, product switch preserves offset", () => {
+  if (typeof process === "undefined" || !process.versions?.node) return;
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const vm = require("node:vm");
+
+  const makeEl = (tag = "div", id = "") => {
+    const classes = new Set();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      innerHTML: "",
+      textContent: "",
+      title: "",
+      value: "",
+      disabled: false,
+      checked: false,
+      src: "",
+      currentTime: 0,
+      duration: 60,
+      paused: true,
+      readyState: 4,
+      playbackRate: 1,
+      muted: false,
+      clientWidth: 600,
+      offsetHeight: 24,
+      offsetTop: 32,
+      scrollTop: 0,
+      style: {},
+      dataset: {},
+      className: "",
+      classList: {
+        add: (...ks) => ks.forEach((k) => classes.add(k)),
+        remove: (...ks) => ks.forEach((k) => classes.delete(k)),
+        toggle: (k, force) => {
+          const on = force === undefined ? !classes.has(k) : Boolean(force);
+          if (on) classes.add(k);
+          else classes.delete(k);
+          return on;
+        },
+        contains: (k) => classes.has(k),
+      },
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener: () => {},
+      dispatch: (ev, payload = {}) => {
+        for (const fn of listeners.get(ev) || []) fn({ target: node, preventDefault: () => {}, ...payload });
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 600, height: 132 }),
+      setPointerCapture: () => {},
+      focus: () => {},
+      pause: () => { node.paused = true; },
+      play: () => Promise.resolve(),
+      closest: () => null,
+    };
+    return node;
+  };
+
+  const els = new Map();
+  const registerKnownIds = () => {
+    const ids = [
+      "cutDate", "cutMsg", "cutUpdated", "cutWatch", "cutWatchText", "cutWatchBtn",
+      "cutStatsLine", "cutList", "cutShowSkipped", "cutDetail", "modeCutBtn",
+      "cutHeadTag", "cutHeadTitle", "cutHeadSlug", "cutVideo", "cutMonitorSrc",
+      "cutShowProductBtn", "cutShowPreviewBtn", "cutRevBtn", "cutPlayBtn", "cutFwdBtn",
+      "cutSpeedBadge", "cutTc", "cutIo", "cutFrameNote", "cutTl", "cutTlRuler",
+      "cutTlTrack", "cutTlStrip", "cutTlWave", "cutTlDimL", "cutTlDimR", "cutTlClip",
+      "cutTlLabel", "cutTlShots", "cutTlHead", "cutClampNotice", "cutRightBtn",
+      "cutDeliverBtn", "cutRecutBtn", "cutCancelReqBtn", "cutUndoBtn", "cutWidenBtn",
+      "cutGotoTime", "cutGotoBtn", "cutRevealBtn", "cutActionNote", "cutStepper",
+      "cutRequestNote", "cutInfo", "cutNotes", "cutDeliverKv", "cutDeliverVal",
+    ];
+    for (const id of ids) {
+      const tag = id === "cutVideo" ? "video" : id === "cutGotoTime" || id === "cutDate" ? "input" : "div";
+      els.set(id, makeEl(tag, id));
+    }
+    els.get("cutDate").value = "2026-12-31";
+  };
+  registerKnownIds();
+
+  // When box.innerHTML is overwritten, simulate DOM replacement of child instances inside cutDetail
+  const rebuildableIds = [
+    "cutHeadTag", "cutHeadTitle", "cutHeadSlug", "cutVideo", "cutMonitorSrc",
+    "cutShowProductBtn", "cutShowPreviewBtn", "cutRevBtn", "cutPlayBtn", "cutFwdBtn",
+    "cutSpeedBadge", "cutTc", "cutIo", "cutFrameNote", "cutTl", "cutTlRuler",
+    "cutTlTrack", "cutTlStrip", "cutTlWave", "cutTlDimL", "cutTlDimR", "cutTlClip",
+    "cutTlLabel", "cutTlShots", "cutTlHead", "cutClampNotice", "cutRightBtn",
+    "cutDeliverBtn", "cutRecutBtn", "cutCancelReqBtn", "cutUndoBtn", "cutWidenBtn",
+    "cutGotoTime", "cutGotoBtn", "cutRevealBtn", "cutActionNote", "cutStepper",
+    "cutRequestNote", "cutInfo", "cutNotes", "cutDeliverKv", "cutDeliverVal",
+  ];
+  let detailInner = "";
+  const detailBox = els.get("cutDetail");
+  Object.defineProperty(detailBox, "innerHTML", {
+    get: () => detailInner,
+    set: (html) => {
+      detailInner = String(html);
+      for (const id of rebuildableIds) {
+        const tag = id === "cutVideo" ? "video" : id === "cutGotoTime" ? "input" : "div";
+        els.set(id, makeEl(tag, id));
+      }
+    },
+  });
+  detailBox.querySelector = (sel) => (sel === ".cut-editor" && detailInner.includes("cut-editor") ? {} : null);
+
+  const App = {
+    state: {
+      viewMode: "cut",
+      inewsCfg: { broadcast_day_start: "02:00" },
+      cutEnabled: true,
+      cutWatch: { running: true, outdated: false, status: { version: "0.5.23" } },
+      cutWatchStartingUntil: 0,
+      cutWatchBgTimer: null,
+      cutDay: { state: {}, reviews: {}, root: "E:\\cut", pending: [], results: {}, delivered: {}, delivering: null, deliverEnabled: false },
+      cutSelected: "合成等待2200",
+      cutEdit: null,
+      cutEditKey: "",
+      cutSubmitted: null,
+      cutPlayer: "preview",
+      cutPv: null,
+      cutThumbs: null,
+      cutMediaSeq: 0,
+      cutShownFrame: null,
+      cutDrag: null,
+      cutStopAtOut: false,
+      cutWidenMediaTimer: null,
+      cutShuttle: { rate: 0, mode: "idle" },
+      cutShuttleBuffering: false,
+    },
+    tauri: {
+      invoke: () => Promise.resolve({ items: [] }),
+      convertFileSrc: (p) => `cutvideo://${p}`,
+      listen: () => Promise.resolve(() => {}),
+    },
+    el: (id) => els.get(id) || null,
+    setBanner: () => {},
+    escapeHtml: L.escapeHtml,
+    logDecision: () => {},
+    cutRefreshNote: () => "",
+    syncInewsRefreshLoop: () => Promise.resolve(),
+    flashTaskbar: () => {},
+    reviewBeep: () => {},
+    modalShown: () => false,
+  };
+
+  const sandbox = {
+    window: { App, AppLogic: L },
+    document: {
+      documentElement: { dataset: {} },
+      activeElement: null,
+      hidden: false,
+      addEventListener: () => {},
+      getElementById: (id) => els.get(id) || null,
+    },
+    performance: { now: () => 0 },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Promise,
+    Error,
+    encodeURIComponent,
+    console,
+  };
+  sandbox.window.window = sandbox.window;
+  sandbox.window.document = sandbox.document;
+  vm.createContext(sandbox);
+  for (const rel of ["app/cut-timeline.js", "app/cut-page.js"]) {
+    const code = fs.readFileSync(path.join(__dirname, "..", "src", rel), "utf8");
+    vm.runInContext(code, sandbox, { filename: rel });
+  }
+
+  assert.equal(typeof App.renderCutDetail, "function", "cut-page.js must export renderCutDetail");
+
+  const waitRec1 = {
+    slug: "合成等待2200",
+    status: "等待中",
+    show: "2200",
+    written: "22:00:00",
+    aired: "",
+    guess: null,
+    tape_seconds: 0,
+    tape_file: "",
+    start: null,
+    end: null,
+    title: "原標題",
+    reason: "2B 掃描還沒有這支帶子",
+    notes: ["note1"],
+    output: "",
+  };
+  App.state.cutDay.state = { 合成等待2200: waitRec1 };
+  App.renderCutDetail();
+
+  const videoRef = els.get("cutVideo");
+  const tlRef = els.get("cutTl");
+  const gotoRef = els.get("cutGotoTime");
+  assert.equal(els.get("cutUndoBtn").disabled, true, "untouchedRough 未拉動時還原鈕應禁用");
+
+  // User starts dragging, plays 2x shuttle, and types in #cutGotoTime
+  App.state.cutDrag = { kind: "in" };
+  App.state.cutShuttle = { rate: 2, mode: "shuttle" };
+  gotoRef.value = "00:05:10";
+
+  // Background poll updates reason, notes, tape_file, title
+  const waitRec2 = {
+    ...waitRec1,
+    title: "新標題",
+    reason: "ch04 錄影還沒錄完這段",
+    tape_file: "t1.mxf",
+    notes: ["note1", "note2"],
+  };
+  App.state.cutDay.state = { 合成等待2200: waitRec2 };
+  App.renderCutDetail();
+
+  assert.equal(els.get("cutVideo"), videoRef, "背景輪詢不可重建 #cutVideo");
+  assert.equal(els.get("cutTl"), tlRef, "背景輪詢不可重建 #cutTl");
+  assert.equal(els.get("cutGotoTime"), gotoRef, "背景輪詢不可重建 #cutGotoTime");
+  assert.deepEqual(App.state.cutDrag, { kind: "in" }, "不可中斷拖曳");
+  assert.equal(App.state.cutShuttle.rate, 2, "不可中斷走帶播放");
+  assert.equal(gotoRef.value, "00:05:10", "不可清空輸入框");
+  assert.match(els.get("cutInfo").innerHTML, /t1\.mxf/);
+  assert.match(els.get("cutNotes").innerHTML, /note2/);
+
+  // Drag edge then click Undo on still-WAITING record -> restores untouchedRough & disables Undo
+  App.state.cutDrag = null;
+  App.state.cutEdit = L.cutSetEdge(App.state.cutEdit, "in", App.state.cutEdit.inF + 15);
+  assert.equal(L.cutCanUndo(App.state.cutEdit), true);
+  els.get("cutUndoBtn").dispatch("click");
+  assert.equal(App.state.cutEdit.untouchedRough, true);
+  assert.equal(els.get("cutUndoBtn").disabled, true);
+
+  // Move to unsubmitted rough origin 79500; auto-cut finishes at start=79512, end=79560
+  App.state.cutEdit = L.cutEditMoveTo(App.state.cutEdit, 79500);
+  const doneRec = {
+    ...waitRec2,
+    status: "已剪輯",
+    start: 79512,
+    end: 79560,
+    output: "E:\\cut\\a.mp4",
+    finished: "2026-12-31 22:15:00",
+    check: "對上",
+  };
+  App.state.cutDay.state = { 合成等待2200: doneRec };
+  App.renderCutDetail();
+  assert.equal(App.state.cutEdit.origin, 79500, "未送出剪點不可被背景自動出片覆蓋");
+  assert.equal(els.get("cutShowProductBtn").disabled, false);
+
+  // Click 「成品」 button -> playhead jumps to rec.start offset relative to edit.origin
+  els.get("cutShowProductBtn").dispatch("click");
+  assert.equal(App.state.cutPlayer, "product");
+  assert.equal(App.state.cutEdit.head, Math.round((79512 - 79500) / L.CUT_FRAME));
+
+  // timeupdate while playing product clip keeps using rec.start offset
+  App.state.cutShuttle = { rate: 0, mode: "idle" };
+  videoRef.currentTime = L.CUT_FRAME * 10;
+  videoRef.dispatch("timeupdate");
+  assert.equal(App.state.cutEdit.head, Math.round((79512 - 79500) / L.CUT_FRAME) + 10);
+
+  // P0 regression: 成品 -> ch04 -> 成品 must restore product URL (delete video.dataset.productSrc in cutUsePreview)
+  const expectedProductUrl = `cutvideo://${doneRec.output}?v=${encodeURIComponent(doneRec.finished)}`;
+  assert.equal(videoRef.src, expectedProductUrl);
+  App.state.cutPv = {
+    token: App.state.cutMediaSeq,
+    url: "cutvideo://pv.mp4",
+    map: { offset: 0, frames: 300, firstPts: 0 },
+    ready: true,
+  };
+  els.get("cutShowPreviewBtn").dispatch("click");
+  assert.equal(App.state.cutPlayer, "preview");
+  assert.equal(videoRef.src, "cutvideo://pv.mp4");
+  assert.equal(videoRef.dataset.productSrc, undefined, "cutUsePreview 應清除 dataset.productSrc");
+  els.get("cutShowProductBtn").dispatch("click");
+  assert.equal(App.state.cutPlayer, "product");
+  assert.equal(videoRef.src, expectedProductUrl, "切回成品時 video.src 必須還原為成品 URL");
+
+  // Polish 1: active shuttle preserves untouchedRough edit during background poll updating guess/tape_seconds
+  const waitBase = {
+    ...waitRec1,
+    slug: "合成走帶保護2200",
+    guess: null,
+    tape_seconds: 0,
+  };
+  App.state.cutSelected = "合成走帶保護2200";
+  App.state.cutDay.state = { 合成走帶保護2200: waitBase };
+  App.renderCutDetail();
+  const originBeforeShuttle = App.state.cutEdit.origin;
+  assert.equal(App.state.cutEdit.untouchedRough, true);
+  App.state.cutShuttle = { rate: 2, mode: "shuttle" };
+  App.state.cutDay.state = { 合成走帶保護2200: { ...waitBase, guess: 79510, tape_seconds: 48 } };
+  App.renderCutDetail();
+  assert.equal(App.state.cutEdit.origin, originBeforeShuttle, "走帶播放中背景補入 guess 不可重置時間軸");
+  assert.equal(App.state.cutShuttle.rate, 2, "走帶播放中不可中斷 shuttle");
+
+  // Polish 2: widen then undo reloads media because view.a/view.b changed
+  App.state.cutShuttle = { rate: 0, mode: "idle" };
+  App.state.cutDrag = null;
+  els.get("cutWidenBtn").dispatch("click");
+  const widenedView = { ...App.state.cutEdit.view };
+  const seqBeforeUndo = App.state.cutMediaSeq;
+  App.state.cutEdit = L.cutSetEdge(App.state.cutEdit, "in", App.state.cutEdit.inF + 10);
+  els.get("cutUndoBtn").dispatch("click");
+  assert.notDeepEqual(App.state.cutEdit.view, widenedView, "還原後應恢復原始 view 範圍");
+  assert.ok(App.state.cutMediaSeq > seqBeforeUndo, "擴大範圍後還原必須重載媒體對齊縮圖");
+
+  // Polish 3: canPatch transitions cleanly to full rebuild when syncCutEditForRecord yields !S.cutEdit
+  App.state.cutSelected = "合成轉無編2200";
+  App.state.cutDay.state = { 合成轉無編2200: { ...waitRec1, slug: "合成轉無編2200" } };
+  App.renderCutDetail();
+  assert.ok(App.state.cutEdit, "初始等待中應有 S.cutEdit");
+  App.state.cutDay.state = {
+    合成轉無編2200: {
+      ...waitRec1,
+      slug: "合成轉無編2200",
+      status: "不處理",
+      written: "",
+      aired: "",
+      guess: null,
+      start: null,
+      end: null,
+    },
+  };
+  App.renderCutDetail();
+  assert.equal(App.state.cutEdit, null, "無時間錨點後 S.cutEdit 應為 null");
+  assert.equal(detailBox.querySelector(".cut-editor"), null, "應退回完整重建且不含 .cut-editor");
+  assert.match(detailInner, /cut-novideo/, "退回完整重建應顯示無影片區塊");
+});
+
 
 
 

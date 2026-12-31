@@ -15,7 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from news_cut import __main__ as cli
-from news_cut import auto, deliver, proxy, review, sources
+from news_cut import auto, deliver, proxy, review, sources, watch
 from news_cut.recording import Segment, format_clock
 from news_cut.rundown import RundownStory
 
@@ -922,6 +922,494 @@ class WaitingManualCutTests(unittest.TestCase):
                 self.assertEqual(render_spy, [])
                 self.assertEqual(auto.load_state(root, day)[slug]["check"], review.HUMAN)
                 self.assertEqual(auto.load_state(root, day)[slug]["title"], new_title)
+
+    # ------------------------------------------------------------------ Phase 2: P0-A
+    def test_p0a_wait_json_overwrite_and_cancel_safety(self) -> None:
+        import subprocess
+        day = date(2026, 12, 31)
+        now = datetime(2026, 12, 31, 22, 10, 0)
+        segs = [Segment(Path("seg_2200.mp4"), 79200.0)]  # 22:00..22:10
+
+        # 1) Same-second millisecond overwrite supersedes old request and deletes old .wait.json
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            slug = "合成改單覆蓋2200"
+            auto.save_state(root, day, {
+                slug: auto.Record(slug=slug, written="22:05:00", status=auto.WAIT, show="2200", title="改單標題")
+            })
+            p1 = _write_req(
+                root, day, slug, 79500.0, 79560.0,
+                at="2026-12-31 22:08:00", name=f"{slug}__20261231-220800_100.json",
+            )
+            w1 = p1.with_name(p1.stem + ".wait.json")
+            w1.write_text(json.dumps({"waiting": "old wait"}, ensure_ascii=False), encoding="utf-8")
+            # Second request in same second with higher suffix -> supersedes p1
+            p2 = _write_req(
+                root, day, slug, 79860.0, 79920.0,  # 22:11..22:12 (not settled yet)
+                at="2026-12-31 22:08:00", name=f"{slug}__20261231-220800_250.json",
+            )
+            with (
+                mock.patch.object(auto, "day_segments", return_value=segs),
+                mock.patch.object(auto, "recording_ready", return_value=False),
+            ):
+                cut = review.apply_requests(root, cfg, lambda _m: None, now, days_back=1)
+            self.assertEqual(cut, 0)
+            self.assertFalse(p1.exists(), "舊需求應移入 done/")
+            self.assertFalse(w1.exists(), "舊 .wait.json 應被刪除")
+            self.assertTrue((p1.parent / "done" / p1.name).exists())
+            self.assertTrue(p2.exists(), "新需求應保留等待封檔")
+            self.assertTrue(p2.with_name(p2.stem + ".wait.json").exists())
+
+        # 2) _finish() returns False and does not overwrite existing done result if p vanished
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            req_dir = root / "requests" / "20261231"
+            done_dir = req_dir / "done"
+            done_dir.mkdir(parents=True)
+            p_gone = req_dir / "合成取消__1.json"
+            w_orphan = req_dir / "合成取消__1.wait.json"
+            w_orphan.write_text(json.dumps({"waiting": "x"}), encoding="utf-8")
+            res_cancel = done_dir / "合成取消__1.result.json"
+            res_cancel.write_text(json.dumps({"ok": False, "cancelled": True}), encoding="utf-8")
+
+            ok = review._finish(p_gone, {"ok": True, "output": "should-not-overwrite"}, now=now)
+            self.assertFalse(ok)
+            self.assertFalse(w_orphan.exists(), "殘留 .wait.json 應被清理")
+            saved_res = json.loads(res_cancel.read_text(encoding="utf-8"))
+            self.assertTrue(saved_res.get("cancelled"), "不可覆寫既有取消結果")
+
+        # 3) Request vanished before wait.json write -> no orphan .wait.json
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            slug = "合成等前取消2200"
+            auto.save_state(root, day, {
+                slug: auto.Record(slug=slug, written="22:05:00", status=auto.WAIT, show="2200", title="等前取消")
+            })
+            p = _write_req(root, day, slug, 79860.0, 79920.0, at="2026-12-31 22:09:00")
+
+            def cancel_during_ready_check(*_a, **_kw):
+                p.unlink()
+                return False
+
+            with (
+                mock.patch.object(auto, "day_segments", return_value=segs),
+                mock.patch.object(auto, "recording_ready", side_effect=cancel_during_ready_check),
+            ):
+                self.assertEqual(review.apply_requests(root, cfg, lambda _m: None, now, days_back=1), 0)
+            self.assertFalse(p.with_name(p.stem + ".wait.json").exists(), "已取消需求不得產生孤兒 .wait.json")
+
+        # 4) Request enters render: .wait.json MUST be deleted BEFORE render_atomic runs;
+        #    if cancelled mid-render, no FileNotFoundError, cancelled result preserved,
+        #    AND state.json MUST still be synced to DONE/HUMAN/output for disk consistency.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            slug = "合成渲染中取消2200"
+            auto.save_state(root, day, {
+                slug: auto.Record(slug=slug, written="22:05:00", status=auto.WAIT, show="2200", title="渲染中取消")
+            })
+            rev_dir = root / "review" / "20261231"
+            rev_dir.mkdir(parents=True)
+            rev_path = rev_dir / f"{slug}.json"
+            rev_path.write_text(json.dumps({"slug": slug, "verdict": "重剪", "deliver": "stop"}, ensure_ascii=False), encoding="utf-8")
+            p = _write_req(root, day, slug, 79210.0, 79270.0, at="2026-12-31 22:09:00")
+            wait_p = p.with_name(p.stem + ".wait.json")
+            wait_p.write_text(json.dumps({"waiting": "ch04 錄影還沒錄完這段"}, ensure_ascii=False), encoding="utf-8")
+            wait_exists_in_render: list[bool] = []
+            rendered_out: list[Path] = []
+
+            def cancel_during_render(_s, _a, _b, _bar, out_path, _ff):
+                wait_exists_in_render.append(wait_p.exists())
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"MP4")
+                rendered_out.append(out_path)
+                if p.exists():
+                    done_dir = p.parent / "done"
+                    done_dir.mkdir(exist_ok=True)
+                    p.replace(done_dir / p.name)
+                    (done_dir / f"{p.stem}.result.json").write_text(json.dumps({"ok": False, "cancelled": True}), encoding="utf-8")
+
+            with (
+                mock.patch.object(auto, "day_segments", return_value=segs),
+                mock.patch.object(auto, "recording_ready", return_value=True),
+                mock.patch.object(review, "render", side_effect=cancel_during_render),
+            ):
+                cut = review.apply_requests(root, cfg, lambda _m: None, now, days_back=1)
+            self.assertEqual(wait_exists_in_render, [False], "進入 render_atomic 前必須先刪除 .wait.json")
+            self.assertEqual(cut, 1, "已寫出成品檔時必須同步更新 state 計數，避免磁碟與 state 分歧")
+            saved_state = auto.load_state(root, day)[slug]
+            self.assertEqual(saved_state["status"], auto.DONE)
+            self.assertEqual(saved_state["check"], review.HUMAN)
+            self.assertEqual(saved_state["output"], str(root / "1231" / "2200" / "渲染中取消.mp4"))
+            self.assertEqual(len(rendered_out), 1)
+            self.assertTrue(rendered_out[0].name.endswith(".new.mp4"))
+            saved_res = json.loads((p.parent / "done" / f"{p.stem}.result.json").read_text(encoding="utf-8"))
+            self.assertTrue(saved_res.get("cancelled"), "不可覆寫既有 cancelled 結果檔")
+            self.assertIsNone(json.loads(rev_path.read_text(encoding="utf-8")).get("deliver"), "成品已覆寫並同步 state，應一致清除 deliver: stop")
+
+        # 5) Request vanished inside recording_ready (returning True) -> render MUST NOT run
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            slug = "合成開轉前取消2200"
+            auto.save_state(root, day, {
+                slug: auto.Record(slug=slug, written="22:05:00", status=auto.WAIT, show="2200", title="開轉前取消")
+            })
+            p = _write_req(root, day, slug, 79210.0, 79270.0, at="2026-12-31 22:09:00")
+            wait_p = p.with_name(p.stem + ".wait.json")
+            wait_p.write_text(json.dumps({"waiting": "x"}, ensure_ascii=False), encoding="utf-8")
+            render_called: list[Path] = []
+
+            def cancel_then_ready(*_a, **_kw):
+                p.unlink()
+                return True
+
+            with (
+                mock.patch.object(auto, "day_segments", return_value=segs),
+                mock.patch.object(auto, "recording_ready", side_effect=cancel_then_ready),
+                mock.patch.object(review, "render", side_effect=lambda _s, _a, _b, _bar, out_path, _ff: render_called.append(out_path)),
+            ):
+                cut = review.apply_requests(root, cfg, lambda _m: None, now, days_back=1)
+            self.assertEqual(cut, 0)
+            self.assertEqual(render_called, [], "開轉前需求已消失不得進入 render")
+            self.assertFalse(wait_p.exists(), "開轉前應清理 .wait.json")
+            self.assertEqual(auto.load_state(root, day)[slug]["status"], auto.WAIT)
+
+        _ = subprocess
+
+    # ------------------------------------------------------------------ Phase 2: P0-B
+    def test_p0b_watch_until_waits_for_pending_manual_request_past_midnight(self) -> None:
+        day0 = date(2026, 12, 31)
+        slug = "合成跨夜收工保護2400"
+        title = "合成跨夜收工標題"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = _base_cfg(root)
+            cfg.update({"watch_from": "07:00", "watch_until": "01:00", "watch_grace_minutes": 40, "poll_seconds": 1})
+            # State record is NOCLIP (NOT WAIT!)
+            auto.save_state(root, day0, {
+                slug: auto.Record(slug=slug, written="24:45:00", status=auto.NOCLIP, show="2400", title=title)
+            })
+            # Pending manual request covering 00:50..01:00 (24:50..25:00), seals at 01:00:20
+            start = 24 * 3600 + 50 * 60
+            end = 25 * 3600
+            req_path = _write_req(root, day0, slug, start, end, at="2027-01-01 00:59:00")
+            segs = [Segment(Path("seg_2450.mp4"), start)]
+
+            # Unit check of watch_waiting_slugs (dedup + preserves order)
+            recs_map = {slug: auto.Record(slug=slug, written="24:45:00", status=auto.NOCLIP, show="2400")}
+            self.assertEqual(watch.watch_waiting_slugs(root, day0, recs_map), [slug])
+
+            # Simulated clock: start at 01:00:05 (not settled yet), round 2 at 01:00:25 (settled!), round 3 at 01:00:45 (exits)
+            ticks = iter([
+                datetime(2027, 1, 1, 1, 0, 5),   # started
+                datetime(2027, 1, 1, 1, 0, 5),   # round 1 now
+                datetime(2027, 1, 1, 1, 0, 5),   # status round write
+                datetime(2027, 1, 1, 1, 0, 25),  # round 2 now
+                datetime(2027, 1, 1, 1, 0, 25),  # status round write
+                datetime(2027, 1, 1, 1, 0, 45),  # round 3 now
+                datetime(2027, 1, 1, 1, 0, 45),  # status round write
+                datetime(2027, 1, 1, 1, 0, 45),  # ended
+            ])
+            last_dt = datetime(2027, 1, 1, 1, 0, 45)
+
+            class _FakeClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    nonlocal last_dt
+                    last_dt = next(ticks, last_dt)
+                    return cls(*last_dt.timetuple()[:6])
+
+            events: list[str] = []
+            deliver_mock = mock.Mock()
+            deliver_mock.notify = mock.Mock(side_effect=lambda: events.append("notify"))
+            deliver_mock.start = mock.Mock()
+            deliver_mock.close = mock.Mock(side_effect=lambda **_k: events.append("close"))
+            proxy_mock = mock.Mock()
+            proxy_mock.stop = mock.Mock()
+            proxy_mock.start = mock.Mock()
+            rendered: list[Path] = []
+            maintain_calls: list[tuple[date, bool]] = []
+
+            def track_maintain(_r, d_chk, _is_prev, _c, _l, _n, *, run_deliver=True):
+                maintain_calls.append((d_chk, run_deliver))
+                if run_deliver:
+                    events.append(f"flush:{d_chk.isoformat()}")
+
+            def ok_render(_segs, _s, _e, _bar, out_path, _ff):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"MIDNIGHT_MANUAL_MP4")
+                rendered.append(out_path)
+
+            with contextlib.ExitStack() as st:
+                st.enter_context(mock.patch.dict(watch.DEFAULTS, output_root=str(root)))
+                st.enter_context(mock.patch.object(watch, "datetime", _FakeClock))
+                st.enter_context(mock.patch.object(watch, "load_config", return_value=cfg))
+                st.enter_context(mock.patch.object(watch, "Index"))
+                st.enter_context(mock.patch.object(watch, "Logger", lambda _r: (lambda _m: None)))
+                st.enter_context(mock.patch.object(watch, "day_segments", return_value=segs))
+                st.enter_context(mock.patch.object(auto, "day_segments", return_value=segs))
+                st.enter_context(mock.patch.object(watch, "maintain_day_post_process", side_effect=track_maintain))
+                st.enter_context(mock.patch.object(watch.time, "sleep", return_value=None))
+                st.enter_context(mock.patch.object(proxy, "Worker", return_value=proxy_mock))
+                st.enter_context(mock.patch.object(deliver, "Worker", return_value=deliver_mock))
+                st.enter_context(mock.patch("signal.signal"))
+                st.enter_context(mock.patch.object(sources, "day_start", return_value="02:00"))
+                st.enter_context(mock.patch.object(sources, "broadcast_day", return_value=day0))
+                st.enter_context(mock.patch.object(auto, "process_day", return_value=recs_map))
+                st.enter_context(mock.patch.object(review, "render", side_effect=ok_render))
+                st.enter_context(mock.patch.object(review, "frame_check", return_value={"result": "對上"}))
+                watch.watch()
+
+            self.assertEqual(len(rendered), 1, "watch 必須等跨夜人工需求封檔出片後才收工")
+            self.assertFalse(req_path.exists())
+            self.assertFalse(req_path.with_name(req_path.stem + ".wait.json").exists())
+            self.assertGreaterEqual(deliver_mock.notify.call_count, 1)
+            self.assertIn((day0, True), maintain_calls, "正常收工前必須同步沖刷 deliver (run_deliver=True)")
+            self.assertIn((day0 - timedelta(days=1), True), maintain_calls, "正常收工前也須沖刷前一日 deliver")
+            flush_idx = events.index(f"flush:{day0.isoformat()}")
+            close_idx = events.index("close")
+            self.assertLess(flush_idx, close_idx, "同步 deliver 沖刷必須早於 deliverer.close()")
+            self.assertEqual(auto.load_state(root, day0)[slug]["check"], review.HUMAN)
+
+    def test_p0b_watch_until_flushes_last_midnight_clip_into_upload_dir(self) -> None:
+        day0 = date(2026, 12, 31)
+        slug = "合成壓線搬移2400"
+        title = "合成壓線搬移標題"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "cut"
+            upload = Path(td) / "upload"
+            root.mkdir()
+            (upload / "0101早播").mkdir(parents=True)
+            cfg = _base_cfg(root)
+            cfg.update({
+                "watch_from": "07:00",
+                "watch_until": "01:00",
+                "watch_grace_minutes": 40,
+                "poll_seconds": 1,
+                "deliver_root": str(upload),
+            })
+            auto.save_state(root, day0, {
+                slug: auto.Record(slug=slug, written="24:45:00", status=auto.NOCLIP, show="2400", title=title)
+            })
+            start = 24 * 3600 + 50 * 60
+            end = 25 * 3600
+            _write_req(root, day0, slug, start, end, at="2027-01-01 00:59:00")
+            segs = [Segment(Path("seg_2450.mp4"), start)]
+            recs_map = {slug: auto.Record(slug=slug, written="24:45:00", status=auto.NOCLIP, show="2400", title=title)}
+
+            ticks = iter([
+                datetime(2027, 1, 1, 1, 0, 25),  # started
+                datetime(2027, 1, 1, 1, 0, 25),  # round 1 now (already settled!)
+                datetime(2027, 1, 1, 1, 0, 25),  # status round write
+                datetime(2027, 1, 1, 1, 0, 25),  # ended
+            ])
+            last_dt = datetime(2027, 1, 1, 1, 0, 25)
+
+            class _FakeClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    nonlocal last_dt
+                    last_dt = next(ticks, last_dt)
+                    return cls(*last_dt.timetuple()[:6])
+
+            # Background deliverer is a no-op so only synchronous flush before exit can copy the clip
+            deliver_mock = mock.Mock()
+            deliver_mock.notify = mock.Mock()
+            deliver_mock.start = mock.Mock()
+            deliver_mock.close = mock.Mock()
+            proxy_mock = mock.Mock()
+            proxy_mock.stop = mock.Mock()
+            proxy_mock.start = mock.Mock()
+
+            def ok_render(_segs, _s, _e, _bar, out_path, _ff):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"MIDNIGHT_FINAL_CLIP")
+
+            with contextlib.ExitStack() as st:
+                st.enter_context(mock.patch.dict(watch.DEFAULTS, output_root=str(root)))
+                st.enter_context(mock.patch.object(watch, "datetime", _FakeClock))
+                st.enter_context(mock.patch.object(watch, "load_config", return_value=cfg))
+                st.enter_context(mock.patch.object(watch, "Index"))
+                st.enter_context(mock.patch.object(watch, "Logger", lambda _r: (lambda _m: None)))
+                st.enter_context(mock.patch.object(watch, "day_segments", return_value=segs))
+                st.enter_context(mock.patch.object(auto, "day_segments", return_value=segs))
+                st.enter_context(mock.patch.object(watch.time, "sleep", return_value=None))
+                st.enter_context(mock.patch.object(proxy, "Worker", return_value=proxy_mock))
+                st.enter_context(mock.patch.object(deliver, "Worker", return_value=deliver_mock))
+                st.enter_context(mock.patch("signal.signal"))
+                st.enter_context(mock.patch.object(sources, "day_start", return_value="02:00"))
+                st.enter_context(mock.patch.object(sources, "broadcast_day", return_value=day0))
+                st.enter_context(mock.patch.object(auto, "process_day", return_value=recs_map))
+                st.enter_context(mock.patch.object(review, "render", side_effect=ok_render))
+                st.enter_context(mock.patch.object(review, "frame_check", return_value={"result": "對上"}))
+                watch.watch()
+
+            dest_clip = upload / "0101早播" / f"{title}.mp4"
+            self.assertTrue(dest_clip.is_file(), f"壓線成品應在收工前同步搬進 {dest_clip}")
+            self.assertEqual(dest_clip.read_bytes(), b"MIDNIGHT_FINAL_CLIP")
+
+    # ------------------------------------------------------------------ Phase 2: P0-C
+    def test_p0c_watch_version_and_handoff_preserves_since(self) -> None:
+        day0 = date(2026, 12, 31)
+        started = datetime(2026, 12, 31, 14, 5, 0)
+        with mock.patch.dict(os.environ, {"NEWS_CUT_APP_VERSION": "0.5.99"}, clear=False):
+            self.assertEqual(watch.watch_version(), "0.5.99")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NEWS_CUT_APP_VERSION", None)
+            self.assertTrue(watch.watch_version())
+
+        # Handoff flag/reason preserves same-day since
+        self.assertEqual(
+            watch.watch_since({"state": "stopped", "day": "2026-12-31", "since": "07:00", "handoff": True},
+                              started, "07:00", day0=day0),
+            "07:00",
+        )
+        self.assertEqual(
+            watch.watch_since({"state": "stopped", "day": "2026-12-31", "since": "07:00", "reason": "版本更新平滑重啟"},
+                              started, "07:00", day0=day0),
+            "07:00",
+        )
+        self.assertEqual(
+            watch.watch_since({"state": "stopped", "day": "2026-12-31", "since": "07:00", "reason": "從剪輯頁停止"},
+                              started, "07:00", day0=day0, handoff=True),
+            "07:00",
+        )
+        # Previous broadcast day never inherits since even with handoff=True
+        self.assertEqual(
+            watch.watch_since({"state": "stopped", "day": "2026-12-30", "since": "07:00", "handoff": True},
+                              started, "07:00", day0=day0),
+            "13:50",
+        )
+        # Regular stop without handoff keeps existing behavior
+        self.assertEqual(
+            watch.watch_since({"state": "stopped", "day": "2026-12-31", "since": "07:00", "reason": "從剪輯頁停止"},
+                              started, "07:00", day0=day0),
+            "13:50",
+        )
+
+        # Full watch.watch() writes version and handoff flag, next watch consumes watch.handoff
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = dict(auto.DEFAULTS, output_root=str(root), watch_from="07:00", watch_until="", poll_seconds=1)
+            seen_since: list[str] = []
+
+            def run_once(hh: int, mm: int, stop_text: str) -> None:
+                now = datetime(2026, 12, 31, hh, mm, 0)
+
+                class _Clock(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return cls(*now.timetuple()[:6])
+
+                with contextlib.ExitStack() as st:
+                    st.enter_context(mock.patch.dict(watch.DEFAULTS, output_root=str(root)))
+                    st.enter_context(mock.patch.dict(os.environ, {"NEWS_CUT_APP_VERSION": "0.5.24"}, clear=False))
+                    st.enter_context(mock.patch.object(watch, "datetime", _Clock))
+                    st.enter_context(mock.patch.object(watch, "load_config", return_value=cfg))
+                    st.enter_context(mock.patch.object(watch, "Index"))
+                    st.enter_context(mock.patch.object(watch, "Logger", lambda _r: (lambda _m: None)))
+                    st.enter_context(mock.patch.object(watch, "day_segments", return_value=[]))
+                    st.enter_context(mock.patch.object(watch, "maintain_day_post_process"))
+                    st.enter_context(mock.patch.object(watch.time, "sleep", lambda *_: (root / watch.WATCH_STOP).write_text(stop_text, encoding="utf-8")))
+                    st.enter_context(mock.patch.object(proxy, "Worker"))
+                    st.enter_context(mock.patch.object(deliver, "Worker"))
+                    st.enter_context(mock.patch("signal.signal"))
+                    st.enter_context(mock.patch.object(sources, "day_start", return_value="02:00"))
+                    st.enter_context(mock.patch.object(sources, "broadcast_day", return_value=day0))
+                    st.enter_context(mock.patch.object(auto, "process_day", lambda *_a, since="", **_k: seen_since.append(since) or {}))
+                    watch.watch()
+
+            run_once(7, 5, "PC1 handoff")
+            st1 = watch.watch_status(root)
+            self.assertEqual(st1.get("version"), "0.5.24")
+            self.assertEqual(st1.get("since"), "07:00")
+            self.assertTrue(st1.get("handoff"))
+
+            # Simulate restart with watch.handoff file present
+            handoff_flag = root / watch.WATCH_HANDOFF
+            handoff_flag.write_text("1", encoding="utf-8")
+            run_once(15, 5, "PC1 normal")
+            self.assertEqual(seen_since, ["07:00", "07:00"])
+            self.assertFalse(handoff_flag.exists(), "啟動後應清除 watch.handoff")
+            self.assertFalse(watch.watch_status(root).get("handoff"))
+
+    # ------------------------------------------------------------------ Phase 2: P2
+    def test_p2_preview_and_marks_atomic_writes_preserve_existing_on_failure(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            seg = Segment(work / "seg1.mp4", 36000.0)
+            out = work / "pv.mp4"
+            out.write_bytes(b"ORIGINAL_VALID_PV")
+
+            # 1) preview() success writes temp .part.mp4 then replaces target
+            seen_pv_out: list[Path] = []
+
+            def fake_pv_ok(cmd, **_kw):
+                target = Path(cmd[-1])
+                seen_pv_out.append(target)
+                target.write_bytes(b"NEW_PV_DATA")
+                return mock.Mock(returncode=0)
+
+            with (
+                mock.patch.object(review, "has_nvenc", return_value=False),
+                mock.patch.object(review, "open_range_args", return_value=["-i", "in.mp4"]),
+                mock.patch.object(review.subprocess, "run", side_effect=fake_pv_ok),
+            ):
+                review.preview([seg], 36000.0, 36010.0, out, "ffmpeg")
+            self.assertTrue(seen_pv_out[0].name.endswith(".part.mp4"))
+            self.assertEqual(out.read_bytes(), b"NEW_PV_DATA")
+            self.assertEqual(list(work.glob("*.part.mp4")), [])
+
+            # 2) preview() failure leaves original file intact and deletes temp .part.mp4
+            out.write_bytes(b"ORIGINAL_VALID_PV")
+
+            def fake_pv_fail(cmd, **_kw):
+                Path(cmd[-1]).write_bytes(b"BROKEN_HALF")
+                raise subprocess.TimeoutExpired(cmd, 10)
+
+            with (
+                mock.patch.object(review, "has_nvenc", return_value=False),
+                mock.patch.object(review, "open_range_args", return_value=["-i", "in.mp4"]),
+                mock.patch.object(review.subprocess, "run", side_effect=fake_pv_fail),
+            ):
+                with self.assertRaises(RuntimeError):
+                    review.preview([seg], 36000.0, 36010.0, out, "ffmpeg")
+            self.assertEqual(out.read_bytes(), b"ORIGINAL_VALID_PV")
+            self.assertEqual(list(work.glob("*.part.mp4")), [])
+
+            # 3) preview_copy() failure leaves original intact and deletes temp .part.mp4
+            with (
+                mock.patch.object(review, "ffprobe_keyframes", return_value=[0.0]),
+                mock.patch.object(review.subprocess, "run", side_effect=fake_pv_fail),
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    review.preview_copy([seg], 36000.0, 36010.0, out, "ffmpeg")
+            self.assertEqual(out.read_bytes(), b"ORIGINAL_VALID_PV")
+            self.assertEqual(list(work.glob("*.part.mp4")), [])
+
+            # 4) preview_marks() failure leaves original wave PNG intact and cleans temp .part.wave.png
+            wave = work / "pv.wave.png"
+            wave.write_bytes(b"ORIGINAL_VALID_WAVE")
+            seen_wave_out: list[Path] = []
+
+            def fake_popen(cmd, **_kw):
+                if "showwavespic" in " ".join(str(c) for c in cmd):
+                    target = Path(cmd[-1])
+                    seen_wave_out.append(target)
+                    target.write_bytes(b"HALF_WAVE")
+                    return mock.Mock(communicate=mock.Mock(return_value=(b"", b"err")), returncode=1, args=cmd, poll=mock.Mock(return_value=1))
+                return mock.Mock(communicate=mock.Mock(return_value=("", "")), returncode=0, args=cmd, poll=mock.Mock(return_value=0))
+
+            with mock.patch.object(review.subprocess, "Popen", side_effect=fake_popen):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    review.preview_marks(out, "ffmpeg")
+            self.assertTrue(seen_wave_out[0].name.endswith(".part.wave.png"))
+            self.assertEqual(wave.read_bytes(), b"ORIGINAL_VALID_WAVE")
+            self.assertEqual(list(work.glob("*.part.wave.png")), [])
 
 
 if __name__ == "__main__":

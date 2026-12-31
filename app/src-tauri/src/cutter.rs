@@ -200,11 +200,15 @@ pub fn resolve(app: &tauri::AppHandle, cfg: &CutConfig) -> Result<Cutter, String
     }
     let ffmpeg = runtime_ffmpeg(&rt);
     let models = runtime_models(&rt);
-    let env = cutter_env(
+    let mut env = cutter_env(
         cfg,
         ffmpeg.is_file().then_some(ffmpeg.as_path()),
         models.is_dir().then_some(models.as_path()),
     );
+    env.push((
+        "NEWS_CUT_APP_VERSION",
+        app.package_info().version.to_string(),
+    ));
     Ok(Cutter { python, dir, env })
 }
 

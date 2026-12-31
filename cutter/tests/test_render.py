@@ -258,16 +258,27 @@ class FfmpegTimeoutTests(unittest.TestCase):
             clip = root / "pv.mp4"
             clip.write_bytes(b"x")
             wave = root / "pv.wave.png"
-            wave.write_bytes(b"partial")
+            wave.write_bytes(b"existing-valid")
+            seen_wave_tmp: list[Path] = []
             fake_popen, procs = self._make_fake_popen(lambda _cmd: "hang")
-            with mock.patch("subprocess.Popen", fake_popen):
+
+            def fake_popen_writing_tmp(cmd, *args, **kwargs):
+                if "showwavespic" in " ".join(str(c) for c in cmd):
+                    tmp_target = Path(cmd[-1])
+                    tmp_target.write_bytes(b"partial")
+                    seen_wave_tmp.append(tmp_target)
+                return fake_popen(cmd, *args, **kwargs)
+
+            with mock.patch("subprocess.Popen", fake_popen_writing_tmp):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     review.preview_marks(clip, "ffmpeg")
             self.assertEqual(len(procs), 2)
             for p in procs:
                 self.assertTrue(p.killed and p.reaped)
                 self.assertTrue(p.timeouts and max(p.timeouts) <= 7200)
-            self.assertFalse(wave.exists())
+            self.assertTrue(seen_wave_tmp and seen_wave_tmp[0].name.endswith(".part.wave.png"))
+            self.assertEqual(list(root.glob("*.part.wave.png")), [])
+            self.assertEqual(wave.read_bytes(), b"existing-valid")
 
     def test_p1_13_index_and_proxy_timeouts_have_sufficient_floor_and_clean_up(self) -> None:
         from news_cut import index, proxy

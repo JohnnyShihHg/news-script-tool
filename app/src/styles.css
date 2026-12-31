@@ -1238,6 +1238,7 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 #cutRightBtn.deliver-err { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); font-weight: 600; }
 #cutDeliverBtn.deliver-stop-btn { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); font-weight: 600; }
 #cutDeliverBtn.deliver-resume-btn { background: var(--info-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+#cutCancelReqBtn { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); font-weight: 600; }
 .cut-detail {
   min-height: 0;
   overflow-y: auto;
@@ -1590,13 +1591,15 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   box-shadow: 0 0 6px #fff;
   animation: onair-dot 2.8s ease-in-out infinite;
 }
-.cut-watch.cut-watch-stopping {
+.cut-watch.cut-watch-stopping,
+.cut-watch.cut-watch-outdated {
   background: var(--warn-bg);
   border-color: color-mix(in srgb, var(--warn) 40%, transparent);
   color: var(--warn);
   font-weight: 600;
 }
-.cut-watch.cut-watch-stopping .cut-watch-dot { background: var(--warn); }
+.cut-watch.cut-watch-stopping .cut-watch-dot,
+.cut-watch.cut-watch-outdated .cut-watch-dot { background: var(--warn); }
 .cut-watch.cut-watch-lost, .cut-watch.cut-watch-error {
   background: var(--danger-bg);
   border-color: color-mix(in srgb, var(--danger) 40%, transparent);
@@ -1626,6 +1629,15 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
   background: #fff;
   border-color: #fff;
   color: var(--onair);
+}
+.cut-watch.cut-watch-outdated #cutWatchBtn {
+  background: var(--warn);
+  border-color: var(--warn);
+  color: #fff;
+}
+.cut-watch.cut-watch-outdated #cutWatchBtn:hover:not(:disabled) {
+  filter: brightness(1.08);
+  color: #fff;
 }
 .cut-watch.cut-watch-off #cutWatchBtn,
 .cut-watch.cut-watch-lost #cutWatchBtn,

@@ -20,6 +20,7 @@
 
   let cutFilter = "all";
   let cutShownSig = "";
+  let cutShownSlug = "";
   let lastCutListHtml = "";
   let cutTimer = null;
   let cutLoading = false;
@@ -30,6 +31,10 @@
   let cutRuntimeInstallPromise = null;
   let cutRuntimeAutoAttempted = false;
   let cutRuntimeProgressText = "";
+  let cutWatchHandoffAttempted = false;
+  let cutWatchHandoffPhase = "";
+  let cutWatchHandoffDeadline = 0;
+  const CUT_WATCH_HANDOFF_TIMEOUT_MS = 120_000;
   const cutRuntimeProgressListeners = new Set();
 
   const cutMsg = (text, kind = "") => setBanner("cutMsg", text, kind);
@@ -152,6 +157,7 @@
   }
 
   function cutWatchRunningForDeliver() {
+    if (cutWatchHandoffPhase) return true;
     if (!S.cutWatch) return undefined;
     return Boolean(S.cutWatch.running || Date.now() < S.cutWatchStartingUntil);
   }
@@ -275,6 +281,72 @@
     cutScheduleReload();
   }
 
+  async function startCutWatchHandoff(trigger) {
+    if (cutWatchHandoffPhase) return;
+    cutWatchHandoffAttempted = true;
+    cutWatchHandoffPhase = "stopping";
+    cutWatchHandoffDeadline = Date.now() + CUT_WATCH_HANDOFF_TIMEOUT_MS;
+    const oldVer = S.cutWatch?.status?.version ? `v${S.cutWatch.status.version}` : "舊版";
+    const newVer = S.cutWatch?.expected_version ? `v${S.cutWatch.expected_version}` : "新版";
+    try {
+      await invoke("cut_watch_stop", { reason: "handoff" });
+      logDecision(`[剪輯] 偵測到背景自動剪輯為 ${oldVer}（${trigger}），啟動平滑重啟交棒至 ${newVer}`);
+      if (S.cutWatch) S.cutWatch.stopping = true;
+      if (S.viewMode === "cut") renderCutWatch();
+      scheduleCutWatchBgPoll();
+      if (S.viewMode === "cut") cutScheduleReload();
+    } catch (err) {
+      cutWatchHandoffPhase = "";
+      cutWatchHandoffDeadline = 0;
+      logDecision(`[剪輯] 平滑重啟交棒送出停止失敗：${err}`);
+      if (S.viewMode === "cut" && !cutMsgIsDeliverAlert) {
+        cutMsg(`⚠ 平滑重啟停止舊版失敗：${err}`, "error");
+      }
+    }
+  }
+
+  async function maybeAdvanceCutWatchHandoff() {
+    if (!S.cutEnabled || !S.cutWatch || S.cutWatch.error) return;
+    if (cutWatchHandoffPhase === "stopping") {
+      if (Date.now() >= cutWatchHandoffDeadline) {
+        cutWatchHandoffPhase = "";
+        cutWatchHandoffDeadline = 0;
+        logDecision("[剪輯] 平滑重啟等待舊版收尾逾時，已中止自動交棒");
+        if (S.viewMode === "cut" && !cutMsgIsDeliverAlert) {
+          cutMsg("⚠ 等待舊版自動剪輯收尾逾時，請稍後手動按「重啟更新」", "error");
+        }
+        return;
+      }
+      if (!S.cutWatch.running && !S.cutWatch.stopping) {
+        cutWatchHandoffPhase = "starting";
+        try {
+          await invoke("cut_watch_start", { handoff: true });
+          S.cutWatchStartingUntil = Date.now() + 30_000;
+          logDecision("[剪輯] 舊版自動剪輯已安全結束，已自動啟動新版（保留當日 since）");
+        } catch (err) {
+          logDecision(`[剪輯] 平滑重啟啟動新版失敗：${err}`);
+          if (S.viewMode === "cut" && !cutMsgIsDeliverAlert) {
+            cutMsg(`⚠ 平滑重啟啟動新版失敗：${err}`, "error");
+          }
+        } finally {
+          cutWatchHandoffPhase = "";
+          cutWatchHandoffDeadline = 0;
+        }
+        scheduleCutWatchBgPoll();
+      }
+      return;
+    }
+    if (
+      !cutWatchHandoffPhase &&
+      !cutWatchHandoffAttempted &&
+      S.cutWatch.running &&
+      S.cutWatch.same_host &&
+      S.cutWatch.outdated
+    ) {
+      await startCutWatchHandoff("auto");
+    }
+  }
+
   async function loadCutWatch() {
     try {
       S.cutWatch = await invoke("cut_watch_status");
@@ -284,12 +356,17 @@
     } catch (err) {
       S.cutWatch = { error: String(err), running: Boolean(S.cutWatch?.running) };
     }
+    await maybeAdvanceCutWatchHandoff();
     syncCutDeliverAlerts();
     await App.syncInewsRefreshLoop("偵測到自動剪輯運作中");
   }
 
   function cutWatchBusy() {
-    return !!(S.cutWatch?.stopping || (Date.now() < S.cutWatchStartingUntil && !S.cutWatch?.running));
+    return !!(
+      S.cutWatch?.stopping ||
+      cutWatchHandoffPhase ||
+      (Date.now() < S.cutWatchStartingUntil && !S.cutWatch?.running)
+    );
   }
 
   function renderCutWatch() {
@@ -356,6 +433,7 @@
     for (const [slug, r] of Object.entries(now)) {
       if (seen.has(r.file)) continue;
       const st = L.cutRequestState(slug, [], { [slug]: r }, Date.now());
+      if (st.kind === "none" || !st.text) continue;
       logDecision(`[剪輯] 重剪結果：${slug}　${st.text}`);
     }
   }
@@ -371,17 +449,17 @@
     if (!rows.length) {
       nextHtml = `<div class="empty-state">${cutFilter === "all" ? "沒有稿。" : "這個篩選沒有稿。"}</div>`;
     } else {
-      const pendingSlugs = new Set((S.cutDay.pending || []).map((p) => p.slug));
       const nowMs = Date.now();
+      const watchOpts = { watchRunning: cutWatchRunningForDeliver() };
       nextHtml = rows
         .map((r) => {
           if (r.type === "divider") return `<div class="cut-divider">==== ${escapeHtml(r.hour || "？")} ====</div>`;
           const secs = L.cutSeconds(r.rec);
           const deliver = cutDeliverFor(r.slug, r.rec, nowMs);
-          const req = L.cutRequestState(r.slug, S.cutDay.pending, S.cutDay.results, nowMs);
+          const req = L.cutRequestState(r.slug, S.cutDay.pending, S.cutDay.results, nowMs, watchOpts);
           const rowLabel = L.cutLabel(r.rec, S.cutDay.reviews[r.slug], deliver, req);
-          const busy = pendingSlugs.has(r.slug) || r.rec.status === "等待中" || deliver.busy;
-          const tip = deliver.text || (req.kind === "waiting" ? req.text : "");
+          const busy = req.kind === "waiting" || (r.rec.status === "等待中" && watchOpts.watchRunning !== false) || deliver.busy;
+          const tip = deliver.text || (req.kind === "waiting" || req.waitingRecording ? req.text : "");
           const rowTitle = tip ? ` title="${escapeHtml(tip)}"` : "";
           return `<button class="cut-row${r.slug === S.cutSelected ? " selected" : ""}${busy ? " cut-row-busy" : ""}${deliver.alert ? " cut-row-alert" : ""}" data-slug="${escapeHtml(r.slug)}"${rowTitle}>
             <span class="mono" title="${escapeHtml(`寫入 ${r.written}`)}">${escapeHtml(L.cutClock(r.rec.start_clock || r.written))}</span>
@@ -409,13 +487,15 @@
     const review = S.cutDay.reviews[S.cutSelected];
     const right = review?.verdict === "對";
     const deliver = cutDeliverFor(S.cutSelected, rec);
-    const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now());
+    const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now(), {
+      watchRunning: cutWatchRunningForDeliver(),
+    });
     const label = L.cutLabel(rec, review, deliver, req);
     const headTag = el("cutHeadTag");
     if (headTag) {
       headTag.className = `cut-tag cut-${label.kind}`;
       headTag.textContent = label.text;
-      headTag.title = deliver.text || (req.kind === "waiting" ? req.text : "");
+      headTag.title = deliver.text || (req.kind === "waiting" || req.waitingRecording ? req.text : "");
     }
     const btn = el("cutRightBtn");
     if (btn) {
@@ -447,31 +527,113 @@
     }
   }
 
+  function cutInfoHtml(rec, review) {
+    const secs = L.cutSeconds(rec);
+    const kv = (k, v) => (v ? `<div class="cut-kv"><small>${k}</small><span>${escapeHtml(String(v))}</span></div>` : "");
+    return `
+        ${kv("節次", rec.show)}
+        ${kv("樣式", rec.style)}
+        ${kv("寫入", rec.written)}
+        ${kv("播出時間", rec.aired)}
+        ${kv("起訖", rec.start_clock ? `${rec.start_clock} – ${rec.end_clock}` : "")}
+        ${kv("長度", secs === null ? "" : `${secs} 秒`)}
+        ${kv("2B 帶子", rec.tape_file)}
+        ${kv("片尾檢查", rec.check)}
+        ${kv("人工確認", review?.verdict ? `${review.verdict}（${review.by || "?"} ${String(review.at || "").slice(11, 16)}）` : "")}
+        <div id="cutDeliverKv" class="cut-kv hidden"><small>上傳搬移</small><span id="cutDeliverVal"></span></div>
+        ${kv("成品", rec.output)}`;
+  }
+
+  function cutNotesHtml(rec) {
+    const notes = [rec.reason, ...(rec.notes || [])].filter(Boolean);
+    return notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("");
+  }
+
+  function patchCutDetail(rec, review, { editReloaded = false } = {}) {
+    const title = L.cutDetailTitle(rec);
+    const titleEl = el("cutHeadTitle");
+    if (titleEl) {
+      titleEl.textContent = title;
+      titleEl.classList.toggle("hidden", !title);
+    }
+    const right = review?.verdict === "對";
+    const rightBtn = el("cutRightBtn");
+    if (rightBtn) {
+      rightBtn.classList.toggle("primary", !right);
+      rightBtn.disabled = rec.status !== "已剪輯";
+    }
+    const revealBtn = el("cutRevealBtn");
+    if (revealBtn) revealBtn.disabled = !rec.output;
+    const infoEl = el("cutInfo");
+    if (infoEl) infoEl.innerHTML = cutInfoHtml(rec, review);
+    const notesEl = el("cutNotes");
+    if (notesEl) {
+      const html = cutNotesHtml(rec);
+      notesEl.innerHTML = html;
+      notesEl.classList.toggle("hidden", !html);
+    }
+    const video = el("cutVideo");
+    if (video && S.cutPlayer === "product" && rec.output) {
+      const nextSrc = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+      if (editReloaded || video.dataset.productSrc !== nextSrc) {
+        delete video.dataset.src;
+        video.dataset.productSrc = nextSrc;
+        video.src = nextSrc;
+      }
+    } else if (video && editReloaded && S.cutPlayer === "preview") {
+      delete video.dataset.productSrc;
+    }
+    renderCutDeliverUi();
+    App.renderCutRequestNote();
+  }
+
   function renderCutDetail() {
     const box = el("cutDetail");
     const rec = S.cutDay.state[S.cutSelected];
     const review = S.cutDay.reviews[S.cutSelected];
     const sig = L.cutDetailSig(S.cutSelected, rec, review);
     if (sig === cutShownSig) return;
+    const prevSlug = cutShownSlug;
     cutShownSig = sig;
-    S.cutDrag = null;
-    App.cutStopShuttle?.({ confirmFrame: false });
     if (!rec) {
+      cutShownSlug = "";
+      S.cutDrag = null;
+      App.cutStopShuttle?.({ confirmFrame: false });
       box.innerHTML = `<div class="empty-state">左邊點一則來看成品。</div>`;
       return;
     }
-    const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now());
+    const hadEditor = Boolean(box.querySelector?.(".cut-editor"));
+    const nextEdit = L.cutEditForRecord(rec);
+    const canPatch = L.cutCanPatchDetail({
+      prevSlug,
+      nextSlug: S.cutSelected,
+      hasEditorDom: hadEditor,
+      hasEdit: Boolean(nextEdit || S.cutEdit),
+    });
+    if (canPatch) {
+      cutShownSlug = S.cutSelected;
+      const editReloaded = Boolean(App.syncCutEditForRecord(rec));
+      if (S.cutEdit) {
+        patchCutDetail(rec, review, { editReloaded });
+        return;
+      }
+    }
+
+    S.cutDrag = null;
+    App.cutStopShuttle?.({ confirmFrame: false });
+    cutShownSlug = S.cutSelected;
+    const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now(), {
+      watchRunning: cutWatchRunningForDeliver(),
+    });
     const label = L.cutLabel(rec, review, null, req);
-    const secs = L.cutSeconds(rec);
     const title = L.cutDetailTitle(rec);
-    const kv = (k, v) => (v ? `<div class="cut-kv"><small>${k}</small><span>${escapeHtml(String(v))}</span></div>` : "");
-    const notes = [rec.reason, ...(rec.notes || [])].filter(Boolean);
+    const notesInner = cutNotesHtml(rec);
     const video = rec.output
       ? `<video id="cutVideo" class="cut-video" controls preload="metadata" src="${escapeHtml(convertFileSrc(rec.output, "cutvideo"))}"></video>`
       : `<div class="cut-novideo">${rec.hold ? "前一天寫過又抓新：只給草稿，用下方 ch04 預覽看，準的話按「對」就出片"
           : rec.status === "已剪輯" ? "找不到成品路徑" : "還沒有成品"}</div>`;
     const right = review?.verdict === "對";
-    App.syncCutEditForRecord(rec);
+    if (!canPatch) App.syncCutEditForRecord(rec);
     const editor = S.cutEdit
       ? `<div class="cut-editor">
           <div class="cut-monitor">
@@ -515,46 +677,42 @@
     box.innerHTML = `
       <div class="cut-head">
         <div class="cut-head-main">
-          <h3>${escapeHtml(S.cutSelected)}</h3>
+          <h3 id="cutHeadSlug">${escapeHtml(S.cutSelected)}</h3>
           <span id="cutHeadTag" class="cut-tag cut-${label.kind}">${escapeHtml(label.text)}</span>
         </div>
-        ${title ? `<div id="cutHeadTitle" class="cut-title">${escapeHtml(title)}</div>` : ""}
+        <div id="cutHeadTitle" class="cut-title${title ? "" : " hidden"}">${escapeHtml(title)}</div>
       </div>
       ${S.cutEdit ? editor : video}
       <div class="cut-actions">
         <button id="cutRightBtn" class="${right ? "" : "primary"}" ${rec.status === "已剪輯" ? "" : "disabled"}
           title="${right ? "撤回「已確認」" : "這則剪得對（記進正確率）"}">${escapeHtml(L.cutRightButtonText(right, cutDeliverFor(S.cutSelected, rec)))}</button>
         <button id="cutDeliverBtn" class="hidden"></button>
+        <button id="cutCancelReqBtn" class="hidden" title="取消排隊中的重剪需求，並交還自動剪輯處理">取消排隊</button>
         ${S.cutEdit ? `<button id="cutRecutBtn" title="用時間軸上的起訖重新輸出影片（舊成品搬到 舊版\\）">▶ 重新輸出影片</button>
         <button id="cutUndoBtn" title="起訖回到目前成品的位置">↺ 還原起訖</button>
         <button id="cutWidenBtn" title="時間軸前後各多 30 秒（起點錯很多時用）">↔ 擴大範圍</button>
-        <input id="cutGotoTime" class="cut-goto" size="8" placeholder="13:22:16" title="起點直接移到這個時間（文稿上的播出時間）">
+        <input id="cutGotoTime" class="cut-goto" size="8" placeholder="13:22:16" title="起點直接移到這個時間（文稿上的播出時間；跨夜 24 節輸入 00:05:10 會自動對齊 24:05:10）">
         <button id="cutGotoBtn" title="起點移到左邊輸入的時間，長度不變">移到</button>` : ""}
         <button id="cutRevealBtn" ${rec.output ? "" : "disabled"}>📂 開啟成品資料夾</button>
         <span id="cutActionNote" class="muted"></span>
       </div>
       <div id="cutStepper" class="cut-stepper-card hidden"></div>
       <div id="cutRequestNote" class="cut-request-note hidden"></div>
-      <div class="cut-info">
-        ${kv("節次", rec.show)}
-        ${kv("樣式", rec.style)}
-        ${kv("寫入", rec.written)}
-        ${kv("播出時間", rec.aired)}
-        ${kv("起訖", rec.start_clock ? `${rec.start_clock} – ${rec.end_clock}` : "")}
-        ${kv("長度", secs === null ? "" : `${secs} 秒`)}
-        ${kv("2B 帶子", rec.tape_file)}
-        ${kv("片尾檢查", rec.check)}
-        ${kv("人工確認", review?.verdict ? `${review.verdict}（${review.by || "?"} ${String(review.at || "").slice(11, 16)}）` : "")}
-        <div id="cutDeliverKv" class="cut-kv hidden"><small>上傳搬移</small><span id="cutDeliverVal"></span></div>
-        ${kv("成品", rec.output)}
-      </div>
-      ${notes.length ? `<ul class="cut-notes">${notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>` : ""}`;
-    el("cutRightBtn").addEventListener("click", () => cutSaveVerdict(S.cutSelected, right ? "" : "對"));
+      <div id="cutInfo" class="cut-info">${cutInfoHtml(rec, review)}</div>
+      <ul id="cutNotes" class="cut-notes${notesInner ? "" : " hidden"}">${notesInner}</ul>`;
+    el("cutRightBtn").addEventListener("click", () => {
+      const curRev = S.cutDay.reviews[S.cutSelected];
+      cutSaveVerdict(S.cutSelected, curRev?.verdict === "對" ? "" : "對");
+    });
     el("cutDeliverBtn").addEventListener("click", () => {
       const action = el("cutDeliverBtn").dataset.action;
       if (action) cutSetDeliver(S.cutSelected, action);
     });
-    el("cutRevealBtn").addEventListener("click", () => cutReveal(rec.output));
+    el("cutRevealBtn").addEventListener("click", () => {
+      const curRec = S.cutDay.state[S.cutSelected];
+      cutReveal(curRec?.output || "");
+    });
+    el("cutCancelReqBtn")?.addEventListener("click", () => App.cutCancelRecut?.());
     if (S.cutEdit) App.cutWireTimeline(rec);
     renderCutDeliverUi();
     App.renderCutRequestNote();
@@ -613,7 +771,9 @@
       if (!action) return;
       if (action === "stop" && !window.confirm("停止自動剪輯？正在做的這一輪會做完才停，之後不會再自動出片。")) return;
       try {
-        if (action === "start") {
+        if (action === "restart") {
+          await startCutWatchHandoff("manual");
+        } else if (action === "start") {
           if (!(await cutPrepareStart())) {
             await loadCutWatch();
             return;
@@ -626,8 +786,8 @@
           logDecision("[剪輯] 從剪輯頁停止自動剪輯（這一輪做完才停）");
         }
       } catch (err) {
-        cutMsg(`⚠ ${action === "start" ? "啟動" : "停止"}自動剪輯失敗：${err}`, "error");
-        logDecision(`[剪輯] ${action === "start" ? "啟動" : "停止"}自動剪輯失敗：${err}`);
+        cutMsg(`⚠ ${action === "start" ? "啟動" : action === "restart" ? "重啟" : "停止"}自動剪輯失敗：${err}`, "error");
+        logDecision(`[剪輯] ${action === "start" ? "啟動" : action === "restart" ? "重啟" : "停止"}自動剪輯失敗：${err}`);
       }
       await loadCutWatch();
       if (S.viewMode === "cut") renderCut();
@@ -652,6 +812,8 @@
     el("cutShowSkipped").addEventListener("change", renderCut);
     el("cutDate").addEventListener("change", () => {
       S.cutSelected = "";
+      cutShownSlug = "";
+      cutShownSig = "";
       cutResultsSeen = null;
       App.resetCutTimeline();
       loadCutDay();
@@ -665,7 +827,9 @@
     cutOnShow,
     loadCutDay,
     loadCutWatch,
+    cutWatchRunning: cutWatchRunningForDeliver,
     renderCutWatch,
+    renderCutDetail,
     installCutRuntimeOnce,
     isCutRuntimeInstalling,
     switchCustomPythonToRuntime,

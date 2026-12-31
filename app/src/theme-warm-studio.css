@@ -483,6 +483,16 @@
   filter: brightness(0.96);
 }
 
+[data-theme="warm-studio"] #cutCancelReqBtn {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+[data-theme="warm-studio"] #cutCancelReqBtn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
 [data-theme="warm-studio"] #cutRecutBtn.primary {
   background: var(--accent);
   border-color: var(--accent);

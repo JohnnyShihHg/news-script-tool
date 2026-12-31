@@ -652,3 +652,249 @@ fn reuse_media_skips_clamped_memos_and_reuses_normal_memos() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn write_request_same_second_generates_unique_ascending_filenames_without_wait_collision() {
+    let root = temp_root("req-same-sec");
+    let who = sender("20261231-220500_123", "2026-12-31 22:05:00");
+    let n1 = write_request(&root, "20261231", "合成改單2200", 79500.0, 1800, &who).unwrap();
+    let req_dir = root.join("requests/20261231");
+    let wait1 = req_dir.join(n1.replace(".json", ".wait.json"));
+    std::fs::write(&wait1, r#"{"waiting":"ch04 未封檔"}"#).unwrap();
+
+    // Same sender stamp & `at` -> unique filename with `_001` suffix (lexicographically > `.json`)
+    let n2 = write_request(&root, "20261231", "合成改單2200", 79530.0, 1800, &who).unwrap();
+    assert_ne!(n1, n2);
+    assert!(n2 > n1, "第二筆檔名字典序必須大於第一筆：{n2} vs {n1}");
+    assert!(req_dir.join(&n1).is_file());
+    assert!(wait1.is_file());
+    assert!(!req_dir.join(n2.replace(".json", ".wait.json")).exists());
+
+    let (pending, _) = load_requests(&root, "20261231");
+    assert_eq!(pending.len(), 2);
+
+    // Done tie-breaking with identical `at` picks lexicographically newer file
+    let done = req_dir.join("done");
+    std::fs::create_dir_all(&done).unwrap();
+    let put_done = |name: &str, start: f64| {
+        let stem = name.strip_suffix(".json").unwrap();
+        std::fs::write(
+            done.join(name),
+            format!(r#"{{"slug":"合成改單2200","at":"2026-12-31 22:05:00","start":{start}}}"#),
+        )
+        .unwrap();
+        std::fs::write(done.join(format!("{stem}.result.json")), r#"{"ok":true}"#).unwrap();
+    };
+    put_done(&n2, 79530.0);
+    put_done(&n1, 79500.0);
+    let (_, results) = load_requests(&root, "20261231");
+    assert_eq!(results["合成改單2200"]["request"]["start"], 79530.0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancel_requests_clears_pending_wait_and_only_temporary_recut_review() {
+    let root = temp_root("cancel-req");
+    let day = "20261231";
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(
+        root.join("state/20261231.json"),
+        serde_json::json!({
+            "合成等待A": { "slug": "合成等待A", "status": "等待中" },
+            "合成已剪B": { "slug": "合成已剪B", "status": "已剪輯", "check": "對上", "output": "E:\\b.mp4" },
+            "合成等停C": { "slug": "合成等停C", "status": "等待中" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Case A: waiting story with temporary 重剪 review (no deliver: stop)
+    let n_a = write_request(&root, day, "合成等待A", 79500.0, 1800, &sender("1", "2026-12-31 22:05:00")).unwrap();
+    std::fs::write(
+        root.join("requests").join(day).join(n_a.replace(".json", ".wait.json")),
+        r#"{"waiting":"x"}"#,
+    )
+    .unwrap();
+    save_review(&root, day, "合成等待A", "重剪", None, "PC1", "2026-12-31T22:05:00").unwrap();
+
+    // Case B: DONE story with 重剪 + deliver: stop
+    let n_b = write_request(&root, day, "合成已剪B", 79500.0, 1800, &sender("2", "2026-12-31 22:06:00")).unwrap();
+    std::fs::write(
+        root.join("requests").join(day).join(n_b.replace(".json", ".wait.json")),
+        r#"{"waiting":"x"}"#,
+    )
+    .unwrap();
+    save_review(&root, day, "合成已剪B", "重剪", Some("stop"), "PC1", "2026-12-31T22:06:00").unwrap();
+
+    // Case C: waiting story that ALSO has deliver: stop -> MUST NOT delete review
+    let n_c = write_request(&root, day, "合成等停C", 79500.0, 1800, &sender("3", "2026-12-31 22:07:00")).unwrap();
+    save_review(&root, day, "合成等停C", "重剪", Some("stop"), "PC1", "2026-12-31T22:07:00").unwrap();
+
+    let wake = root.join("delivered/.wake");
+    let _ = std::fs::remove_file(&wake);
+
+    // Case A cancelled -> pending, wait gone, done/result cancelled=true, temp review cleared, .wake created
+    assert_eq!(cancel_requests(&root, day, "合成等待A", "PC1", "2026-12-31 22:08:00").unwrap(), 1);
+    assert!(wake.is_file());
+    assert!(!root.join("requests").join(day).join(&n_a).exists());
+    assert!(!root.join("requests").join(day).join(n_a.replace(".json", ".wait.json")).exists());
+    let done_res_a = read_json(
+        &root.join("requests").join(day).join("done").join(n_a.replace(".json", ".result.json")),
+    )
+    .unwrap();
+    assert_eq!(done_res_a["cancelled"], true);
+    assert_eq!(done_res_a["ok"], false);
+    assert!(load_day(&root, day).unwrap()["reviews"].get("合成等待A").is_none());
+
+    // Case B cancelled -> pending & wait gone, deliver:stop review preserved
+    assert_eq!(cancel_requests(&root, day, "合成已剪B", "PC1", "2026-12-31 22:08:00").unwrap(), 1);
+    assert!(!root.join("requests").join(day).join(&n_b).exists());
+    assert!(!root.join("requests").join(day).join(n_b.replace(".json", ".wait.json")).exists());
+    let rev_b = load_day(&root, day).unwrap()["reviews"]["合成已剪B"].clone();
+    assert_eq!(rev_b["verdict"], "重剪");
+    assert_eq!(rev_b["deliver"], "stop");
+
+    // Case C cancelled -> deliver:stop preserved even on waiting status
+    assert_eq!(cancel_requests(&root, day, "合成等停C", "PC1", "2026-12-31 22:08:00").unwrap(), 1);
+    assert!(!root.join("requests").join(day).join(&n_c).exists());
+    let rev_c = load_day(&root, day).unwrap()["reviews"]["合成等停C"].clone();
+    assert_eq!(rev_c["deliver"], "stop");
+
+    // Case D: cancelling when no pending requests returns Ok(0) and preserves review
+    assert_eq!(cancel_requests(&root, day, "合成已剪B", "PC1", "2026-12-31 22:09:00").unwrap(), 0);
+    assert_eq!(load_day(&root, day).unwrap()["reviews"]["合成已剪B"]["deliver"], "stop");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cut_marks_cache_requires_non_clamped_preview_memo() {
+    let dir = temp_root("marks-cache");
+    let clip = dir.join("pv20261231_1000_2000_0.mp4");
+    let pv_memo = dir.join("pv20261231_1000_2000_0.json");
+    let marks_memo = dir.join("pv20261231_1000_2000_0.marks.json");
+    std::fs::write(&clip, b"mp4").unwrap();
+    let sample_marks = serde_json::json!({ "ok": true, "cuts": [10], "wave": "w.png" });
+
+    // 1) pv_memo missing (clamped preview) -> cannot reuse or write; stale marks memo removed
+    std::fs::write(&marks_memo, sample_marks.to_string()).unwrap();
+    assert!(!preview_memo_allows_marks_cache(&pv_memo));
+    assert!(reuse_marks_cache(&pv_memo, &marks_memo, &clip).is_none());
+    assert!(!remember_marks_cache(&pv_memo, &marks_memo, &sample_marks));
+    assert!(!marks_memo.exists(), "截斷預覽時應清除過期 marks memo");
+
+    // 2) pv_memo exists but clamped_to != null -> still rejected
+    std::fs::write(
+        &pv_memo,
+        serde_json::json!({ "ok": true, "clamped_to": 79200.0 }).to_string(),
+    )
+    .unwrap();
+    assert!(!preview_memo_allows_marks_cache(&pv_memo));
+    assert!(!remember_marks_cache(&pv_memo, &marks_memo, &sample_marks));
+    assert!(!marks_memo.exists());
+
+    // 3) pv_memo exists and NOT clamped -> write and reuse succeed
+    std::fs::write(
+        &pv_memo,
+        serde_json::json!({ "ok": true, "out": clip.display().to_string() }).to_string(),
+    )
+    .unwrap();
+    assert!(preview_memo_allows_marks_cache(&pv_memo));
+    assert!(remember_marks_cache(&pv_memo, &marks_memo, &sample_marks));
+    assert!(marks_memo.is_file());
+    let reused = reuse_marks_cache(&pv_memo, &marks_memo, &clip).unwrap();
+    assert_eq!(reused["cuts"], serde_json::json!([10]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watch_view_detects_outdated_only_on_same_host() {
+    let root = temp_root("watch-outdated");
+    let write_watch = |val: serde_json::Value| {
+        std::fs::write(root.join("watch.json"), val.to_string()).unwrap();
+    };
+
+    // Same host, missing version -> outdated=true
+    write_watch(serde_json::json!({ "state": "running", "beat": 990.0, "host": "LOCAL-PC" }));
+    let v1 = watch_view_with(&root, 1000.0, "0.5.24", "LOCAL-PC");
+    assert_eq!((v1["running"].as_bool(), v1["same_host"].as_bool(), v1["outdated"].as_bool()), (Some(true), Some(true), Some(true)));
+    assert_eq!(v1["expected_version"], "0.5.24");
+
+    // Same host, older version -> outdated=true
+    write_watch(serde_json::json!({ "state": "running", "beat": 990.0, "host": "LOCAL-PC", "version": "0.5.23" }));
+    let v2 = watch_view_with(&root, 1000.0, "0.5.24", "LOCAL-PC");
+    assert_eq!(v2["outdated"], true);
+
+    // Same host, matching version -> outdated=false
+    write_watch(serde_json::json!({ "state": "running", "beat": 990.0, "host": "LOCAL-PC", "version": "0.5.24" }));
+    let v3 = watch_view_with(&root, 1000.0, "0.5.24", "LOCAL-PC");
+    assert_eq!(v3["outdated"], false);
+
+    // Different host (shared folder) -> same_host=false, outdated=false
+    write_watch(serde_json::json!({ "state": "running", "beat": 990.0, "host": "OTHER-PC", "version": "0.5.20" }));
+    let v4 = watch_view_with(&root, 1000.0, "0.5.24", "LOCAL-PC");
+    assert_eq!((v4["same_host"].as_bool(), v4["outdated"].as_bool()), (Some(false), Some(false)));
+
+    // Not running -> outdated=false even on same host
+    write_watch(serde_json::json!({ "state": "stopped", "beat": 990.0, "host": "LOCAL-PC", "version": "0.5.20" }));
+    let v5 = watch_view_with(&root, 1000.0, "0.5.24", "LOCAL-PC");
+    assert_eq!((v5["running"].as_bool(), v5["outdated"].as_bool()), (Some(false), Some(false)));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cancel_requests_rejects_in_flight_render_without_wait_file_when_watch_running() {
+    let root = temp_root("cancel-inflight");
+    let day = "20261231";
+    let sender = |stamp: &str, at: &str| Sender {
+        stamp: stamp.into(),
+        by: "PC1".into(),
+        at: at.into(),
+    };
+    let req_dir = root.join("requests").join(day);
+
+    // 1) No .wait.json, at = 30s ago, watch running -> MUST reject cancellation
+    std::fs::write(
+        root.join("watch.json"),
+        serde_json::json!({ "state": "running", "beat": 990.0 }).to_string(),
+    )
+    .unwrap();
+    let n1 = write_request(&root, day, "合成轉檔中A", 79500.0, 1800, &sender("1", "2026-12-31 22:05:00")).unwrap();
+    let err = cancel_requests_at(&root, day, "合成轉檔中A", "PC1", "2026-12-31 22:05:30", 1000.0)
+        .expect_err("無 .wait.json 且 watch 運作中未逾時應拒絕取消");
+    assert!(err.contains("已經開始轉檔出片，無法取消"), "{err}");
+    assert!(req_dir.join(&n1).is_file(), "被拒絕取消時不可動到需求檔");
+
+    // 2) With .wait.json, 30s ago, watch running -> allowed
+    std::fs::write(req_dir.join(n1.replace(".json", ".wait.json")), r#"{"waiting":"x"}"#).unwrap();
+    assert_eq!(cancel_requests_at(&root, day, "合成轉檔中A", "PC1", "2026-12-31 22:05:30", 1000.0).unwrap(), 1);
+
+    // 3) No .wait.json, at = 210s ago (stale > 120s), watch running -> allowed
+    let n2 = write_request(&root, day, "合成逾時B", 79500.0, 1800, &sender("2", "2026-12-31 22:02:00")).unwrap();
+    assert_eq!(cancel_requests_at(&root, day, "合成逾時B", "PC1", "2026-12-31 22:05:30", 1000.0).unwrap(), 1);
+    assert!(!req_dir.join(&n2).exists());
+
+    // 4) No .wait.json, 30s ago, watch stopped or beat expired -> allowed
+    std::fs::write(
+        root.join("watch.json"),
+        serde_json::json!({ "state": "stopped", "beat": 990.0 }).to_string(),
+    )
+    .unwrap();
+    let n3 = write_request(&root, day, "合成停看C", 79500.0, 1800, &sender("3", "2026-12-31 22:05:00")).unwrap();
+    assert_eq!(cancel_requests_at(&root, day, "合成停看C", "PC1", "2026-12-31 22:05:30", 1000.0).unwrap(), 1);
+    assert!(!req_dir.join(&n3).exists());
+
+    std::fs::write(
+        root.join("watch.json"),
+        serde_json::json!({ "state": "running", "beat": 900.0 }).to_string(),
+    )
+    .unwrap();
+    let n4 = write_request(&root, day, "合成斷心跳D", 79500.0, 1800, &sender("4", "2026-12-31 22:05:00")).unwrap();
+    assert_eq!(cancel_requests_at(&root, day, "合成斷心跳D", "PC1", "2026-12-31 22:05:30", 1000.0).unwrap(), 1);
+    assert!(!req_dir.join(&n4).exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

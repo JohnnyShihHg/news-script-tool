@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -78,15 +79,35 @@ def pending_request_keys(root: Path, day: date) -> set[str]:
     }
 
 
-def _finish(p: Path, result: dict, *, now: datetime | None = None) -> None:
+def _finish(p: Path, result: dict, *, now: datetime | None = None) -> bool:
+    """Move request `p` to `done/` and write its result; return False if already cancelled/removed."""
+    wait = p.with_name(p.stem + ".wait.json")
+    if not p.exists():
+        try:
+            if wait.exists():
+                wait.unlink()
+        except OSError:
+            pass
+        return False
     done = p.parent / "done"
     done.mkdir(exist_ok=True)
+    try:
+        os.replace(p, done / p.name)
+    except FileNotFoundError:
+        try:
+            if wait.exists():
+                wait.unlink()
+        except OSError:
+            pass
+        return False
     ts = now or datetime.now()
     write_json(done / (p.stem + ".result.json"), {**result, "finished": f"{ts:%Y-%m-%d %H:%M:%S}"})
-    os.replace(p, done / p.name)
-    wait = p.with_name(p.stem + ".wait.json")
-    if wait.exists():
-        wait.unlink()
+    try:
+        if wait.exists():
+            wait.unlink()
+    except OSError:
+        pass
+    return True
 
 
 def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3) -> int:
@@ -129,7 +150,20 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
                 _finish(p, {"ok": False, "error": f"長度 {end - start:.1f} 秒不在 3～900 秒"}, now=now)
                 continue
             if not recording_ready(segs, start, end, day, now, cfg["recording_settle_seconds"]):
+                if not p.exists():
+                    log(f"人工重剪已取消，略過寫入等待檔：{slug}")
+                    continue
                 write_json(p.with_name(p.stem + ".wait.json"), {"waiting": "ch04 錄影還沒錄完這段，錄完自動出片"})
+                continue
+            wait_p = p.with_name(p.stem + ".wait.json")
+            try:
+                wait_p.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+            if not p.exists():
+                log(f"人工重剪已取消，略過：{slug}")
                 continue
             rec = Record(**state[slug])
             folder_out = root / f"{day:%m%d}" / (rec.show or "未知節次")
@@ -181,10 +215,12 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
             state[slug] = asdict(rec)
             changed = True
             cut += 1
-            _finish(p, {"ok": True, "output": str(out), "start": rec.start, "end": rec.end, "frames": frames,
-                        "frame_check": fc}, now=now)
             _clear_deliver_stop(root, day, slug)
-            log(f"人工重剪 {slug} {rec.start_clock}-{rec.end_clock} → {out}")
+            if not _finish(p, {"ok": True, "output": str(out), "start": rec.start, "end": rec.end, "frames": frames,
+                               "frame_check": fc}, now=now):
+                log(f"人工重剪完成但需求檔已取消，已同步狀態維持磁碟一致：{slug} → {out}")
+            else:
+                log(f"人工重剪 {slug} {rec.start_clock}-{rec.end_clock} → {out}")
         if changed:
             recs = {k2: Record(**v) for k2, v in state.items()}
             save_state(root, day, recs)
@@ -385,6 +421,7 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
     if not 0.5 <= b - a <= 1200:
         raise ValueError(f"預覽範圍 {b - a:.1f} 秒不在 0.5～1200 秒")
     out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out.with_name(f"{out.stem}.{os.getpid()}.{threading.get_ident()}.part.mp4")
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
     video = (["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28"] if has_nvenc(ffmpeg)
              else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26"])
@@ -394,18 +431,21 @@ def preview(segs, a: float, b: float, out: Path, ffmpeg: str) -> Path:
                         "-map", "0:v:0", "-map", "0:a:0",
                         "-vf", "setpts=PTS-STARTPTS,bwdif=mode=send_frame:parity=tff,scale=960:540", *video, "-g", "1",
                         "-fps_mode", "passthrough", "-af", "asetpts=PTS-STARTPTS",
-                        "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(out)],
+                        "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(tmp_out)],
                        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
                        timeout=timeout, creationflags=NO_WINDOW)
+        if tmp_out.exists():
+            os.replace(tmp_out, out)
     except subprocess.TimeoutExpired:
-        try:
-            out.unlink()
-        except OSError:
-            pass
         raise RuntimeError("ch04 預覽製作逾時，請稍後重試") from None
     except subprocess.CalledProcessError as e:
         raise RuntimeError(_ffmpeg_error_message(e)) from None
     finally:
+        try:
+            if tmp_out.exists():
+                tmp_out.unlink()
+        except OSError:
+            pass
         shutil.rmtree(work, ignore_errors=True)
     return out
 
@@ -472,6 +512,7 @@ def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> dict
     actual_frames = (first - k_first) + count
     actual_start = chosen[0].start + k_first * FRAME
     out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out.with_name(f"{out.stem}.{os.getpid()}.{threading.get_ident()}.part.mp4")
     work = Path(tempfile.mkdtemp(prefix="newscut_"))
     timeout = ffmpeg_timeout(b - a, minimum=60.0, factor=0.5, overhead=45.0, maximum=600.0)
     try:
@@ -480,15 +521,16 @@ def preview_copy(proxy_segs, a: float, b: float, out: Path, ffmpeg: str) -> dict
         subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
                         "-i", str(listing), "-map", "0:v:0", "-map", "0:a:0", "-frames:v", str(actual_frames),
                         "-t", f"{actual_frames * FRAME + HALF_FRAME:.6f}", "-c", "copy",
-                        "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(out)],
+                        "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(tmp_out)],
                        check=True, timeout=timeout, creationflags=NO_WINDOW)
-    except Exception:
+        if tmp_out.exists():
+            os.replace(tmp_out, out)
+    finally:
         try:
-            out.unlink()
+            if tmp_out.exists():
+                tmp_out.unlink()
         except OSError:
             pass
-        raise
-    finally:
         shutil.rmtree(work, ignore_errors=True)
     first_pts = first_video_pts(out, ffmpeg)
     return {"out": out, "start": round(actual_start, 6), "frames": actual_frames, "first_pts": round(first_pts, 6)}
@@ -511,6 +553,7 @@ def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3, timeout: float = 
     - `wave`: PNG of the waveform beside the clip (`<clip>.wave.png`), drawn under the thumbnails.
     Read from the small preview, not the recording; scene detection and waveform run in parallel."""
     wave = clip.with_name(clip.stem + ".wave.png")
+    tmp_wave = clip.with_name(f"{clip.stem}.{os.getpid()}.{threading.get_ident()}.part.wave.png")
     p_scene = subprocess.Popen(
         [ffmpeg, "-hide_banner", "-nostats", "-i", str(clip), "-an",
          "-vf", f"scale=320:180,select='gt(scene\\,{scene})',showinfo", "-f", "null", "-"],
@@ -521,7 +564,7 @@ def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3, timeout: float = 
         p_wave = subprocess.Popen(
             [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip), "-filter_complex",
              "aformat=channel_layouts=mono,showwavespic=s=4000x120:colors=0x6fd6c8:scale=sqrt", "-frames:v", "1",
-             str(wave)],
+             str(tmp_wave)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW,
         )
     except Exception:
@@ -548,12 +591,14 @@ def preview_marks(clip: Path, ffmpeg: str, scene: float = 0.3, timeout: float = 
                 raise err_wave
         if p_wave.returncode != 0:
             raise subprocess.CalledProcessError(p_wave.returncode, p_wave.args, stderr=wave_err)
-    except BaseException:
+        if tmp_wave.exists():
+            os.replace(tmp_wave, wave)
+    finally:
         try:
-            wave.unlink()
+            if tmp_wave.exists():
+                tmp_wave.unlink()
         except OSError:
             pass
-        raise
     first_pts = first_video_pts(clip, ffmpeg)
     cuts = sorted({max(round((float(m) - first_pts) / FRAME), 0)
                    for m in re.findall(r"pts_time:([0-9.]+)", scene_err)})

@@ -8,18 +8,40 @@ import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import sources
+from . import __version__ as CUTTER_VERSION, sources
 from .cut_config import (CUTTABLE, DEFAULTS, DONE, Logger, NOCLIP, SKIP, WAIT,
                          day_clock, load_config, load_state, state_path)
 from .index import Index
 from .recording import day_segments, read_json_dict, write_json
-from .review import apply_requests, cleanup, load_reviews, promote_confirmed
+from .review import apply_requests, cleanup, load_reviews, pending_request_keys, promote_confirmed
 
 WATCH_STATUS = "watch.json"      # the script tool's 剪輯 page reads this: is the watch running?
 WATCH_STOP = "watch.stop"        # the page drops this to ask the watch to stop after the current round
+WATCH_HANDOFF = "watch.handoff"  # the page drops this before restarting an outdated watch to preserve `since`
 WATCH_BEAT_SECONDS = 15
 WATCH_FRESH_SECONDS = 60         # older status means watch is gone (crashed, killed, PC off)
 WATCH_LOOKBACK_MINUTES = 10      # look back before show hour start to catch just-aired stories
+
+
+def watch_version() -> str:
+    """Return running cutter/app version for watch.json stale-process detection."""
+    return os.environ.get("NEWS_CUT_APP_VERSION", "").strip() or CUTTER_VERSION
+
+
+def watch_waiting_slugs(root: Path, day0: date, recs: dict) -> list[str]:
+    """Return deduped, order-preserving slugs keeping watch alive past `watch_until`."""
+    waiting: list[str] = []
+    seen: set[str] = set()
+    for r in recs.values():
+        if r.status == WAIT and r.slug and r.slug not in seen:
+            seen.add(r.slug)
+            waiting.append(r.slug)
+    for d_chk in (day0 - timedelta(days=1), day0):
+        for slug in sorted(pending_request_keys(root, d_chk)):
+            if slug and slug not in seen:
+                seen.add(slug)
+                waiting.append(slug)
+    return waiting
 
 
 def run_days(days: list[date], redo: bool, render_override: bool | None = None, only: set[str] | None = None) -> None:
@@ -44,10 +66,22 @@ def watch_status(root: Path) -> dict:
     return read_json_dict(root / WATCH_STATUS)
 
 
-def watch_since(prev: dict, started: datetime, watch_from: str, day0: date | None = None) -> str:
-    """Start clock for watch: current show hour minus lookback (>= watch_from), or reuse crashed run's `since`."""
+def watch_since(prev: dict, started: datetime, watch_from: str, day0: date | None = None, *, handoff: bool = False) -> str:
+    """Start clock for watch: current show hour minus lookback (>= watch_from), or reuse crashed/handoff run's `since`."""
     day0 = day0 or started.date()
-    if prev.get("state") in ("running", "crashed") and prev.get("day") == day0.isoformat() and prev.get("since"):
+    prev_reason = str(prev.get("reason") or "")
+    same_day_handoff = (
+        prev.get("state") == "stopped"
+        and (
+            handoff
+            or bool(prev.get("handoff"))
+            or bool(prev.get("restart"))
+            or "平滑重啟" in prev_reason
+            or "升級交棒" in prev_reason
+        )
+    )
+    if (prev.get("state") in ("running", "crashed") or same_day_handoff) \
+            and prev.get("day") == day0.isoformat() and prev.get("since"):
         return str(prev["since"])
     t = started.replace(minute=0, second=0, microsecond=0) - timedelta(minutes=WATCH_LOOKBACK_MINUTES)
     own = "00:00" if t < datetime.combine(day0, datetime.min.time()) else day_clock(t, day0)[:5]
@@ -191,13 +225,22 @@ def watch() -> None:
     stop_flag = root / WATCH_STOP
     if stop_flag.exists():
         stop_flag.unlink()
+    handoff_flag = root / WATCH_HANDOFF
+    handoff_start = os.environ.get("NEWS_CUT_WATCH_HANDOFF", "").strip() == "1"
+    if handoff_flag.exists():
+        handoff_start = True
+        try:
+            handoff_flag.unlink()
+        except OSError:
+            pass
     cfg0 = load_config(root)
     started = datetime.now()
     # Pin broadcast day (02:00 boundary) at startup so 00:03 restarts stay on the 24-show day.
     day_start = sources.day_start()
     day0 = sources.broadcast_day(started, day_start)
-    since = watch_since(other, started, cfg0["watch_from"], day0)
+    since = watch_since(other, started, cfg0["watch_from"], day0, handoff=handoff_start)
     status = _Status(root, {"state": "running", "pid": os.getpid(), "host": os.environ.get("COMPUTERNAME", ""),
+                            "version": watch_version(), "handoff": False,
                             "started": f"{started:%Y-%m-%d %H:%M:%S}", "day": day0.isoformat(), "since": since,
                             "from": cfg0["watch_from"], "until": cfg0["watch_until"], "round": "", "ended": "",
                             "reason": ""})
@@ -215,6 +258,7 @@ def watch() -> None:
     deliverer = deliver.Worker(root, day0, load_config, log, main_wake=main_wake)
     deliverer.start()
     crashed = False
+    handoff_stop = False
     end_reason = ""
     try:
         while True:
@@ -274,8 +318,14 @@ def watch() -> None:
             status.write(round=f"{datetime.now():%H:%M:%S}", **{"from": cfg["watch_from"], "until": cfg["watch_until"]})
             end = watch_end(day0, cfg["watch_from"], cfg["watch_until"])
             if end and now >= end:
-                waiting = [r.slug for r in recs.values() if r.status == WAIT]
+                waiting = watch_waiting_slugs(root, day0, recs)
                 if not waiting or now >= end + timedelta(minutes=cfg["watch_grace_minutes"]):
+                    try:
+                        # Synchronously flush pending deliveries before closing the worker thread.
+                        for d_chk in (day0 - timedelta(days=1), day0):
+                            maintain_day_post_process(root, d_chk, d_chk != day0, cfg, log, now, run_deliver=True)
+                    except Exception:
+                        log(f"收工前同步搬移失敗\n{traceback.format_exc()}")
                     end_reason = f"同步模式結束（作業到 {cfg['watch_until']}）" + (f"，還在等待：{'、'.join(waiting)}" if waiting else "")
                     log(end_reason)
                     return
@@ -294,8 +344,18 @@ def watch() -> None:
                     break
                 time.sleep(1)
             if stop_flag.exists():
-                end_reason = "從剪輯頁停止"
-                log("同步模式結束（從剪輯頁停止）")
+                stop_text = ""
+                try:
+                    stop_text = stop_flag.read_text(encoding="utf-8")
+                except OSError:
+                    stop_text = ""
+                if "handoff" in stop_text.lower() or "平滑重啟" in stop_text:
+                    handoff_stop = True
+                    end_reason = "版本更新平滑重啟"
+                    log("同步模式結束（版本更新平滑重啟）")
+                else:
+                    end_reason = "從剪輯頁停止"
+                    log("同步模式結束（從剪輯頁停止）")
                 return
     except BaseException as e:
         crashed = True
@@ -312,6 +372,7 @@ def watch() -> None:
             state="crashed" if crashed else "stopped",
             ended=f"{datetime.now():%Y-%m-%d %H:%M:%S}",
             reason=end_reason,
+            handoff=handoff_stop,
         )
         if stop_flag.exists():
             try:

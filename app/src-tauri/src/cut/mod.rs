@@ -8,16 +8,17 @@ pub use watch_video::{start_alive_beat, video_protocol};
 
 #[cfg(test)]
 use day_ops::{
-    explorer_reveal_arg, load_day, load_day_with_deliver, load_requests, resolve_reveal_target,
-    save_review, write_request, Sender,
+    cancel_requests, cancel_requests_at, explorer_reveal_arg, load_day, load_day_with_deliver,
+    load_requests, resolve_reveal_target, save_review, write_request, Sender,
 };
 #[cfg(test)]
 use media::{
     cleanup_part_mp4s, is_clamped_media, iso_day, last_json_line, media_name, old_cutter_hint,
-    reuse_media, trim_previews, valid_iso_day, EveningCutState, FRAME,
+    preview_memo_allows_marks_cache, remember_marks_cache, reuse_marks_cache, reuse_media,
+    trim_previews, valid_iso_day, EveningCutState, FRAME,
 };
 #[cfg(test)]
-use watch_video::{parse_range, percent_decode, serve_video, watch_view};
+use watch_video::{parse_range, percent_decode, serve_video, watch_view, watch_view_with};
 
 use super::{lock_or_recover, AppState};
 use std::path::{Path, PathBuf};

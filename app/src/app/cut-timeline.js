@@ -94,15 +94,16 @@
   }
 
   function syncCutEditForRecord(rec) {
-    const editKey = `${S.cutSelected}|${rec.start}|${rec.end}`;
+    const editKey = L.cutEditKeyOf(S.cutSelected, rec);
     if (L.cutShouldPreserveEdit({
       edit: S.cutEdit,
       editKey: S.cutEditKey,
       slug: S.cutSelected,
       nextKey: editKey,
       submitted: S.cutSubmitted,
+      activeInteraction: Boolean(S.cutDrag || (S.cutShuttle?.rate || 0) !== 0),
     })) {
-      return;
+      return false;
     }
     cutClearSlowHold();
     cutKeyKDown = false;
@@ -118,6 +119,7 @@
     S.cutShownFrame = null;
     S.cutStopAtOut = false;
     if (S.cutEdit) cutLoadMedia();
+    return true;
   }
 
   function scheduleCutWidenMedia() {
@@ -204,13 +206,16 @@
     const video = el("cutVideo");
     if (!rec.output) S.cutPlayer = "preview";
     if (S.cutPlayer === "product" && rec.output) {
-      video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+      const nextSrc = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+      video.dataset.productSrc = nextSrc;
+      video.src = nextSrc;
     }
     if (L.cutShouldReattachPreview({ player: S.cutPlayer, pv: S.cutPv, mediaSeq: S.cutMediaSeq })) cutUsePreview();
     video.addEventListener("timeupdate", () => {
       if (S.cutPlayer !== "product" || !S.cutEdit || S.cutDrag || S.cutShuttle.rate !== 0) return;
       const prevZoom = S.cutEdit.zoom;
-      S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.baseIn + Math.max(0, Math.floor((video.currentTime + L.CUT_FRAME * 0.25) / L.CUT_FRAME)));
+      const curRec = S.cutDay.state[S.cutSelected];
+      S.cutEdit = L.cutSetHead(S.cutEdit, L.cutProductHeadFrame(S.cutEdit, curRec, video.currentTime));
       renderCutPlayhead(prevZoom);
     });
     video.addEventListener("play", () => {
@@ -261,7 +266,10 @@
       cutShuttleCommand("fwd");
       el("cutTl")?.focus({ preventScroll: true });
     });
-    el("cutShowProductBtn").addEventListener("click", () => cutUseProduct(rec));
+    el("cutShowProductBtn").addEventListener("click", () => {
+      const curRec = S.cutDay.state[S.cutSelected];
+      if (curRec) cutUseProduct(curRec);
+    });
     el("cutShowPreviewBtn").addEventListener("click", () => {
       if (L.cutShouldRetryPreview({ pv: S.cutPv, edit: S.cutEdit })) {
         S.cutPlayer = "preview";
@@ -273,8 +281,32 @@
     });
     el("cutRecutBtn").addEventListener("click", () => cutSubmitRecut());
     el("cutUndoBtn").addEventListener("click", () => {
-      S.cutEdit = { ...S.cutEdit, inF: S.cutEdit.baseIn, outF: S.cutEdit.baseOut, sel: "" };
+      const curRec = S.cutDay.state[S.cutSelected];
+      const resetEdit = L.cutEditForRecord(curRec);
+      if (!resetEdit) {
+        S.cutEdit = { ...S.cutEdit, inF: S.cutEdit.baseIn, outF: S.cutEdit.baseOut, sel: "" };
+        S.cutSubmitted = null;
+        renderCutTimeline();
+        return;
+      }
+      const needReload =
+        resetEdit.origin !== S.cutEdit.origin ||
+        resetEdit.baseOut !== S.cutEdit.baseOut ||
+        resetEdit.view.a !== S.cutEdit.view.a ||
+        resetEdit.view.b !== S.cutEdit.view.b ||
+        Boolean(resetEdit.rough) !== Boolean(S.cutEdit.rough);
+      S.cutEdit = resetEdit;
+      S.cutEditKey = L.cutEditKeyOf(S.cutSelected, curRec);
       S.cutSubmitted = null;
+      if (needReload) {
+        S.cutPlayer = curRec?.output && !resetEdit.rough ? "product" : "preview";
+        S.cutPv = null;
+        S.cutThumbs = null;
+        S.cutShownFrame = null;
+        S.cutStopAtOut = false;
+        if (S.cutPlayer === "product" && curRec?.output) cutUseProduct(curRec);
+        cutLoadMedia();
+      }
       renderCutTimeline();
     });
     el("cutWidenBtn").addEventListener("click", () => {
@@ -284,7 +316,8 @@
       renderCutTimeline();
     });
     const gotoTime = () => {
-      const t = L.cutParseClock(el("cutGotoTime").value);
+      const curRec = S.cutDay.state[S.cutSelected];
+      const t = L.cutResolveGotoClock(el("cutGotoTime").value, curRec, S.cutEdit);
       if (t === null) {
         el("cutActionNote").textContent = "⚠ 時間格式看不懂，請輸入 13:22:16";
         return;
@@ -503,7 +536,8 @@
         S.cutEdit = L.cutSetHead(S.cutEdit, got);
         S.cutShownFrame = { want: S.cutEdit.head, got: S.cutEdit.head };
       } else {
-        const got = S.cutEdit.baseIn + Math.max(0, Math.floor((t + L.CUT_FRAME * 0.25) / L.CUT_FRAME));
+        const curRec = S.cutDay.state[S.cutSelected];
+        const got = L.cutProductHeadFrame(S.cutEdit, curRec, t);
         S.cutEdit = L.cutSetHead(S.cutEdit, got);
       }
       renderCutPlayhead(prevZoom);
@@ -627,7 +661,7 @@
     const step = L.cutProductStepTime(video.currentTime, video.duration, dir);
     if (!step) return;
     video.currentTime = step.time;
-    S.cutEdit = L.cutSetHead(S.cutEdit, S.cutEdit.baseIn + step.index);
+    S.cutEdit = L.cutSetHead(S.cutEdit, L.cutProductHeadFrame(S.cutEdit, S.cutDay.state[S.cutSelected], step.time));
     renderCutTimeline();
   }
 
@@ -674,7 +708,14 @@
     cutStopShuttle({ confirmFrame: false });
     S.cutPlayer = "product";
     delete video.dataset.src;
-    video.src = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+    const nextSrc = `${convertFileSrc(rec.output, "cutvideo")}?v=${encodeURIComponent(rec.finished || "")}`;
+    if (video.dataset.productSrc !== nextSrc) {
+      video.dataset.productSrc = nextSrc;
+      video.src = nextSrc;
+    }
+    if (S.cutEdit) {
+      S.cutEdit = L.cutSetHead(S.cutEdit, L.cutProductHeadFrame(S.cutEdit, rec, video.currentTime || 0));
+    }
     renderCutTimeline();
   }
 
@@ -694,6 +735,7 @@
     pv.ready = false;
     S.cutShownFrame = null;
     video.pause();
+    delete video.dataset.productSrc;
     video.dataset.src = pv.url;
     video.src = pv.url;
     video.addEventListener(
@@ -876,20 +918,21 @@
     renderCutShuttleUi();
 
     const curRec = S.cutDay.state[S.cutSelected];
-    const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now());
-    const busy = req.kind === "waiting" || req.kind === "stale";
-    const mismatch = S.cutShownFrame && S.cutShownFrame.got !== null && S.cutShownFrame.got !== S.cutShownFrame.want;
+    const req = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now(), {
+      watchRunning: App.cutWatchRunning?.(),
+    });
+    const recutState = L.cutRecutActionState({ edit, rec: curRec, req, shownFrame: S.cutShownFrame });
     const recut = el("cutRecutBtn");
-    recut.disabled = !edited || busy || mismatch;
-    recut.classList.toggle("primary", edited && !busy && !mismatch);
-    recut.title = busy
-      ? "上一個重剪需求還在處理"
-      : mismatch
-        ? "預覽畫面的格號跟時間軸對不上，不能送出"
-        : curRec?.status === "等待中"
-          ? "直接用時間軸上的起訖手動出片並鎖定為人工（區間未封檔則排隊等封檔後自動出片）"
-          : "用時間軸上的起訖重新輸出影片（舊成品搬到 舊版\\）";
-    el("cutUndoBtn").disabled = !edited;
+    recut.disabled = recutState.disabled;
+    recut.textContent = recutState.text;
+    recut.classList.toggle("primary", recutState.primary);
+    recut.title = recutState.title;
+    const cancelBtn = el("cutCancelReqBtn");
+    if (cancelBtn) {
+      cancelBtn.classList.toggle("hidden", !recutState.showCancel);
+      cancelBtn.disabled = !recutState.showCancel;
+    }
+    el("cutUndoBtn").disabled = !L.cutCanUndo(edit);
     const canWiden = L.cutCanWiden(edit);
     el("cutWidenBtn").disabled = !canWiden;
     el("cutWidenBtn").title = canWiden ? "時間軸前後各多 30 秒（起點錯很多時用）" : "已達預覽最大範圍上限（20 分鐘）";
@@ -907,10 +950,18 @@
 
   function renderCutRequestNote() {
     const node = el("cutRequestNote");
-    const st = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now());
+    const st = L.cutRequestState(S.cutSelected, S.cutDay.pending, S.cutDay.results, Date.now(), {
+      watchRunning: App.cutWatchRunning?.(),
+    });
     if (node) {
       node.className = `cut-request-note cut-req-${st.kind}${st.kind === "none" ? " hidden" : ""}`;
       node.textContent = st.text;
+    }
+    const cancelBtn = el("cutCancelReqBtn");
+    if (cancelBtn) {
+      const showCancel = Boolean(st.waitingRecording || st.kind === "stale");
+      cancelBtn.classList.toggle("hidden", !showCancel);
+      cancelBtn.disabled = !showCancel;
     }
     const stepper = el("cutStepper");
     if (stepper) {
@@ -952,18 +1003,43 @@
     const day = L.cutDayKey(el("cutDate").value);
     const req = L.cutRequestOf(S.cutEdit);
     const rec = S.cutDay.state[slug];
+    const curReq = L.cutRequestState(slug, S.cutDay.pending, S.cutDay.results, Date.now(), {
+      watchRunning: App.cutWatchRunning?.(),
+    });
+    const act = L.cutRecutActionState({ edit: S.cutEdit, rec, req: curReq, shownFrame: S.cutShownFrame });
+    if (act.disabled) return;
     const range = `${L.cutClockText(req.start)}–${L.cutClockText(req.end)}（${req.frames} 格）`;
+    const actionLabel = act.isQueuedEditable ? "更新排隊剪點" : "送出重剪";
     try {
       await invoke("cut_request", { day, slug, start: req.start, frames: req.frames });
       S.cutSubmitted = { slug, start: req.start, frames: req.frames };
       await invoke("cut_save_review", { day, slug, verdict: "重剪" });
-      logDecision(`[剪輯] 送出重剪：${slug}　${rec?.start_clock || "?"}–${rec?.end_clock || "?"} → ${range}`);
+      logDecision(`[剪輯] ${actionLabel}：${slug}　${rec?.start_clock || "?"}–${rec?.end_clock || "?"} → ${range}`);
     } catch (err) {
       el("cutActionNote").textContent = `⚠ 送不出去：${err}`;
-      logDecision(`[剪輯] 送出重剪失敗：${slug}　${range}　${err}`);
+      logDecision(`[剪輯] ${actionLabel}失敗：${slug}　${range}　${err}`);
       return;
     }
     el("cutActionNote").textContent = "";
+    await App.loadCutDay();
+  }
+
+  async function cutCancelRecut() {
+    const slug = S.cutSelected;
+    if (!slug) return;
+    const day = L.cutDayKey(el("cutDate").value);
+    try {
+      await invoke("cut_request", { day, slug, cancel: true });
+      if (S.cutSubmitted?.slug === slug) S.cutSubmitted = null;
+      logDecision(`[剪輯] 取消排隊重剪：${slug}（${day}）`);
+    } catch (err) {
+      const note = el("cutActionNote");
+      if (note) note.textContent = `⚠ 取消排隊失敗：${err}`;
+      logDecision(`[剪輯] 取消排隊失敗：${slug}（${day}）　${err}`);
+      return;
+    }
+    const note = el("cutActionNote");
+    if (note) note.textContent = "";
     await App.loadCutDay();
   }
 
@@ -995,7 +1071,8 @@
         return true;
       }
       if (S.cutPlayer === "product") {
-        const got = S.cutEdit.baseIn + Math.max(0, Math.floor((mediaTime + L.CUT_FRAME * 0.25) / L.CUT_FRAME));
+        const curRec = S.cutDay.state[S.cutSelected];
+        const got = L.cutProductHeadFrame(S.cutEdit, curRec, mediaTime);
         S.cutEdit = L.cutSetHead(S.cutEdit, got);
         renderCutPlayhead(prevZoom);
         return true;
@@ -1101,6 +1178,7 @@
     cutStopShuttle,
     renderCutTimeline,
     renderCutRequestNote,
+    cutCancelRecut,
     cutLeaveOk,
     initCutTimeline,
   });

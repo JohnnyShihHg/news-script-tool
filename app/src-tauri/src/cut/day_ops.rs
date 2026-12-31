@@ -289,10 +289,14 @@ pub(super) fn load_requests(
         let newer = results
             .get(&slug)
             .and_then(|old| {
-                old.get("request")?
-                    .get("at")?
-                    .as_str()
-                    .map(|a| a < at.as_str())
+                let old_at = old.get("request")?.get("at")?.as_str()?;
+                let old_file = old.get("file").and_then(|f| f.as_str()).unwrap_or_default();
+                let old_req_name = old_file
+                    .strip_suffix(".result.json")
+                    .map(|s| format!("{s}.json"))
+                    .unwrap_or_default();
+                let cur_req_name = format!("{stem}.json");
+                Some(old_at < at.as_str() || (old_at == at.as_str() && old_req_name < cur_req_name))
             })
             .unwrap_or(true);
         if newer {
@@ -328,7 +332,20 @@ pub(super) fn write_request(
     }
     let end = start + f64::from(frames) * FRAME;
     let dir = root.join("requests").join(day);
-    let name = format!("{}__{}.json", safe_file_stem(slug), who.stamp);
+    let done_dir = dir.join("done");
+    let stem = safe_file_stem(slug);
+    let mut name = format!("{stem}__{}.json", who.stamp);
+    if dir.join(&name).exists() || done_dir.join(&name).exists() {
+        let mut found = None;
+        for seq in 1..=999u32 {
+            let cand = format!("{stem}__{}_{seq:03}.json", who.stamp);
+            if !dir.join(&cand).exists() && !done_dir.join(&cand).exists() {
+                found = Some(cand);
+                break;
+            }
+        }
+        name = found.ok_or_else(|| "同秒重剪需求過多，無法產生唯一檔名".to_string())?;
+    }
     let path = dir.join(&name);
     let body = serde_json::json!({
         "slug": slug, "start": (start * 1e6).round() / 1e6, "frames": frames, "end": (end * 1e3).round() / 1e3,
@@ -340,28 +357,170 @@ pub(super) fn write_request(
     Ok(name)
 }
 
+fn parse_req_local_time(raw: &str) -> Option<chrono::NaiveDateTime> {
+    let trimmed = raw.trim();
+    chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"))
+        .ok()
+}
+
+/// 取消指定 `day + slug` 尚未開始渲染的待處理需求（移入 `done/` 並刪 `.wait.json`），
+/// 僅在該則尚未 `已剪輯` 且 review 為送單自動寫入的暫時 `重剪`（無 `deliver: "stop"`）時一併清理。
+pub(super) fn cancel_requests(
+    root: &Path,
+    day: &str,
+    slug: &str,
+    by: &str,
+    at: &str,
+) -> Result<usize, String> {
+    cancel_requests_at(root, day, slug, by, at, super::now_secs())
+}
+
+pub(super) fn cancel_requests_at(
+    root: &Path,
+    day: &str,
+    slug: &str,
+    by: &str,
+    at: &str,
+    watch_now_secs: f64,
+) -> Result<usize, String> {
+    if slug.trim().is_empty() {
+        return Err("slug 是空的".into());
+    }
+    let dir = root.join("requests").join(day);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(0);
+    };
+    let mut matches: Vec<(std::path::PathBuf, String, serde_json::Value)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !name.ends_with(".json")
+            || name.ends_with(".wait.json")
+            || name.ends_with(".result.json")
+        {
+            continue;
+        }
+        let Ok(v) = read_json(&p) else { continue };
+        if v.get("slug").and_then(|s| s.as_str()) != Some(slug) {
+            continue;
+        }
+        matches.push((p, name, v));
+    }
+    if matches.is_empty() {
+        return Ok(0);
+    }
+
+    let watch_running = super::watch_video::watch_view_with(root, watch_now_secs, "", "")["running"]
+        .as_bool()
+        .unwrap_or(false);
+    let cancel_now = parse_req_local_time(at).unwrap_or_else(|| chrono::Local::now().naive_local());
+    for (p, name, v) in &matches {
+        let stem = name.strip_suffix(".json").unwrap_or(name);
+        let has_wait = p.with_file_name(format!("{stem}.wait.json")).exists();
+        let is_stale = v
+            .get("at")
+            .and_then(|s| s.as_str())
+            .and_then(parse_req_local_time)
+            .map(|req_at| (cancel_now - req_at).num_seconds() > 120)
+            .unwrap_or(false);
+        if !has_wait && watch_running && !is_stale {
+            return Err("這筆重剪已經開始轉檔出片，無法取消".into());
+        }
+    }
+
+    let done_dir = dir.join("done");
+    let mut cancelled = 0usize;
+    for (p, name, _v) in matches {
+        std::fs::create_dir_all(&done_dir)
+            .map_err(|e| format!("建立 {} 失敗：{e}", done_dir.display()))?;
+        let dest = done_dir.join(&name);
+        match std::fs::rename(&p, &dest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("取消排隊失敗（{}）：{e}", p.display())),
+        }
+        let stem = name.strip_suffix(".json").unwrap_or(&name);
+        let result_body = serde_json::json!({
+            "ok": false,
+            "cancelled": true,
+            "error": "使用者已取消排隊",
+            "by": by,
+            "finished": at,
+        });
+        let result_json = serde_json::to_string_pretty(&result_body).map_err(|e| e.to_string())?;
+        crate::atomic_write(&done_dir.join(format!("{stem}.result.json")), &result_json)?;
+        let wait_path = p.with_file_name(format!("{stem}.wait.json"));
+        if let Err(e) = std::fs::remove_file(&wait_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("刪除 {} 失敗：{e}", wait_path.display()));
+            }
+        }
+        cancelled += 1;
+    }
+    if cancelled > 0 {
+        let is_done = read_json_object(&root.join("state").join(format!("{day}.json")))
+            .and_then(|st| st.get(slug).cloned())
+            .and_then(|rec| rec.get("status").and_then(|s| s.as_str()).map(|s| s == "已剪輯"))
+            .unwrap_or(false);
+        if !is_done {
+            let rev_dir = root.join("review").join(day);
+            if let Ok(rev_entries) = std::fs::read_dir(&rev_dir) {
+                for entry in rev_entries.flatten() {
+                    let rp = entry.path();
+                    if rp.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Some(rv) = read_json_object(&rp) else { continue };
+                    if rv.get("slug").and_then(|s| s.as_str()) != Some(slug) {
+                        continue;
+                    }
+                    let is_recut = rv.get("verdict").and_then(|s| s.as_str()) == Some("重剪");
+                    let has_stop = rv.get("deliver").and_then(|s| s.as_str()) == Some("stop");
+                    if is_recut && !has_stop {
+                        if let Err(e) = std::fs::remove_file(&rp) {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                return Err(format!("清理暫時重剪紀錄 {} 失敗：{e}", rp.display()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        wake_deliver(root);
+    }
+    Ok(cancelled)
+}
+
 #[tauri::command]
 pub fn cut_request(
     window: tauri::Window,
     state: tauri::State<'_, AppState>,
     day: String,
     slug: String,
-    start: f64,
-    frames: u32,
+    start: Option<f64>,
+    frames: Option<u32>,
+    cancel: Option<bool>,
 ) -> Result<String, String> {
     require_main_window(&window)?;
     let now = chrono::Local::now();
+    let at = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    let by = computer_name();
+    let day = valid_day(&day)?;
+    if cancel == Some(true) {
+        let count = cancel_requests(&cut_root(&state), day, &slug, &by, &at)?;
+        return Ok(format!("cancelled:{count}"));
+    }
+    let start = start.ok_or_else(|| "缺起點".to_string())?;
+    let frames = frames.ok_or_else(|| "缺格數".to_string())?;
     let who = Sender {
-        by: computer_name(),
-        at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
-        stamp: now.format("%Y%m%d-%H%M%S").to_string(),
+        by,
+        at,
+        stamp: now.format("%Y%m%d-%H%M%S_%3f").to_string(),
     };
-    write_request(
-        &cut_root(&state),
-        valid_day(&day)?,
-        &slug,
-        start,
-        frames,
-        &who,
-    )
+    write_request(&cut_root(&state), day, &slug, start, frames, &who)
 }

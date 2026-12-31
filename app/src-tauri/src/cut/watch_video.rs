@@ -115,12 +115,40 @@ fn filter_active_deliver_alerts(root: &Path, raw: serde_json::Value) -> serde_js
     serde_json::Value::Object(filtered)
 }
 
-pub(super) fn watch_view(root: &Path, now_secs: f64) -> serde_json::Value {
+#[cfg(test)]
+fn app_version_from_conf() -> String {
+    serde_json::from_str::<serde_json::Value>(include_str!("../../tauri.conf.json"))
+        .ok()
+        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+pub(super) fn watch_view_with(
+    root: &Path,
+    now_secs: f64,
+    expected_version: &str,
+    local_host: &str,
+) -> serde_json::Value {
     let status = read_json(&root.join("watch.json")).unwrap_or(serde_json::Value::Null);
     let beat = status.get("beat").and_then(|b| b.as_f64()).unwrap_or(0.0);
     let said_running = status.get("state").and_then(|s| s.as_str()) == Some("running");
     let running = said_running && now_secs - beat < WATCH_FRESH_SECONDS;
     let stopping = running && root.join("watch.stop").exists();
+    let status_host = status
+        .get("host")
+        .and_then(|s| s.as_str())
+        .unwrap_or_default();
+    let same_host = !local_host.is_empty()
+        && !status_host.is_empty()
+        && status_host.eq_ignore_ascii_case(local_host);
+    let watch_ver = status
+        .get("version")
+        .and_then(|s| s.as_str())
+        .unwrap_or_default()
+        .trim();
+    let expected = expected_version.trim();
+    let outdated = running && same_host && (watch_ver.is_empty() || (!expected.is_empty() && watch_ver != expected));
     let delivered_dir = root.join("delivered");
     let raw_alerts = read_json_object(&delivered_dir.join("alert.json"))
         .unwrap_or_else(|| serde_json::json!({}));
@@ -131,10 +159,18 @@ pub(super) fn watch_view(root: &Path, now_secs: f64) -> serde_json::Value {
         "running": running,
         "stopping": stopping,
         "lost": said_running && !running,
+        "same_host": same_host,
+        "outdated": outdated,
+        "expected_version": expected,
         "status": status,
         "deliver_alerts": deliver_alerts,
         "delivering": delivering,
     })
+}
+
+#[cfg(test)]
+pub(super) fn watch_view(root: &Path, now_secs: f64) -> serde_json::Value {
+    watch_view_with(root, now_secs, &app_version_from_conf(), &computer_name())
 }
 
 /// 透過 Windows 原生 WinRT Toast 提醒搬移異常／滿碟，標題與內文經環境變數與 XML 跳脫防注入。
@@ -212,7 +248,8 @@ pub fn cut_watch_status(
     if !root.is_dir() {
         return Err(format!("找不到自動剪輯資料夾：{}", root.display()));
     }
-    Ok(watch_view(&root, now_secs()))
+    let expected = window.app_handle().package_info().version.to_string();
+    Ok(watch_view_with(&root, now_secs(), &expected, &computer_name()))
 }
 
 #[tauri::command]
@@ -220,11 +257,13 @@ pub fn cut_watch_start(
     window: tauri::Window,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
+    handoff: Option<bool>,
 ) -> Result<(), String> {
     require_main_window(&window)?;
     let root = cut_root(&state);
     let cfg = cut_config(&state);
-    if watch_view(&root, now_secs())["running"] == true {
+    let expected = app.package_info().version.to_string();
+    if watch_view_with(&root, now_secs(), &expected, &computer_name())["running"] == true {
         return Err("自動剪輯已經在跑".into());
     }
     // 清掉舊停止旗標，避免一啟動就誤顯「停止中」。
@@ -232,6 +271,13 @@ pub fn cut_watch_start(
     if flag.exists() {
         std::fs::remove_file(&flag)
             .map_err(|e| format!("清不掉舊的停止旗標 {}：{e}", flag.display()))?;
+    }
+    let handoff_flag = root.join("watch.handoff");
+    if handoff == Some(true) {
+        std::fs::write(&handoff_flag, "1")
+            .map_err(|e| format!("寫不進平滑重啟旗標 {}：{e}", handoff_flag.display()))?;
+    } else if handoff_flag.exists() {
+        let _ = std::fs::remove_file(&handoff_flag);
     }
     let cutter = crate::cutter::resolve(&app, &cfg)?;
     let script = cutter.dir.join("run_watch.cmd");
@@ -265,13 +311,20 @@ pub fn cut_watch_start(
 pub fn cut_watch_stop(
     window: tauri::Window,
     state: tauri::State<'_, AppState>,
+    reason: Option<String>,
 ) -> Result<(), String> {
     require_main_window(&window)?;
     let root = cut_root(&state);
     let flag = root.join("watch.stop");
     let by = computer_name();
     let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-    std::fs::write(&flag, format!("{by} {at}"))
+    let extra = reason.unwrap_or_default();
+    let content = if extra.trim().is_empty() {
+        format!("{by} {at}")
+    } else {
+        format!("{by} {at} {}", extra.trim())
+    };
+    std::fs::write(&flag, content)
         .map_err(|e| format!("寫不進停止旗標 {}：{e}", flag.display()))
 }
 
