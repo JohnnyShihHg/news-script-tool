@@ -420,11 +420,23 @@ _TAG_RE = re.compile(r"<[^>]*>")
 _BIG_BAR = re.compile(r"(?i)^\[BAR_.*大\]$")
 _ANY_BAR = re.compile(r"(?i)^\[BAR(_[^\]]*)?\]$")
 _HALF_TO_FULL = {"!": "！", "(": "（", ")": "）", ",": "，", ":": "：", ";": "；", "?": "？"}
+_DEFAULT_ALLOWED_STYLES = [
+    "SOT", "短sot", "LIVE", "海神", "閃電", "旋風", "4G", "TEL", "電連",
+    "SLIVE", "SL", "SNG", "推播", "連線", "電聯", "DL", "DLIVE", "直進", "真連",
+]
+_DEFAULT_BLOCKED_STYLES = [
+    "BS", "SO", "乾稿", "乾", "DRY", "改BS", "SOBS", "PRO", "PROMO", "片頭",
+]
+_DEFAULT_FORCE_PASS_SLUG_PREFIXES = ["專"]
+_DEFAULT_BLANK_STYLE_TIMECODE_PASS = True
+_DEFAULT_BLANK_STYLE_BODY_PASS_TERMS = ["氣象"]
+_DEFAULT_NO_BODY_PASS_TERMS = ["氣象"]
 _DEFAULT_SLUG_STYLE_TERMS = ["推播", "推稿標=推播", "SLIVE", "SL", "連線"]
 _DEFAULT_VIDEO_ID_STYLES = ["X5=SL"]
 _DEFAULT_AMBIGUOUS_STYLES = {
     "D": {"live_terms": ["DL", "DLIVE", "SL", "連線", "延遲"], "live_style": "DLIVE", "else_style": "DRY"},
 }
+_TIMECODE_RE = re.compile(r"^(.*?\D)(\d{4})(?:\([^()]*\)|-\d{1,2})*$")
 
 
 def _unescape(s: str) -> str:
@@ -460,18 +472,58 @@ def _split_alias(entry: str) -> tuple[str, str] | None:
     return left.strip(), right.strip()
 
 
+def strip_leading_tags(slug: str) -> str:
+    """Strip consecutive leading bracketed tags matching core/src/clean.rs `strip_leading_tags`."""
+    pairs = {"(": ")", "（": "）", "[": "]", "【": "】"}
+    s = str(slug or "").lstrip()
+    while s:
+        close = pairs.get(s[0])
+        if close is None:
+            return s
+        idx = s.find(close)
+        if idx < 0:
+            return s
+        s = s[idx + 1:].lstrip()
+    return s
+
+
+def slug_timecode(slug: str) -> str | None:
+    """Return trailing 4-digit timecode (0000..=2459) matching core/src/clean.rs `slug_timecode`."""
+    s = _fold(str(slug or ""))
+    if s.startswith("=") or "==" in s:
+        return None
+    m = _TIMECODE_RE.match(s)
+    if not m or not m[1].strip():
+        return None
+    digits = m[2]
+    hh, mm = int(digits[:2]), int(digits[2:])
+    return digits if hh <= 24 and mm <= 59 else None
+
+
 def filter_rules(config_path: Path | None = None) -> dict:
-    """Style-inference rules from the script tool's config.toml `[filter]` (same defaults as core/src/config/rules.rs)."""
+    """Style-inference and inclusion rules from the script tool's config.toml `[filter]` (same defaults as core/src/config/rules.rs)."""
     raw = read_tool_config(config_path).get("filter", {})
     if not isinstance(raw, dict):
         raw = {}
+    allowed_styles = raw.get("allowed_styles")
+    blocked_styles = raw.get("blocked_styles")
     slug_terms = raw.get("slug_style_terms")
     video_styles = raw.get("video_id_styles")
     ambiguous = raw.get("ambiguous_styles")
+    force_prefixes = raw.get("force_pass_slug_prefixes")
+    timecode_pass = raw.get("blank_style_timecode_pass")
+    body_pass_terms = raw.get("blank_style_body_pass_terms")
+    no_body_pass_terms = raw.get("no_body_pass_terms")
     return {
+        "allowed_styles": list(allowed_styles) if isinstance(allowed_styles, list) else list(_DEFAULT_ALLOWED_STYLES),
+        "blocked_styles": list(blocked_styles) if isinstance(blocked_styles, list) else list(_DEFAULT_BLOCKED_STYLES),
         "slug_style_terms": list(slug_terms) if isinstance(slug_terms, list) else list(_DEFAULT_SLUG_STYLE_TERMS),
         "video_id_styles": list(video_styles) if isinstance(video_styles, list) else list(_DEFAULT_VIDEO_ID_STYLES),
         "ambiguous_styles": dict(ambiguous) if isinstance(ambiguous, dict) else dict(_DEFAULT_AMBIGUOUS_STYLES),
+        "force_pass_slug_prefixes": list(force_prefixes) if isinstance(force_prefixes, list) else list(_DEFAULT_FORCE_PASS_SLUG_PREFIXES),
+        "blank_style_timecode_pass": timecode_pass if isinstance(timecode_pass, bool) else _DEFAULT_BLANK_STYLE_TIMECODE_PASS,
+        "blank_style_body_pass_terms": list(body_pass_terms) if isinstance(body_pass_terms, list) else list(_DEFAULT_BLANK_STYLE_BODY_PASS_TERMS),
+        "no_body_pass_terms": list(no_body_pass_terms) if isinstance(no_body_pass_terms, list) else list(_DEFAULT_NO_BODY_PASS_TERMS),
     }
 
 
@@ -640,8 +692,11 @@ def blocked_by_note(day: date, found: dict[str, tuple[str, str]] | None = None) 
     rules = _note_terms()
     out = {}
     for slug, (note, _) in found.items():
+        folded_note = _fold(note) if note else ""
+        if not folded_note:
+            continue
         for terms, label in rules:
-            if note and any(t and t in note for t in terms):
+            if any(t and _fold(t) in folded_note for t in terms):
                 out[slug] = f"{label} 編輯備註「{note}」"
                 break
     return out

@@ -25,7 +25,7 @@ DEFAULTS = {
     "bs_search": 240.0,                   # 往前／往後找上一則結尾、下一則標題條最多這麼遠
     "bs_min": 5.0,                        # 算出來短於這個就不出片
     # live links (no tape): the airing is the run of this story's bars, from the cut into it to the cut out
-    "live_styles": ["live", "4g"],
+    "live_styles": ["live", "4g", "旋風", "閃電", "海神", "sng", "連線", "直進", "真連", "推播", "tel", "電連", "電聯"],
     "live_start": "full",                # "full": cut out of anchor two-box; "story": story's first cut
     "live_window_after": 900,            # a live may run long: how far after the write the end may be
     "live_min": 20.0,

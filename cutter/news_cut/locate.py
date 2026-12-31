@@ -26,7 +26,7 @@ from .index import Row
 from .recording import DEFAULT_FFMPEG, NO_WINDOW, Segment, ffmpeg_timeout, open_range_args
 from .sources import style_key
 
-LIVE_STYLES = {"live", "slive", "sl", "4g", "sng", "推播", "推稿標", "連線", "旋風", "閃電", "海神", "dl", "dlive", "直進", "tel", "電連", "電聯", "d"}
+LIVE_STYLES = {"live", "slive", "sl", "4g", "sng", "推播", "推稿標", "連線", "旋風", "閃電", "海神", "dl", "dlive", "直進", "真連", "tel", "電連", "電聯", "d"}
 TITLE_HIT = 0.6            # bigram overlap for a confident match (same as the 關鍵 tool)
 TITLE_WEAK = 0.45
 OCCURRENCE_GAP = 180.0     # hits further apart than this are separate airings

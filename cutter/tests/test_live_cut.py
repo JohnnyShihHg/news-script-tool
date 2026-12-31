@@ -157,7 +157,12 @@ class LiveCutTests(unittest.TestCase):
         self.assertTrue(any("改從標題條起點開始" in n for n in rec.notes))
 
     def test_weather_direct_live_style_without_2b_cuts_as_live_even_with_inews_length(self) -> None:
-        rec, called = _run_process("合成氣象署1530", "直進", tape_seconds=120, now_min_after=2)
+        rec, called = _run_process("合成氣象署1530", "直進", tape_seconds=120, now_min_after=0)
+        self.assertEqual(rec.status, auto.CUTTABLE)
+        self.assertEqual(called, {"sot": 0, "live": 1})
+
+    def test_weather_blank_style_without_2b_cuts_as_live_even_with_inews_length(self) -> None:
+        rec, called = _run_process("合成氣象署1530", "", tape_seconds=120, now_min_after=2)
         self.assertEqual(rec.status, auto.CUTTABLE)
         self.assertEqual(called, {"sot": 0, "live": 1})
         self.assertTrue(any("改照 LIVE 標題條剪" in n for n in rec.notes))

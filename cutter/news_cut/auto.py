@@ -204,10 +204,31 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     tapes = sources.load_tapes(tape_days, cfg["tape_dir"])
     segs = day_segments(day, cfg["recording_root"])
     midnight = datetime.combine(day, datetime.min.time())
-    styles = {sources.style_key(s) for s in cfg["sot_styles"]}
+    style_rules = sources.filter_rules()
+    default_live_styles = {sources.style_key(s) for s in DEFAULTS["live_styles"] if sources.style_key(s)}
+    tool_allowed_styles = {
+        sources.style_key(s) for s in (style_rules.get("allowed_styles") or []) if sources.style_key(s)
+    }
+    styles = {sources.style_key(s) for s in cfg["sot_styles"] if sources.style_key(s)}
     if "dl" in styles:
         styles.add("dlive")
-    live_styles = {sources.style_key(s) for s in cfg["live_styles"]}
+    live_styles = {sources.style_key(s) for s in cfg["live_styles"] if sources.style_key(s)}
+    for st_key in tool_allowed_styles:
+        if st_key in styles or st_key in live_styles:
+            continue
+        if st_key in default_live_styles:
+            live_styles.add(st_key)
+        else:
+            styles.add(st_key)
+    always_prefixes = list(dict.fromkeys([
+        *(str(p).strip() for p in cfg["always_cut_prefixes"] if str(p).strip()),
+        *(str(p).strip() for p in (style_rules.get("force_pass_slug_prefixes") or []) if str(p).strip()),
+    ]))
+    always_terms = list(dict.fromkeys([
+        *(str(t).strip() for t in cfg["always_cut_terms"] if str(t).strip()),
+        *(str(t).strip() for t in (style_rules.get("blank_style_body_pass_terms") or []) if str(t).strip()),
+        *(str(t).strip() for t in (style_rules.get("no_body_pass_terms") or []) if str(t).strip()),
+    ]))
 
     plan = []
     bs_slugs: set[str] = set()
@@ -224,7 +245,6 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
     xlist = sources.prelisted(day)
     found = sources.stories(day)
     video_ids = sources.story_video_ids(day)
-    style_rules = sources.filter_rules()
     collab_titles = sources.load_collab_titles(day) if cfg.get("collab_title_sync", True) else []
     noted = sources.blocked_by_note(day, found)
     secs = sources.sections(day)
@@ -335,28 +355,38 @@ def process_day(day: date, cfg: dict, index: Index, log, now: datetime, redo: bo
             rec.title = ct[0]
         style_lower = sources.style_key(eff_style)
         live = style_lower in live_styles
-        if not raw_style and (style_lower == "推播" or "推播" in ev.slug) and live_styles:
+        if not raw_style and not live and (style_lower == "推播" or "推播" in ev.slug) and live_styles:
             live = True
             rec.notes.append("rundown 類型空白，slug 是推播，照 LIVE 剪")
-        bare = re.sub(r"^\([^)]*\)", "", ev.slug).strip()
-        prefixed = any(p and bare.startswith(p) for p in cfg["always_cut_prefixes"])
-        matched_term = next((t for t in cfg["always_cut_terms"] if t and t in bare), "")
-        always_cut = prefixed or bool(matched_term)
-        if always_cut and cfg["bs_whole"] and ("bs" in style_lower or (not style_lower and bare.lower().endswith("bs"))):
-            label = "專題" if prefixed else f"含「{matched_term}」"
+        bare = sources.strip_leading_tags(ev.slug)
+        folded_bare = sources._fold(bare)
+        matched_prefix = next((p for p in always_prefixes if sources._fold(p) and folded_bare.startswith(sources._fold(p))), "")
+        matched_term = next((t for t in always_terms if sources._fold(t) and sources._fold(t) in folded_bare), "")
+        always_cut = bool(matched_prefix) or bool(matched_term)
+        if always_cut and cfg["bs_whole"] and ("bs" in style_lower or (not style_lower and folded_bare.endswith("bs"))):
+            label = "專題" if matched_prefix else f"含「{matched_term}」"
             rec.notes.append(f"{label} {eff_style or 'BS'}：從上一則結束回棚剪到下一則開始前（含主播）")
             live = True
             bs_slugs.add(ev.slug)
         is_refresh_ev = bool(refresh_note or ev.refresh or sources.has_refresh_near(refreshes, ev.slug, ev.when))
         rerun_cut = (style_lower == "重播") or (style_lower == "預錄" and is_refresh_ev)
+        timecode_pass = (
+            (not style_lower)
+            and bool(style_rules.get("blank_style_timecode_pass", True))
+            and bool(sources.slug_timecode(ev.slug))
+        )
         if style_lower not in styles and not live:
             if rerun_cut:
                 rec.notes.append(f"類型「{eff_style}」，照 SOT 剪輯流程處理")
+            elif timecode_pass:
+                rec.notes.append("類型空白但 slug 含時間標，比照文稿工具放行剪輯")
+            elif ev.manual:
+                rec.notes.append(f"手動寫入（類型「{eff_style or '空白'}」），照剪輯流程處理")
             elif not always_cut:
                 rec.status, rec.reason = SKIP, f"類型「{eff_style or '空白'}」不是 SOT"
                 continue
-            elif prefixed:
-                rec.notes.append(f"類型「{eff_style or '空白'}」不是 SOT，但 slug 是「{bare[0]}」字頭，照 SOT 剪")
+            elif matched_prefix:
+                rec.notes.append(f"類型「{eff_style or '空白'}」不是 SOT，但 slug 是「{matched_prefix}」字頭，照 SOT 剪")
             else:
                 rec.notes.append(f"類型「{eff_style or '空白'}」不是 SOT，但 slug 含「{matched_term}」，照剪輯流程處理")
         if ev.slug in prev and not live and not matched_term:
