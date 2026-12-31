@@ -50,9 +50,38 @@ def target_folder(base: Path, day: date, start: float) -> Path:
     return base / f"{day + timedelta(days=1):%m%d}早播"
 
 
+class _CopyAborted(Exception):
+    """Raised when delivery is cancelled mid-copy (UI stop or watch shutdown)."""
+
+
+def _safe_review_stem(slug: str) -> str:
+    """Match Rust day_ops::safe_file_stem so review JSON lookups are O(1)."""
+    bad = set(r'\/:*?"<>|')
+    out = "".join("_" if (ord(c) < 32 or ord(c) == 127 or c in bad) else c for c in slug)
+    out = out.strip(" .\t\r\n")
+    return out or "_"
+
+
+def _load_slug_review(root: Path, day: date, slug: str) -> dict | None:
+    folder = root / "review" / f"{day:%Y%m%d}"
+    direct = folder / f"{_safe_review_stem(slug)}.json"
+    if direct.is_file():
+        o = read_json_dict(direct)
+        if o.get("slug") == slug:
+            return o
+    if folder.is_dir():
+        for p in folder.glob("*.json"):
+            o = read_json_dict(p)
+            if o.get("slug") == slug:
+                return o
+    return None
+
+
 def vouched(rec: dict | None, review: dict | None) -> str:
-    """Why a person stands behind this clip ("" = not yet)."""
+    """Why a person stands behind this clip ("" = not yet or stopped)."""
     if not rec or rec.get("status") != DONE or not rec.get("output") or rec.get("start") is None:
+        return ""
+    if (review or {}).get("deliver") == "stop":
         return ""
     if rec.get("check") == HUMAN:
         return "人工重剪"
@@ -272,8 +301,28 @@ def _sync_alerts(root: Path, day: date, ledger: dict[str, dict]) -> None:
         _remove_quiet(alert_path)
 
 
+def _clear_error_preserving_owner(ledger: dict[str, dict], slug: str) -> bool:
+    entry = ledger.get(slug)
+    if not entry or entry.get("status") != "error":
+        return False
+    owned_dest, owned_dest_stamp = _owned_info(entry)
+    if owned_dest and owned_dest_stamp:
+        ledger[slug] = {
+            "status": "stopped",
+            "dest": owned_dest,
+            "dest_stamp": owned_dest_stamp,
+            "folder": Path(owned_dest).parent.name,
+        }
+    else:
+        ledger.pop(slug, None)
+    return True
+
+
 def _copy_with_progress(src: Path, tmp: Path, active_path: Path, meta: dict, *,
-                        chunk_bytes: int = CHUNK_BYTES, now_fn=time.time) -> int:
+                        chunk_bytes: int = CHUNK_BYTES, now_fn=time.time,
+                        should_abort=None) -> int:
+    if should_abort is not None and should_abort():
+        raise _CopyAborted()
     total = src.stat().st_size
     started = float(now_fn())
     last_write = started
@@ -294,9 +343,13 @@ def _copy_with_progress(src: Path, tmp: Path, active_path: Path, meta: dict, *,
     try:
         with src.open("rb") as fin, tmp.open("wb") as fout:
             while True:
+                if should_abort is not None and should_abort():
+                    raise _CopyAborted()
                 buf = fin.read(chunk_bytes)
                 if not buf:
                     break
+                if should_abort is not None and should_abort():
+                    raise _CopyAborted()
                 fout.write(buf)
                 copied += len(buf)
                 now_ts = float(now_fn())
@@ -304,6 +357,8 @@ def _copy_with_progress(src: Path, tmp: Path, active_path: Path, meta: dict, *,
                     emit(now_ts)
                     last_write = now_ts
             fout.flush()
+        if should_abort is not None and should_abort():
+            raise _CopyAborted()
     except BaseException:
         _remove_quiet(tmp)
         raise
@@ -410,7 +465,8 @@ def sync_delivered_names(root: Path, day: date, recs: dict[str, dict], base_dir:
 def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], base_dir: str, log, *,
         free_of=_free_bytes, margin_bytes: int = FREE_MARGIN_BYTES,
         chunk_bytes: int = CHUNK_BYTES, now_fn=time.time,
-        stop_event: threading.Event | None = None) -> int:
+        stop_event: threading.Event | None = None,
+        review_loader=None) -> int:
     """Copy what `plan` asks for. Returns how many were copied."""
     if not base_dir:
         return 0
@@ -424,14 +480,14 @@ def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], 
             write_json(path, ledger)
             _sync_alerts(root, day, ledger)
 
-        # 若使用者撤回「對」或該則已不符交片資格，清掉先前遺留的搬移失敗告警
+        # 若使用者撤回「對」、停止搬移或該則已不符交片資格，清掉先前遺留的搬移失敗告警
         stale_errors = [
             slug for slug, entry in list(ledger.items())
             if entry.get("status") == "error" and not vouched(recs.get(slug), reviews.get(slug))
         ]
         if stale_errors:
             for slug in stale_errors:
-                ledger.pop(slug, None)
+                _clear_error_preserving_owner(ledger, slug)
             save_state()
 
         copied = 0
@@ -546,10 +602,27 @@ def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], 
             skipped_on_commit = False
             pre_commit_dest_stamp = ""
             copied_bytes = need_bytes
+
+            def _review_aborted(_slug: str = slug) -> bool:
+                if review_loader is not None:
+                    return not vouched(recs.get(_slug), review_loader(_slug))
+                return False
+
+            def _should_abort(_slug: str = slug) -> bool:
+                if stop_event is not None and stop_event.is_set():
+                    return True
+                return _review_aborted(_slug)
+
             try:
-                res_bytes = _copy_with_progress(src_path, tmp, active_path, meta, chunk_bytes=chunk_bytes, now_fn=now_fn)
+                res_bytes = _copy_with_progress(
+                    src_path, tmp, active_path, meta,
+                    chunk_bytes=chunk_bytes, now_fn=now_fn, should_abort=_should_abort,
+                )
                 if isinstance(res_bytes, int) and res_bytes > 0:
                     copied_bytes = res_bytes
+                # 已複製完成時，僅在使用者撤回／停止本則搬移才捨棄落檔；watch stop 讓已完成這則正常落檔後再停。
+                if _review_aborted():
+                    raise _CopyAborted()
                 pre_commit_dest_stamp = _dest_stamp(tmp)
                 if can_overwrite:
                     post_state, post_st, post_err = _probe_dest_file(dest)
@@ -568,6 +641,15 @@ def run(root: Path, day: date, recs: dict[str, dict], reviews: dict[str, dict], 
                         os.replace(tmp, dest)
                 else:
                     os.rename(tmp, dest)
+            except _CopyAborted:
+                _remove_quiet(tmp)
+                if stop_event is not None and stop_event.is_set():
+                    log(f"搬移中止（同步模式停止）{slug}")
+                    break
+                _clear_error_preserving_owner(ledger, slug)
+                log(f"已取消搬移 {slug}（使用者從介面停止）")
+                save_state()
+                continue
             except FileExistsError:
                 _remove_quiet(tmp)
                 mark_skipped(
@@ -681,7 +763,11 @@ class Worker(threading.Thread):
             st = load_state(self.root, d_chk)
             rv = load_reviews(self.root, d_chk)
             sync_delivered_names(self.root, d_chk, st, base_dir, self.log)
-            run(self.root, d_chk, st, rv, base_dir, self.log, stop_event=self.stop)
+            run(
+                self.root, d_chk, st, rv, base_dir, self.log,
+                stop_event=self.stop,
+                review_loader=lambda s, _d=d_chk: _load_slug_review(self.root, _d, s),
+            )
         return cfg
 
     def run(self) -> None:

@@ -875,6 +875,51 @@ test("buildEveningGroupText combines titles and hashtags and findEveningGroupByK
   assert.equal(manualTags, `${L.buildEveningGroupHead(g1, baseOpts)}\n#手改標籤#測試`);
 });
 
+test("buildEveningGroupTitle／buildEveningGroupBody／buildEveningCopyText：標題與內文分層輸出", () => {
+  const g = [
+    { ...ev(1), title: "第一則普通標題" },
+    { ...ev(2), title: "最新》第二則最新標題" },
+    { ...ev(3), title: "獨家》第三則獨家標題" },
+  ];
+  const k = L.groupKey(g);
+  const baseOpts = { date: "2026-10-17", anchor: "合成主播甲", exclusivePrefix: "獨家》", latestPrefix: "最新》" };
+
+  // 空組回空字串
+  assert.equal(L.buildEveningGroupTitle([], baseOpts), "");
+  assert.equal(L.buildEveningGroupBody([], baseOpts), "");
+
+  // 獨家優先於最新
+  const title = L.buildEveningGroupTitle(g, baseOpts);
+  assert.equal(title, "獨家》第三則獨家標題  2026/10/17【合成主播甲晚報】");
+  assert.equal(L.buildEveningCopyText(g, "title", baseOpts), title);
+
+  // 無標籤內文
+  const bodyNoTags = L.buildEveningGroupBody(g, baseOpts);
+  assert.equal(bodyNoTags, "第一則普通標題\n最新》第二則最新標題\n獨家》第三則獨家標題");
+  assert.equal(L.buildEveningCopyText(g, "body", baseOpts), bodyNoTags);
+
+  // 有 auto / manual 標籤內文，且不混入日期主播標題列
+  const autoOpts = { ...baseOpts, groupTags: { [k]: { auto: ["關鍵A", "關鍵B"], manual: null } } };
+  const bodyAuto = L.buildEveningGroupBody(g, autoOpts);
+  assert.equal(bodyAuto, `${bodyNoTags}\n#關鍵A#關鍵B`);
+  assert.equal(L.buildEveningCopyText(g, "body", autoOpts), bodyAuto);
+  assert.ok(!bodyAuto.includes("【合成主播甲晚報】"));
+
+  const manualOpts = { ...baseOpts, groupTags: { [k]: { auto: ["關鍵A"], manual: "#手改C #手改D" } } };
+  assert.equal(L.buildEveningGroupBody(g, manualOpts), `${bodyNoTags}\n#手改C#手改D`);
+
+  // 非 title/body 回退完整全文，且與 buildEveningGroupText 一致
+  assert.equal(L.buildEveningCopyText(g, "full", autoOpts), `${title}\n\n${bodyAuto}`);
+  assert.equal(L.buildEveningGroupText(g, autoOpts), `${title}\n\n${bodyAuto}`);
+
+  // 僅最新前綴（無獨家）
+  const gLatest = [
+    { ...ev(1), title: "第一則普通標題" },
+    { ...ev(2), title: "最新》第二則最新標題" },
+  ];
+  assert.equal(L.buildEveningGroupTitle(gLatest, baseOpts), "最新》第二則最新標題  2026/10/17【合成主播甲晚報】");
+});
+
 // --- 從 iNEWS 自動匯入 ---
 
 function inewsSummary(show, stories) {
@@ -3511,6 +3556,92 @@ test("cutDeliverState／cutDeliverAlerts／cutRightButtonText：搬移進度、�
   assert.ok(alerts[1].title.includes("空間不足"));
 });
 
+test("cutDeliverControl／cutDeliverState／cutDeliverAlerts：人工重剪與對皆可停止搬移與恢復", () => {
+  const nowMs = 1_797_504_000_000;
+  const humanRec = { status: "已剪輯", check: "人工", output: "E:\\cut\\h.mp4", start: 64800 };
+  const humanRev = { verdict: "重剪" };
+
+  // 人工重剪在等待／搬移／重試／錯誤／待搬移狀態皆顯示「⏹ 停止搬移」
+  for (const extra of [
+    { watchRunning: true },
+    { watchRunning: false },
+    { watchRunning: true, delivering: { day: "20261217", slug: "人工A1800", folder: "1218早播", percent: 25, updated_at: nowMs / 1000 - 1 } },
+    { watchRunning: true, delivering: { day: "20261217", slug: "人工A1800", folder: "1218早播", percent: 25, retrying: true, updated_at: nowMs / 1000 - 1 } },
+    { watchRunning: true, delivered: { 人工A1800: { status: "error", error_kind: "disk_full", error: "空間不足" } } },
+  ]) {
+    const st = L.cutDeliverState("人工A1800", humanRec, humanRev, { day: "20261217", deliverEnabled: true, nowMs, ...extra });
+    const ctrl = L.cutDeliverControl(st);
+    assert.equal(ctrl.show, true);
+    assert.equal(ctrl.action, "stop");
+    assert.equal(ctrl.text, "⏹ 停止搬移");
+  }
+
+  // 停止後忽略過期錯誤，標籤顯示「已停止搬移」，按鈕切回「▶ 繼續搬移」，且正確率維持「重剪」
+  const stoppedRev = { verdict: "重剪", deliver: "stop" };
+  const stopped = L.cutDeliverState("人工A1800", humanRec, stoppedRev, {
+    day: "20261217",
+    deliverEnabled: true,
+    watchRunning: false,
+    delivered: { 人工A1800: { status: "error", error_kind: "disk_full", error: "空間不足" } },
+    nowMs,
+  });
+  assert.equal(stopped.kind, "stopped");
+  assert.equal(stopped.busy, false);
+  assert.equal(stopped.alert, false);
+  assert.deepEqual(L.cutLabel(humanRec, stoppedRev, stopped), { text: "已停止搬移", kind: "deliver-stopped" });
+  assert.equal(L.cutDeliverControl(stopped).action, "resume");
+  assert.equal(L.cutDeliverControl(stopped).text, "▶ 繼續搬移");
+  const stats = L.cutStats({ 人工A1800: humanRec }, { 人工A1800: stoppedRev });
+  assert.equal(stats.wrong, 1);
+  assert.equal(stats.right, 0);
+
+  // 背景運作中尚殘留 active.json → stopping；背景未啟動則忽略過期 active.json 直接顯示 stopped
+  const stopping = L.cutDeliverState("人工A1800", humanRec, stoppedRev, {
+    day: "20261217",
+    deliverEnabled: true,
+    watchRunning: true,
+    delivering: { day: "20261217", slug: "人工A1800", folder: "1218早播", percent: 50, updated_at: nowMs / 1000 - 1 },
+    nowMs,
+  });
+  assert.equal(stopping.kind, "stopping");
+  assert.equal(L.cutDeliverControl(stopping).disabled, true);
+  assert.deepEqual(L.cutLabel(humanRec, stoppedRev, stopping), { text: "停止搬移中", kind: "moving" });
+
+  const staleActiveWhenOff = L.cutDeliverState("人工A1800", humanRec, stoppedRev, {
+    day: "20261217",
+    deliverEnabled: true,
+    watchRunning: false,
+    delivering: { day: "20261217", slug: "人工A1800", folder: "1218早播", percent: 50, updated_at: nowMs / 1000 - 60 },
+    nowMs,
+  });
+  assert.equal(staleActiveWhenOff.kind, "stopped");
+  assert.equal(staleActiveWhenOff.alert, false);
+
+  // cutDeliverAlerts 傳入 state/reviews/day 時過濾當日已停止與已撤回確認，不誤濾跨日告警
+  const filtered = L.cutDeliverAlerts({
+    day: "20261217",
+    state: {
+      人工A1800: humanRec,
+      撤回B1800: { status: "已剪輯", check: "對上", output: "E:\\cut\\b.mp4", start: 64860 },
+      正常C1800: humanRec,
+    },
+    reviews: {
+      人工A1800: stoppedRev,
+    },
+    delivered: {
+      人工A1800: { status: "error", error_kind: "disk_full", error: "空間不足" },
+      撤回B1800: { status: "error", error_kind: "disk_full", error: "空間不足" },
+      正常C1800: { status: "error", error_kind: "disk_full", error: "空間不足" },
+    },
+    watchAlerts: {
+      "20261216|人工A1800": { day: "20261216", slug: "人工A1800", error_kind: "io_error", error: "昨日斷線" },
+      "20261216|跨日D2400": { day: "20261216", slug: "跨日D2400", error_kind: "io_error", error: "昨日斷線" },
+    },
+    nowMs,
+  });
+  assert.deepEqual(filtered.map((a) => a.slug), ["正常C1800", "人工A1800", "跨日D2400"]);
+});
+
 test("describeInewsRound／stuckLine／freshEmptyLine：自動刷新與等待紀錄文案", () => {
   const normal = L.describeInewsRound({
     show: "1800",
@@ -5184,12 +5315,15 @@ test("evening preview: 不露出任何書寫框、產生關鍵字直接覆蓋舊
   assert.ok(!initialHtml.includes("ev-group-edit"), "不應出現編輯關鍵字按鈕");
   assert.ok(!initialHtml.includes("編輯關鍵字"), "不應出現編輯關鍵字文字");
   assert.ok(!initialHtml.includes("複製這組"), "不應顯示舊的「複製這組」文字按鈕");
+  assert.ok(!initialHtml.includes("ev-group-copy"), "不應再出現整組全文複製按鈕 ev-group-copy");
 
-  const copyBtnMatches = [...initialHtml.matchAll(/<button[^>]*class="[^"]*\bev-group-copy\b[^"]*"[^>]*>[\s\S]*?<\/button>/g)];
-  assert.equal(copyBtnMatches.length, 2, "10 則晚報應分成 2 組各自有複製 icon 按鈕");
+  const copyBtnMatches = [...initialHtml.matchAll(/<button[^>]*class="[^"]*\bev-part-copy\b[^"]*"[^>]*>[\s\S]*?<\/button>/g)];
+  assert.equal(copyBtnMatches.length, 4, "10 則晚報（2 組）應產生 4 個分層複製 icon 按鈕（標題／內文各一）");
   for (const m of copyBtnMatches) {
     assert.ok(m[0].includes("<svg"), `複製按鈕應為 SVG icon：${m[0]}`);
   }
+  assert.equal([...initialHtml.matchAll(/data-part="title"/g)].length, 2, "2 組應各有 1 個標題複製按鈕");
+  assert.equal([...initialHtml.matchAll(/data-part="body"/g)].length, 2, "2 組應各有 1 個內文複製按鈕");
 
   // 點選「產生關鍵字」後直接更新各組 pre，且覆蓋舊 manual 值
   const genClick = doc.getElementById("evGenKeywordsBtn").listeners.get("click")[0];
@@ -5204,39 +5338,57 @@ test("evening preview: 不露出任何書寫框、產生關鍵字直接覆蓋舊
   assert.ok(!afterGenHtml.includes("#舊手動1"), "第 1 組舊 manual 不得蓋掉新產生關鍵字");
   assert.ok(!afterGenHtml.includes("#舊手動2"), "第 2 組舊 manual 不得蓋掉新產生關鍵字");
 
-  // 分別點擊兩組複製 icon，確認維持分開複製各自全文並切換打勾狀態
+  // 分別點擊兩組標題／內文複製 icon，確認兩層獨立複製並切換打勾狀態
   const previewClick = previewEl.listeners.get("click")[0];
-  const makeCopyBtn = (key, label) => {
+  const makeCopyBtn = (key, part, label) => {
     const btn = new FakeEl();
-    btn.dataset = { key, label };
-    btn.closest = (sel) => (sel === ".ev-group-copy" ? btn : null);
+    btn.dataset = { key, part, label };
+    btn.closest = (sel) => (sel === ".ev-part-copy" ? btn : null);
     return btn;
   };
-  const btn1 = makeCopyBtn(g1Key, "複製第 1 組全文");
-  const btn2 = makeCopyBtn(g2Key, "複製第 2 組全文");
+  const btn1Title = makeCopyBtn(g1Key, "title", "複製第 1 組標題");
+  const btn1Body = makeCopyBtn(g1Key, "body", "複製第 1 組內文");
+  const btn2Title = makeCopyBtn(g2Key, "title", "複製第 2 組標題");
+  const btn2Body = makeCopyBtn(g2Key, "body", "複製第 2 組內文");
 
-  await previewClick({ target: btn1 });
-  await previewClick({ target: btn2 });
+  await previewClick({ target: btn1Title });
+  await previewClick({ target: btn1Body });
+  await previewClick({ target: btn2Title });
+  await previewClick({ target: btn2Body });
 
-  assert.equal(copied.length, 2);
-  assert.ok(copied[0].includes("合成晚報標題01") && copied[0].includes("合成晚報標題05"));
-  assert.ok(copied[0].includes("#新關鍵甲1#新關鍵甲2"));
-  assert.ok(!copied[0].includes("合成晚報標題06") && !copied[0].includes("#新關鍵乙1"));
+  const slashToday = today.replace(/-/g, "/");
+  assert.equal(copied.length, 4);
+  assert.equal(copied[0], `合成晚報標題01  ${slashToday}【合成主播晚報】`);
+  assert.ok(!copied[0].includes("合成晚報標題02") && !copied[0].includes("#新關鍵甲1"));
 
-  assert.ok(copied[1].includes("合成晚報標題06") && copied[1].includes("合成晚報標題10"));
-  assert.ok(copied[1].includes("#新關鍵乙1#新關鍵乙2"));
-  assert.ok(!copied[1].includes("合成晚報標題01") && !copied[1].includes("#新關鍵甲1"));
+  assert.ok(copied[1].includes("合成晚報標題01") && copied[1].includes("合成晚報標題05"));
+  assert.ok(copied[1].includes("#新關鍵甲1#新關鍵甲2"));
+  assert.ok(!copied[1].includes(`【合成主播晚報】`));
+  assert.ok(!copied[1].includes("合成晚報標題06") && !copied[1].includes("#新關鍵乙1"));
 
-  assert.ok(btn1.classList.contains("copied") && btn1.innerHTML.includes("<polyline"));
-  assert.equal(btn1.title, "已複製");
-  assert.equal(btn1.getAttribute("aria-label"), "已複製");
-  assert.ok(btn2.classList.contains("copied") && btn2.innerHTML.includes("<polyline"));
+  assert.equal(copied[2], `合成晚報標題06  ${slashToday}【合成主播晚報】`);
+  assert.ok(!copied[2].includes("合成晚報標題07") && !copied[2].includes("#新關鍵乙1"));
 
-  // 觸發 1200ms 還原計時器，確認還原回複製 icon 與標籤
+  assert.ok(copied[3].includes("合成晚報標題06") && copied[3].includes("合成晚報標題10"));
+  assert.ok(copied[3].includes("#新關鍵乙1#新關鍵乙2"));
+  assert.ok(!copied[3].includes(`【合成主播晚報】`));
+  assert.ok(!copied[3].includes("合成晚報標題01") && !copied[3].includes("#新關鍵甲1"));
+
+  assert.ok(btn1Title.classList.contains("copied") && btn1Title.innerHTML.includes("<polyline"));
+  assert.equal(btn1Title.title, "已複製");
+  assert.equal(btn1Title.getAttribute("aria-label"), "已複製");
+  assert.ok(btn1Body.classList.contains("copied") && btn1Body.innerHTML.includes("<polyline"));
+  assert.ok(btn2Title.classList.contains("copied") && btn2Title.innerHTML.includes("<polyline"));
+  assert.ok(btn2Body.classList.contains("copied") && btn2Body.innerHTML.includes("<polyline"));
+
+  // 觸發 1200ms 還原計時器，確認還原回複製 icon 與各自標籤
   for (const fn of [...timers.values()]) fn();
-  assert.ok(!btn1.classList.contains("copied") && btn1.innerHTML.includes("<rect"));
-  assert.equal(btn1.title, "複製第 1 組全文");
-  assert.equal(btn1.getAttribute("aria-label"), "複製第 1 組全文");
+  assert.ok(!btn1Title.classList.contains("copied") && btn1Title.innerHTML.includes("<rect"));
+  assert.equal(btn1Title.title, "複製第 1 組標題");
+  assert.equal(btn1Title.getAttribute("aria-label"), "複製第 1 組標題");
+  assert.ok(!btn1Body.classList.contains("copied") && btn1Body.innerHTML.includes("<rect"));
+  assert.equal(btn1Body.title, "複製第 1 組內文");
+  assert.equal(btn1Body.getAttribute("aria-label"), "複製第 1 組內文");
 
   // 已移除「比對當天」按鈕與舊提示，改引導重新按「抓晚報稿」
   const indexHtml = fs.readFileSync(path.join(srcDir, "index.html"), "utf8");

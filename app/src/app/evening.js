@@ -253,7 +253,7 @@
     App.showProgress(0, groups.length, `產生關鍵字 第 1 / ${groups.length} 組`);
     const requests = groups.map((group, g) => ({
       id: `g${g}`,
-      header: L.buildEveningGroupHead(group, opts).split("\n")[0],
+      header: L.buildEveningGroupTitle(group, opts),
       titles: group.map((i) => i.title),
     }));
     try {
@@ -409,17 +409,29 @@
     el("evPreview").innerHTML = groups
       .map((group, g) => {
         const key = L.groupKey(group);
-        const fullText = L.buildEveningGroupText(group, opts);
-        const copyLabel = groups.length > 1 ? `複製第 ${g + 1} 組全文` : "複製全文";
+        const titleText = L.buildEveningGroupTitle(group, opts);
+        const bodyText = L.buildEveningGroupBody(group, opts);
+        const titleCopyLabel = groups.length > 1 ? `複製第 ${g + 1} 組標題` : "複製標題";
+        const bodyCopyLabel = groups.length > 1 ? `複製第 ${g + 1} 組內文` : "複製內文";
         return `
           <div class="ev-group" data-key="${escapeHtml(key)}">
             <div class="ev-group-head">
               <span>${groups.length > 1 ? `第 ${g + 1} 組・` : ""}${group.length} 則</span>
-              <span class="ev-group-actions">
-                <button type="button" class="ev-icon-copy ev-group-copy" data-key="${escapeHtml(key)}" data-label="${escapeHtml(copyLabel)}" title="${escapeHtml(copyLabel)}" aria-label="${escapeHtml(copyLabel)}">${COPY_ICON_SVG}</button>
-              </span>
             </div>
-            <pre class="ev-pre">${escapeHtml(fullText)}</pre>
+            <div class="ev-part ev-part-title">
+              <div class="ev-part-head">
+                <span class="ev-part-label">標題</span>
+                <button type="button" class="ev-icon-copy ev-part-copy" data-key="${escapeHtml(key)}" data-part="title" data-label="${escapeHtml(titleCopyLabel)}" title="${escapeHtml(titleCopyLabel)}" aria-label="${escapeHtml(titleCopyLabel)}">${COPY_ICON_SVG}</button>
+              </div>
+              <pre class="ev-pre ev-pre-title">${escapeHtml(titleText)}</pre>
+            </div>
+            <div class="ev-part ev-part-body">
+              <div class="ev-part-head">
+                <span class="ev-part-label">內文</span>
+                <button type="button" class="ev-icon-copy ev-part-copy" data-key="${escapeHtml(key)}" data-part="body" data-label="${escapeHtml(bodyCopyLabel)}" title="${escapeHtml(bodyCopyLabel)}" aria-label="${escapeHtml(bodyCopyLabel)}">${COPY_ICON_SVG}</button>
+              </div>
+              <pre class="ev-pre ev-pre-body">${escapeHtml(bodyText)}</pre>
+            </div>
           </div>`;
       })
       .join("");
@@ -455,12 +467,13 @@
 
   function initEvening() {
     el("evPreview").addEventListener("click", async (e) => {
-      const copyBtn = e.target.closest(".ev-group-copy");
+      const copyBtn = e.target.closest(".ev-part-copy");
       if (!copyBtn) return;
       const group = L.findEveningGroupByKey(evItems, copyBtn.dataset.key);
       if (!group) return;
+      const copyText = L.buildEveningCopyText(group, copyBtn.dataset.part, evOutputOpts());
       try {
-        await navigator.clipboard.writeText(L.buildEveningGroupText(group, evOutputOpts()));
+        await navigator.clipboard.writeText(copyText);
       } catch (err) {
         evStatus(`⚠ 複製失敗：${err}`, true);
         return;
@@ -470,7 +483,7 @@
       copyBtn.innerHTML = CHECK_ICON_SVG;
       copyBtn.title = "已複製";
       copyBtn.setAttribute("aria-label", "已複製");
-      const restoreLabel = copyBtn.dataset.label || "複製全文";
+      const restoreLabel = copyBtn.dataset.label || (copyBtn.dataset.part === "title" ? "複製標題" : "複製內文");
       copyBtn._copyTimer = setTimeout(() => {
         if (!copyBtn.isConnected) return;
         copyBtn.classList.remove("copied");

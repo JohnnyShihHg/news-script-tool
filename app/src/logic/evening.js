@@ -159,17 +159,36 @@
     return eveningGroups(items).find((g) => groupKey(g) === key) ?? null;
   }
 
-  function buildEveningGroupHead(group, { date, anchor, exclusivePrefix, latestPrefix } = {}) {
+  function buildEveningGroupTitle(group, { date, anchor, exclusivePrefix, latestPrefix } = {}) {
     const head = pickHeadline(group, { exclusivePrefix, latestPrefix });
     if (!head) return "";
-    return [`${head.title}  ${slashDate(date)}【${anchor ?? ""}晚報】`, "", ...group.map((i) => i.title)].join("\n");
+    return `${head.title}  ${slashDate(date)}【${anchor ?? ""}晚報】`;
+  }
+
+  function buildEveningGroupBody(group, opts = {}) {
+    if (!Array.isArray(group) || group.length === 0) return "";
+    const lines = group.map((i) => i.title).join("\n");
+    const tags = groupTagLine(opts.groupTags?.[groupKey(group)]);
+    return tags ? `${lines}\n${tags}` : lines;
+  }
+
+  function buildEveningCopyText(group, part, opts = {}) {
+    if (part === "title") return buildEveningGroupTitle(group, opts);
+    if (part === "body") return buildEveningGroupBody(group, opts);
+    return buildEveningGroupText(group, opts);
+  }
+
+  function buildEveningGroupHead(group, opts = {}) {
+    const title = buildEveningGroupTitle(group, opts);
+    if (!title) return "";
+    return [title, "", ...group.map((i) => i.title)].join("\n");
   }
 
   function buildEveningGroupText(group, opts = {}) {
-    const head = buildEveningGroupHead(group, opts);
-    if (!head) return "";
-    const tags = groupTagLine(opts.groupTags?.[groupKey(group)]);
-    return tags ? `${head}\n${tags}` : head;
+    const title = buildEveningGroupTitle(group, opts);
+    if (!title) return "";
+    const body = buildEveningGroupBody(group, opts);
+    return body ? `${title}\n\n${body}` : title;
   }
 
   function buildEveningSlugList(items) {
@@ -290,6 +309,9 @@
     buildEveningText,
     eveningGroups,
     findEveningGroupByKey,
+    buildEveningGroupTitle,
+    buildEveningGroupBody,
+    buildEveningCopyText,
     buildEveningGroupHead,
     buildEveningGroupText,
     buildEveningSlugList,

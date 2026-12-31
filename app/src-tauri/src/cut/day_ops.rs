@@ -59,24 +59,39 @@ pub(super) fn load_day_with_deliver(
     }))
 }
 
-/// verdict 是空字串 = 撤回人工確認（刪掉那個檔）。
+/// verdict 是空字串 = 撤回人工確認；deliver 是 Some("stop") = 停止搬移（保留 verdict，例如「重剪」不影響正確率）。
 pub(super) fn save_review(
     root: &Path,
     day: &str,
     slug: &str,
     verdict: &str,
+    deliver: Option<&str>,
     by: &str,
     at: &str,
 ) -> Result<(), String> {
     if !matches!(verdict, "對" | "重剪" | "") {
         return Err(format!("不認得的確認結果：{verdict}"));
     }
+    if let Some(d) = deliver {
+        if !matches!(d, "" | "stop") {
+            return Err(format!("不認得的搬移控制：{d}"));
+        }
+    }
     if slug.trim().is_empty() {
         return Err("slug 是空的".into());
     }
     let dir = root.join("review").join(day);
     let path = dir.join(format!("{}.json", safe_file_stem(slug)));
-    if verdict.is_empty() {
+    let stop_deliver = match deliver {
+        Some("stop") => true,
+        Some("") => false,
+        Some(_) => unreachable!(),
+        None if verdict == "重剪" => read_json_object(&path)
+            .and_then(|v| v.get("deliver").and_then(|s| s.as_str()).map(|s| s == "stop"))
+            .unwrap_or(false),
+        None => false,
+    };
+    if verdict.is_empty() && !stop_deliver {
         let res = match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -87,7 +102,12 @@ pub(super) fn save_review(
         }
         return res;
     }
-    let body = serde_json::json!({ "slug": slug, "verdict": verdict, "by": by, "at": at });
+    let mut body = serde_json::json!({ "slug": slug, "verdict": verdict, "by": by, "at": at });
+    if stop_deliver {
+        if let Some(o) = body.as_object_mut() {
+            o.insert("deliver".into(), serde_json::Value::String("stop".into()));
+        }
+    }
     let json = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
     crate::atomic_write(&path, &json)?;
     wake_deliver(root);
@@ -120,6 +140,7 @@ pub fn cut_save_review(
     day: String,
     slug: String,
     verdict: String,
+    deliver: Option<String>,
 ) -> Result<(), String> {
     require_main_window(&window)?;
     let by = computer_name();
@@ -129,6 +150,7 @@ pub fn cut_save_review(
         valid_day(&day)?,
         &slug,
         &verdict,
+        deliver.as_deref(),
         &by,
         &at,
     )

@@ -929,6 +929,23 @@ select {
   color: var(--ok);
 }
 .ev-copy-ico { display: block; pointer-events: none; }
+.ev-part {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--subtle);
+  padding: 6px 10px 8px;
+}
+.ev-part + .ev-part { margin-top: 8px; }
+.ev-part-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  user-select: none;
+}
+.ev-part-label { font-size: var(--fs-s); font-weight: 600; color: var(--muted); }
+.ev-pre-title { font-weight: 600; }
 #evStatus { white-space: pre-line; }
 .ev-slugs .ev-pre { font-family: var(--mono); color: var(--muted); font-size: var(--fs-m); }
 @media (max-width: 760px) { .ev-output { grid-template-columns: 1fr; } }
@@ -1213,11 +1230,14 @@ body.cut-mode #cutView { flex: 1 1 auto; min-height: 0; display: flex; flex-dire
 .cut-tag.cut-reviewed { background: var(--info-bg); color: var(--accent); }
 .cut-tag.cut-moving { background: var(--warn-bg); color: var(--warn); font-weight: 600; }
 .cut-tag.cut-deliver-paused { background: var(--subtle); color: var(--muted); font-weight: 600; }
+.cut-tag.cut-deliver-stopped { background: var(--subtle); color: var(--muted); font-weight: 600; }
 .cut-tag.cut-deliver-err { background: var(--danger-bg); color: var(--danger); font-weight: 600; }
 .cut-tag.cut-noclip { background: var(--danger-bg); color: var(--danger); }
 #cutRightBtn.deliver-moving { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); font-weight: 600; }
 #cutRightBtn.deliver-paused { background: var(--subtle); border-color: var(--border); color: var(--muted); font-weight: 600; }
 #cutRightBtn.deliver-err { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); font-weight: 600; }
+#cutDeliverBtn.deliver-stop-btn { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); font-weight: 600; }
+#cutDeliverBtn.deliver-resume-btn { background: var(--info-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }
 .cut-detail {
   min-height: 0;
   overflow-y: auto;

@@ -1,0 +1,378 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>fake outline scroll</title>
+<!-- 守門員 2.1.7 左側「文件分頁」（#outlineList）捲動防跳與錨點維持測試頁：
+     模擬真實小幫手（.main、.outline-panel、#outlineList、.outline-item、.workspace、.ql-editor）：
+       ?auto=1：自動跑完 7 項檢核，結果寫進 #verdict 與 window.__verdict：
+         1. 清空期間重排歸零防護（innerHTML="" 與重建間強制讀 offsetHeight）
+         2. 短暫空標題（.outline-empty）後自動還原 scrollTop
+         3. 上方插入 3 個新標題時維持可視錨點項不往上飄
+         4. 跨日同名標題（index 1 與 index 80 皆為「==== 07 ====」）刪除 index 80 時不誤跳回 index 1
+         5. 非使用者捲動攔截（直接設 scrollTop=0、scrollIntoView、繞過 setter 的原生跳動＋scroll 事件）
+         6. 合法使用者操作（wheel、捲軸 mousedown 拖曳、Home/PageUp）放行且更新基準；點 .outline-item 後程式歸零仍攔截
+         7. 面板收合再展開（.outline-collapsed）後還原 scrollTop
+       ?mode=reload：模擬「待同步」觸發自動重整，重整後延遲 300ms 才渲染大綱，驗證 .workspace 與 #outlineList 皆還原 -->
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100vh; overflow: hidden; font-family: "Microsoft JhengHei", system-ui, sans-serif; }
+  .main { display: grid; grid-template-columns: 220px minmax(0, 1fr) 240px; height: 100vh; overflow: hidden; }
+  .main.outline-collapsed { grid-template-columns: 42px minmax(0, 1fr) 240px; }
+  .outline-panel { display: grid; grid-template-rows: auto minmax(0, 1fr); background: #f7f8fa; min-height: 0; overflow: hidden; padding: 16px 10px; }
+  .outline-header { margin: 0 0 12px; font-size: 16px; font-weight: 900; }
+  .main.outline-collapsed .outline-title,
+  .main.outline-collapsed .outline-list { display: none; }
+  .outline-list { min-height: 0; display: grid; align-content: start; gap: 4px; overflow-y: auto; overscroll-behavior: contain; }
+  .outline-empty { padding: 10px 8px; color: #646973; font-size: 13px; }
+  .outline-item { width: 100%; min-width: 0; height: 34px; min-height: 34px; display: block; border: 1px solid transparent; border-radius: 7px; background: transparent; padding: 6px 8px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+  .outline-item.active { background: #d7e6ff; }
+  .outline-item-label { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: top; white-space: nowrap; }
+  .workspace { overflow-y: auto; height: 100vh; background: #fff; }
+  .doc-page { padding: 20px; }
+  .ql-editor p { margin: 0; line-height: 28px; }
+  #verdict { position: fixed; right: 8px; bottom: 8px; background: rgba(255,255,255,.95); padding: 4px 8px; border: 1px solid #ccc; font-size: 12px; margin: 0; z-index: 999999; }
+</style>
+<main id="mainLayout" class="main">
+  <aside class="outline-panel">
+    <div class="outline-header"><span class="outline-title">文件分頁</span></div>
+    <div id="outlineList" class="outline-list"></div>
+  </aside>
+  <section id="workspace" class="workspace">
+    <div class="doc-page">
+      <div id="editor"><div class="ql-editor" contenteditable="true"></div></div>
+    </div>
+  </section>
+  <aside class="quick-panel">
+    <span id="syncStatusBadgeText">已同步</span>
+  </aside>
+</main>
+<script>
+  const pageParams = new URLSearchParams(location.search);
+  const mode = pageParams.get("mode") || (pageParams.get("auto") ? "auto" : "manual");
+  window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
+  window.cancelAnimationFrame = (id) => clearTimeout(id);
+
+  const loadCount = Number(localStorage.getItem("fakeOutlineLoads") || 0) + 1;
+  if (mode === "reload") {
+    localStorage.setItem("fakeOutlineLoads", String(loadCount));
+    document.title = `loads=${loadCount}`;
+    if (loadCount === 1) {
+      document.getElementById("syncStatusBadgeText").textContent = "待同步 2 筆";
+    }
+  }
+
+  window.__collabGuardTestConfig = {
+    coldBackfill: false,
+    pushEverySeconds: 60,
+    typingOutlineDeferMs: 0,
+    autoReloadAfterStuckSeconds: mode === "reload" ? 2 : 0,
+    reloadCooldownMinutes: 5,
+  };
+
+  // 合成編輯器內容（讓 .workspace 可捲動超過 2000px）
+  const editor = document.querySelector(".ql-editor");
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < 160; i += 1) {
+    const p = document.createElement("p");
+    p.textContent = `合成測試內文 ${String(i).padStart(3, "0")}`;
+    frag.append(p);
+  }
+  editor.append(frag);
+
+  function makeDefaultHeadings(count = 130) {
+    const items = [];
+    for (let i = 0; i < count; i += 1) {
+      if (i === 1 || i === 80) {
+        items.push("==== 07 ====");
+      } else {
+        items.push(`合成測試標題${String(i).padStart(3, "0")}0`);
+      }
+    }
+    return items;
+  }
+
+  let currentHeadings = makeDefaultHeadings(130);
+  let forceMidReflow = false;
+  const outlineList = document.getElementById("outlineList");
+
+  function renderOutline() {
+    outlineList.innerHTML = "";
+    if (forceMidReflow) {
+      void outlineList.offsetHeight;
+    }
+    if (!currentHeadings.length) {
+      const empty = document.createElement("div");
+      empty.className = "outline-empty";
+      empty.textContent = "尚無標題";
+      outlineList.append(empty);
+      return;
+    }
+    currentHeadings.forEach((text, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "outline-item level-1";
+      button.dataset.outlineIndex = String(index);
+      const label = document.createElement("span");
+      label.className = "outline-item-label";
+      label.textContent = text;
+      button.append(label);
+      outlineList.append(button);
+    });
+  }
+
+  if (mode !== "reload" || loadCount === 1) {
+    renderOutline();
+  }
+</script>
+<script src="../collab-guard.user.js"></script>
+<pre id="verdict">judging…</pre>
+<script>
+  (function () {
+    const show = (text) => {
+      document.getElementById("verdict").textContent = text;
+      window.__verdict = text;
+    };
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const rawDesc =
+      Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop") ||
+      Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTop");
+    const rawSet = (el, val) => rawDesc.set.call(el, val);
+    const rawGet = (el) => rawDesc.get.call(el);
+
+    function topVisibleText(list) {
+      const top = rawGet(list);
+      for (const item of list.querySelectorAll(".outline-item")) {
+        if (item.offsetTop + item.offsetHeight > top + 2) {
+          return (item.textContent || "").trim();
+        }
+      }
+      return "";
+    }
+
+    function simulateUserScroll(list, targetTop) {
+      list.dispatchEvent(new Event("wheel", { bubbles: true }));
+      rawSet(list, targetTop);
+      list.dispatchEvent(new Event("scroll"));
+    }
+
+    function scheduleOutline() {
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          renderOutline();
+          resolve();
+        }, 60);
+      });
+    }
+
+    if (mode === "reload") {
+      if (loadCount === 1) {
+        (async () => {
+          await wait(1200);
+          const ws = document.getElementById("workspace");
+          rawSet(ws, 1200);
+          simulateUserScroll(outlineList, 1800);
+          await wait(150);
+          // 等待守門員自動重整（門檻 2 秒）
+          await wait(12000);
+          show("FAIL outline-scroll-reload：12 秒內未觸發自動重整");
+        })().catch((e) => show(`FAIL outline-scroll-reload：例外 ${e}`));
+        return;
+      }
+      (async () => {
+        // 重整後延遲 300ms 才渲染 .outline-item
+        await wait(300);
+        renderOutline();
+        await wait(2200);
+        const wsTop = rawGet(document.getElementById("workspace"));
+        const olTop = rawGet(outlineList);
+        const checks = [
+          [loadCount === 2, `重整剛好 1 次（實際 ${loadCount - 1}）`],
+          [Math.abs(wsTop - 1200) <= 60, `.workspace.scrollTop 還原至約 1200（實際 ${Math.round(wsTop)}）`],
+          [Math.abs(olTop - 1800) <= 60, `#outlineList.scrollTop 還原至約 1800（實際 ${Math.round(olTop)}）`],
+        ];
+        const bad = checks.filter(([ok]) => !ok).map(([, what]) => what);
+        show(bad.length ? `FAIL outline-scroll-reload：${bad.join("、")}` : "PASS outline-scroll-reload");
+      })().catch((e) => show(`FAIL outline-scroll-reload：例外 ${e}`));
+      return;
+    }
+
+    if (mode !== "auto") {
+      show("手動模式：加 ?auto=1 或 ?mode=reload 自動判定");
+      return;
+    }
+
+    const checks = [];
+    (async () => {
+      // 等守門員啟動
+      await wait(1200);
+
+      // 1. 清空期間重排歸零防護
+      currentHeadings = makeDefaultHeadings(130);
+      renderOutline();
+      simulateUserScroll(outlineList, 2000);
+      await wait(800);
+      forceMidReflow = true;
+      await scheduleOutline();
+      await wait(150);
+      forceMidReflow = false;
+      const topAfterReflow = rawGet(outlineList);
+      checks.push([
+        Math.abs(topAfterReflow - 2000) <= 40,
+        `1. 清空期間重排應維持約 2000（實際 ${Math.round(topAfterReflow)}）`,
+      ]);
+
+      // 2. 短暫空標題（.outline-empty）後還原
+      simulateUserScroll(outlineList, 2000);
+      await wait(800);
+      const savedList = currentHeadings.slice();
+      currentHeadings = [];
+      await scheduleOutline();
+      void outlineList.offsetHeight;
+      void rawGet(outlineList);
+      await wait(100);
+      currentHeadings = savedList;
+      await scheduleOutline();
+      await wait(150);
+      const topAfterEmpty = rawGet(outlineList);
+      checks.push([
+        Math.abs(topAfterEmpty - 2000) <= 40,
+        `2. 短暫空標題恢復後應還原約 2000（實際 ${Math.round(topAfterEmpty)}）`,
+      ]);
+
+      // 3. 上方插入 3 個新標題時錨點維持
+      currentHeadings = makeDefaultHeadings(130);
+      renderOutline();
+      const item60Top = outlineList.children[60].offsetTop;
+      simulateUserScroll(outlineList, item60Top);
+      await wait(800);
+      const anchorBefore = topVisibleText(outlineList);
+      const topBeforeInsert = rawGet(outlineList);
+      currentHeadings = ["上方新增標題A", "上方新增標題B", "上方新增標題C", ...currentHeadings];
+      await scheduleOutline();
+      await wait(150);
+      const anchorAfter = topVisibleText(outlineList);
+      const topAfterInsert = rawGet(outlineList);
+      checks.push([
+        anchorBefore && anchorAfter === anchorBefore && topAfterInsert > topBeforeInsert + 60,
+        `3. 上方插入 3 筆後頂端可視項應維持「${anchorBefore}」（實際「${anchorAfter}」，scrollTop ${Math.round(topBeforeInsert)}→${Math.round(topAfterInsert)}）`,
+      ]);
+
+      // 4. 跨日同名標題（index 1 與 index 80 皆為 ==== 07 ====）刪除 index 80 不誤跳回 index 1
+      currentHeadings = makeDefaultHeadings(130);
+      renderOutline();
+      const item80Top = outlineList.children[80].offsetTop;
+      simulateUserScroll(outlineList, item80Top);
+      await wait(800);
+      currentHeadings = currentHeadings.slice(0, 80).concat(currentHeadings.slice(81));
+      await scheduleOutline();
+      await wait(150);
+      const topAfterDupDelete = rawGet(outlineList);
+      checks.push([
+        Math.abs(topAfterDupDelete - item80Top) <= 120,
+        `4. 刪除同名 index 80 後應停留在 ${Math.round(item80Top)} 附近（實際 ${Math.round(topAfterDupDelete)}）`,
+      ]);
+
+      // 5. 非使用者捲動攔截
+      currentHeadings = makeDefaultHeadings(130);
+      renderOutline();
+      simulateUserScroll(outlineList, 2000);
+      await wait(800);
+      const blockedBefore = Number(window.__collabGuard?.blockedOutlineScrolls || 0);
+      // 5a. 直接指派 scrollTop = 0
+      outlineList.scrollTop = 0;
+      await wait(80);
+      const top5a = rawGet(outlineList);
+      // 5b. scrollIntoView
+      outlineList.children[2].scrollIntoView();
+      await wait(80);
+      const top5b = rawGet(outlineList);
+      // 5c. 繞過 setter 的原生跳動＋scroll 事件
+      rawSet(outlineList, 0);
+      outlineList.dispatchEvent(new Event("scroll"));
+      await wait(120);
+      const top5c = rawGet(outlineList);
+      const blockedDelta = Number(window.__collabGuard?.blockedOutlineScrolls || 0) - blockedBefore;
+      checks.push([
+        Math.abs(top5a - 2000) <= 40 && Math.abs(top5b - 2000) <= 40 && Math.abs(top5c - 2000) <= 40 && blockedDelta >= 2,
+        `5. 非使用者捲動應攔截還原（5a=${Math.round(top5a)}、5b=${Math.round(top5b)}、5c=${Math.round(top5c)}、blocked+${blockedDelta}）`,
+      ]);
+
+      // 6. 合法使用者捲動放行且點 .outline-item 不誤放行
+      // 6a. wheel 往上捲至 400
+      simulateUserScroll(outlineList, 400);
+      await wait(100);
+      const top6aNow = rawGet(outlineList);
+      await wait(800);
+      await scheduleOutline();
+      await wait(120);
+      const top6aAfter = rawGet(outlineList);
+      checks.push([
+        Math.abs(top6aNow - 400) <= 40 && Math.abs(top6aAfter - 400) <= 40,
+        `6a. wheel 往上捲至 400 應放行且維持（捲後=${Math.round(top6aNow)}、重繪後=${Math.round(top6aAfter)}）`,
+      ]);
+
+      // 6b. mousedown 在 #outlineList 本身（模擬拖捲軸）捲至 900
+      outlineList.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      outlineList.scrollTop = 900;
+      outlineList.dispatchEvent(new Event("scroll"));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      await wait(100);
+      const top6bNow = rawGet(outlineList);
+      await wait(800);
+      await scheduleOutline();
+      await wait(120);
+      const top6bAfter = rawGet(outlineList);
+      checks.push([
+        Math.abs(top6bNow - 900) <= 40 && Math.abs(top6bAfter - 900) <= 40,
+        `6b. 捲軸 mousedown 拖曳至 900 應放行且維持（捲後=${Math.round(top6bNow)}、重繪後=${Math.round(top6bAfter)}）`,
+      ]);
+
+      // 6c. 聚焦後按 Home 鍵捲至 0
+      outlineList.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+      outlineList.scrollTop = 0;
+      outlineList.dispatchEvent(new Event("scroll"));
+      await wait(100);
+      const top6cNow = rawGet(outlineList);
+      await wait(800);
+      await scheduleOutline();
+      await wait(120);
+      const top6cAfter = rawGet(outlineList);
+      checks.push([
+        top6cNow <= 5 && top6cAfter <= 5,
+        `6c. 按 Home 捲至 0 應放行且維持（捲後=${Math.round(top6cNow)}、重繪後=${Math.round(top6cAfter)}）`,
+      ]);
+
+      // 6d. 點擊 .outline-item 子按鈕後程式 scrollTop = 0 仍應攔截
+      simulateUserScroll(outlineList, 1800);
+      await wait(800);
+      const itemBtn = outlineList.children[45];
+      itemBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      itemBtn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      outlineList.scrollTop = 0;
+      await wait(120);
+      const top6d = rawGet(outlineList);
+      checks.push([
+        Math.abs(top6d - 1800) <= 40,
+        `6d. 點擊 .outline-item 後程式歸零仍應攔截（實際 ${Math.round(top6d)}）`,
+      ]);
+
+      // 7. 面板收合再展開（.outline-collapsed）
+      simulateUserScroll(outlineList, 1800);
+      await wait(800);
+      const mainLayout = document.getElementById("mainLayout");
+      mainLayout.classList.add("outline-collapsed");
+      await wait(120);
+      // 模擬瀏覽器收合期間歸零
+      rawSet(outlineList, 0);
+      mainLayout.classList.remove("outline-collapsed");
+      await wait(200);
+      const top7 = rawGet(outlineList);
+      checks.push([
+        Math.abs(top7 - 1800) <= 40,
+        `7. 面板收合再展開應還原約 1800（實際 ${Math.round(top7)}）`,
+      ]);
+
+      const bad = checks.filter(([ok]) => !ok).map(([, what]) => what);
+      show(bad.length ? `FAIL outline-scroll：${bad.join("；")}` : "PASS outline-scroll");
+    })().catch((e) => show(`FAIL outline-scroll：例外 ${e}`));
+  })();
+</script>

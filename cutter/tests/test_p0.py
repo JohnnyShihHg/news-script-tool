@@ -183,6 +183,168 @@ class P0CutterTests(unittest.TestCase):
                         free_of=lambda _p: 100, margin_bytes=1024)
             self.assertFalse((root / "delivered" / "alert.json").exists())
 
+    def test_deliver_stop_human_recut_preserves_owner_and_clears_alert(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 17)
+            folder = deliver.target_folder(upload, day, 18 * 3600)
+            folder.mkdir(parents=True)
+            src = root / "1217" / "1800" / "合成人工停止.mp4"
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"V1_CONTENT")
+
+            slug = "合成人工停止1800"
+            recs = {slug: {"status": "已剪輯", "check": "人工", "output": str(src), "start": 18 * 3600}}
+            # 先交片 V1（人工重剪）建立歸屬指紋
+            self.assertEqual(deliver.run(root, day, recs, {slug: {"verdict": "重剪"}},
+                                         str(upload), lambda _m: None,
+                                         free_of=lambda _p: 100 * 1024 * 1024, margin_bytes=0), 1)
+            dest = folder / "合成人工停止.mp4"
+            self.assertEqual(dest.read_bytes(), b"V1_CONTENT")
+
+            # 更新成 V2 後遭遇滿碟錯誤（ledger 記 error 並保留 owned_dest/owned_dest_stamp）
+            src.write_bytes(b"V2_LONGER_CONTENT")
+            self.assertEqual(deliver.run(root, day, recs, {slug: {"verdict": "重剪"}},
+                                         str(upload), lambda _m: None,
+                                         free_of=lambda _p: 100, margin_bytes=1024), 0)
+            self.assertTrue((root / "delivered" / "alert.json").exists())
+
+            # 使用者停止搬移：vouched() 回空、plan() 略過、alert 清除，且保留 V1 歸屬指紋
+            stopped_rev = {slug: {"verdict": "重剪", "deliver": "stop"}}
+            self.assertEqual(deliver.vouched(recs[slug], stopped_rev[slug]), "")
+            self.assertEqual(deliver.run(root, day, recs, stopped_rev,
+                                         str(upload), lambda _m: None,
+                                         free_of=lambda _p: 100, margin_bytes=1024), 0)
+            self.assertFalse((root / "delivered" / "alert.json").exists())
+            ledger = json.loads((root / "delivered" / "20261217.json").read_text(encoding="utf-8"))
+            self.assertEqual(ledger[slug]["status"], "stopped")
+            self.assertEqual(ledger[slug]["dest"], str(dest))
+            self.assertTrue(ledger[slug].get("dest_stamp"))
+
+            # 清出空間並恢復搬移：能安全覆寫 V1
+            resumed_rev = {slug: {"verdict": "重剪"}}
+            self.assertEqual(deliver.run(root, day, recs, resumed_rev,
+                                         str(upload), lambda _m: None,
+                                         free_of=lambda _p: 100 * 1024 * 1024, margin_bytes=0), 1)
+            self.assertEqual(dest.read_bytes(), b"V2_LONGER_CONTENT")
+
+    def test_deliver_mid_copy_abort_for_human_recut_and_verdict_withdraw(self) -> None:
+        for case_name, check, init_rev, abort_rev in (
+            ("human_stop", "人工", {"verdict": "重剪"}, {"verdict": "重剪", "deliver": "stop"}),
+            ("right_withdraw", "對上", {"verdict": "對"}, None),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "root"
+                upload = Path(td) / "upload"
+                day = date(2026, 12, 17)
+                folder = deliver.target_folder(upload, day, 18 * 3600)
+                folder.mkdir(parents=True)
+                src = root / "1217" / "1800" / f"{case_name}.mp4"
+                src.parent.mkdir(parents=True)
+                src.write_bytes(b"X" * 4096)
+
+                slug = f"{case_name}1800"
+                recs = {slug: {"status": "已剪輯", "check": check, "output": str(src), "start": 18 * 3600}}
+                rev_dir = root / "review" / "20261217"
+                rev_dir.mkdir(parents=True)
+                rev_path = rev_dir / f"{slug}.json"
+                rev_path.write_text(json.dumps({"slug": slug, **init_rev}, ensure_ascii=False), encoding="utf-8")
+
+                calls = 0
+
+                def loader(s: str):
+                    nonlocal calls
+                    calls += 1
+                    # 模擬第 1 個 chunk 讀取前仍有效，之後使用者在 UI 按下停止／撤回
+                    if calls >= 3:
+                        if abort_rev is None:
+                            if rev_path.exists():
+                                rev_path.unlink()
+                        else:
+                            rev_path.write_text(json.dumps({"slug": slug, **abort_rev}, ensure_ascii=False), encoding="utf-8")
+                    return deliver._load_slug_review(root, day, s)
+
+                copied = deliver.run(
+                    root, day, recs, {slug: init_rev}, str(upload), lambda _m: None,
+                    free_of=lambda _p: 100 * 1024 * 1024, margin_bytes=0, chunk_bytes=1024,
+                    review_loader=loader,
+                )
+                self.assertEqual(copied, 0)
+                self.assertEqual(list(folder.iterdir()), [], "中止後不可留下目的檔或 .part 殘檔")
+                self.assertFalse((root / "delivered" / "active.json").exists(), "中止後必清 active.json")
+                self.assertFalse((root / "delivered" / "alert.json").exists(), "使用者主動停止不可記錯誤告警")
+
+    def test_apply_requests_clears_deliver_stop_only_on_success(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            upload = Path(td) / "upload"
+            day = date(2026, 12, 24)
+            now = datetime(2026, 12, 24, 18, 40, 0)
+            folder = deliver.target_folder(upload, day, 18 * 3600 + 10 * 60)
+            folder.mkdir(parents=True)
+            slug = "合成重剪解鎖1800"
+            clip = root / "1224" / "1800" / "合成重剪解鎖.mp4"
+            clip.parent.mkdir(parents=True)
+            clip.write_bytes(b"V1_CLIP")
+
+            rec = auto.Record(
+                slug=slug, written="18:10:00", status=auto.DONE, show="1800",
+                title="合成重剪解鎖", start=65400.0, end=65460.0,
+                start_clock="18:10:00.000", end_clock="18:11:00.000",
+                check="人工", output=str(clip),
+            )
+            auto.save_state(root, day, {slug: rec})
+            rev_dir = root / "review" / "20261224"
+            rev_dir.mkdir(parents=True)
+            rev_path = rev_dir / f"{slug}.json"
+            rev_path.write_text(
+                json.dumps({"slug": slug, "verdict": "重剪", "deliver": "stop"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            cfg = dict(auto.DEFAULTS, output_root=str(root), recording_root=str(Path(td) / "rec"),
+                       bar_png="bar.png", ffmpeg="ffmpeg")
+
+            req_dir = root / "requests" / "20261224"
+            req_dir.mkdir(parents=True)
+            (req_dir / f"{slug}__1.json").write_text(
+                json.dumps({"slug": slug, "start": 65405.0, "end": 65455.0, "at": "18:35:00", "by": "測試員"}),
+                encoding="utf-8",
+            )
+            # 渲染失敗：維持 deliver: "stop"，不得誤搬 V1
+            with (
+                mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 65400.0)]),
+                mock.patch.object(auto, "recording_ready", return_value=True),
+                mock.patch.object(review, "render", side_effect=RuntimeError("boom")),
+            ):
+                self.assertEqual(review.apply_requests(root, cfg, lambda _m: None, now, days_back=1), 0)
+            self.assertEqual(json.loads(rev_path.read_text(encoding="utf-8")).get("deliver"), "stop")
+            self.assertEqual(deliver.run(root, day, auto.load_state(root, day), review.load_reviews(root, day),
+                                         str(upload), lambda _m: None), 0)
+
+            # 渲染成功：自動清掉 deliver: "stop"，保留 verdict: "重剪"，下一輪順利搬移 V2
+            (req_dir / f"{slug}__2.json").write_text(
+                json.dumps({"slug": slug, "start": 65405.0, "end": 65455.0, "at": "18:36:00", "by": "測試員"}),
+                encoding="utf-8",
+            )
+            def ok_render(_segs, _s, _e, _bar, out_path, _ff):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"V2_CLIP")
+
+            with (
+                mock.patch.object(auto, "day_segments", return_value=[Segment(Path("seg.mp4"), 65400.0)]),
+                mock.patch.object(auto, "recording_ready", return_value=True),
+                mock.patch.object(review, "render", side_effect=ok_render),
+                mock.patch.object(review, "frame_check", return_value={"result": "對上"}),
+            ):
+                self.assertEqual(review.apply_requests(root, cfg, lambda _m: None, now, days_back=1), 1)
+            saved_rev = json.loads(rev_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_rev.get("verdict"), "重剪")
+            self.assertNotIn("deliver", saved_rev)
+            self.assertEqual(deliver.run(root, day, auto.load_state(root, day), review.load_reviews(root, day),
+                                         str(upload), lambda _m: None), 1)
+            self.assertEqual((folder / "合成重剪解鎖.mp4").read_bytes(), b"V2_CLIP")
+
     def test_p0_1_apply_requests_render_failure_keeps_old_clip_and_deliver_skips(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "root"

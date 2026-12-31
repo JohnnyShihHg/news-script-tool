@@ -18,6 +18,7 @@
 | 打完字往下捲，畫面自己跳回去 | 攔下程式造成的捲動；你自己捲的、打字時跳到游標的都照常 |
 | 行的「複製」按鈕壓在文字上 | 按鈕縮小讓它塞得進左邊空白；還是塞不下就淡化，滑鼠移上去才變清楚 |
 | 「文件分頁」漢堡按了沒反應 | 補上收合後的欄寬（他的 CSS 把收合跟展開寫成一樣的值） |
+| 左邊「文件分頁」定期往上捲動或重整後歸零 | 獨立鎖住 `#outlineList` 捲動位置與可視錨點（擋非使用者捲動／`scrollIntoView`、重繪與短暫空清單還原、上方新增標題自動補償、重整與收合展開還原；2.1.7） |
 
 ## 為什麼要這支（問題在哪）
 
@@ -84,6 +85,8 @@ Tampermonkey → 新增腳本 → **全選範本**、把 `collab-guard.user.js` 
 | `disableSpellcheck` | true | 關掉拼字檢查的紅色波浪線 |
 | `scrollGuardMs` | 1200 | 使用者停止捲動後，多久內的程式捲動視為「被拉走」 |
 | `scrollGuardMinJumpPx` | 80 | 跳超過這個距離才攔，小幅調整不管 |
+| `guardOutlineScroll` | true | 鎖住左側「文件分頁」`#outlineList` 捲動位置，防止大綱重建、焦點拉動或自動重整造成往上跳動（2.1.7） |
+| `outlineScrollGuardMinJumpPx` | 40 | 左欄非使用者操作跳動超過這個距離才攔截／還原（2.1.7） |
 | `coldStartReloadSeconds` | 20 | 新開分頁超過這麼久還在「正在載入共同文章」就自動重整一次；0 = 關閉 |
 | `autoReloadAfterStuckSeconds` | 0（關閉） | 設成 120 = 卡住兩分鐘且你沒在打字就自動重載 |
 | `reloadCooldownMinutes` | 5 | 兩次自動重載至少間隔這麼久 |

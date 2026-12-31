@@ -1,8 +1,9 @@
 //! 剪輯監看啟動／停止、App 存活心跳、系統通知與 `cutvideo` 串流協定。
 
 use super::media::preview_root;
-use super::{computer_name, cut_config, cut_root, inside_root, now_secs, read_json, read_json_object};
+use super::{computer_name, cut_config, cut_root, inside_root, now_secs, read_json, read_json_object, safe_file_stem, valid_day};
 use crate::{lock_or_recover, require_main_window, AppState};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tauri::Manager;
 
@@ -27,6 +28,93 @@ pub fn start_alive_beat(app: tauri::AppHandle) {
 /// 狀態檔超過此秒數未更新視同監看不在了，須與剪輯程式 `WATCH_FRESH_SECONDS` 一致。
 const WATCH_FRESH_SECONDS: f64 = 60.0;
 
+fn load_slug_review(root: &Path, day: &str, slug: &str) -> Option<serde_json::Value> {
+    let dir = root.join("review").join(day);
+    let direct = dir.join(format!("{}.json", safe_file_stem(slug)));
+    if let Some(v) = read_json_object(&direct) {
+        if v.get("slug").and_then(|s| s.as_str()) == Some(slug) {
+            return Some(v);
+        }
+    }
+    let entries = std::fs::read_dir(&dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(v) = read_json_object(&p) {
+            if v.get("slug").and_then(|s| s.as_str()) == Some(slug) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// 唯讀過濾已停止搬移或已撤回確認的搬移告警，避免與背景 Python `deliver.Worker` 競態寫檔。
+fn filter_active_deliver_alerts(root: &Path, raw: serde_json::Value) -> serde_json::Value {
+    let Some(map) = raw.as_object() else {
+        return serde_json::json!({});
+    };
+    let mut state_cache: HashMap<String, Option<serde_json::Value>> = HashMap::new();
+    let mut filtered = serde_json::Map::new();
+    for (key, item) in map {
+        let (key_day, key_slug) = key.split_once('|').unwrap_or(("", ""));
+        let day = item
+            .get("day")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key_day);
+        let slug = item
+            .get("slug")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key_slug);
+        if !slug.is_empty() && valid_day(day).is_ok() {
+            let rev = load_slug_review(root, day, slug);
+            if rev
+                .as_ref()
+                .and_then(|v| v.get("deliver"))
+                .and_then(|s| s.as_str())
+                == Some("stop")
+            {
+                continue;
+            }
+            let st_opt = state_cache
+                .entry(day.to_string())
+                .or_insert_with(|| read_json_object(&root.join("state").join(format!("{day}.json"))));
+            if let Some(rec) = st_opt
+                .as_ref()
+                .and_then(|st| st.get(slug))
+                .filter(|v| v.is_object())
+            {
+                let status_ok = rec.get("status").and_then(|s| s.as_str()) == Some("已剪輯");
+                let has_output = rec
+                    .get("output")
+                    .and_then(|s| s.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                let has_start = rec
+                    .get("start")
+                    .and_then(|v| v.as_f64())
+                    .map(f64::is_finite)
+                    .unwrap_or(false);
+                let human = rec.get("check").and_then(|s| s.as_str()) == Some("人工");
+                let right = rev
+                    .as_ref()
+                    .and_then(|v| v.get("verdict"))
+                    .and_then(|s| s.as_str())
+                    == Some("對");
+                if !(status_ok && has_output && has_start && (human || right)) {
+                    continue;
+                }
+            }
+        }
+        filtered.insert(key.clone(), item.clone());
+    }
+    serde_json::Value::Object(filtered)
+}
+
 pub(super) fn watch_view(root: &Path, now_secs: f64) -> serde_json::Value {
     let status = read_json(&root.join("watch.json")).unwrap_or(serde_json::Value::Null);
     let beat = status.get("beat").and_then(|b| b.as_f64()).unwrap_or(0.0);
@@ -34,8 +122,9 @@ pub(super) fn watch_view(root: &Path, now_secs: f64) -> serde_json::Value {
     let running = said_running && now_secs - beat < WATCH_FRESH_SECONDS;
     let stopping = running && root.join("watch.stop").exists();
     let delivered_dir = root.join("delivered");
-    let deliver_alerts = read_json_object(&delivered_dir.join("alert.json"))
+    let raw_alerts = read_json_object(&delivered_dir.join("alert.json"))
         .unwrap_or_else(|| serde_json::json!({}));
+    let deliver_alerts = filter_active_deliver_alerts(root, raw_alerts);
     let delivering = read_json_object(&delivered_dir.join("active.json"))
         .unwrap_or(serde_json::Value::Null);
     serde_json::json!({

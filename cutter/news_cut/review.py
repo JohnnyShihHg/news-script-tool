@@ -39,6 +39,21 @@ def load_reviews(root: Path, day: date) -> dict[str, dict]:
     return out
 
 
+def _clear_deliver_stop(root: Path, day: date, slug: str) -> None:
+    """Clear `deliver: 'stop'` after a successful new manual re-cut so the new version can deliver."""
+    folder = root / "review" / f"{day:%Y%m%d}"
+    if not folder.is_dir():
+        return
+    for p in folder.glob("*.json"):
+        o = read_json_dict(p)
+        if o.get("slug") != slug:
+            continue
+        if o.get("deliver") == "stop":
+            o.pop("deliver", None)
+            write_json(p, o)
+        return
+
+
 def _pending(folder: Path) -> list[tuple[Path, dict]]:
     out = []
     for p in sorted(folder.glob("*.json")):
@@ -138,6 +153,7 @@ def apply_requests(root: Path, cfg: dict, log, now: datetime, days_back: int = 3
             cut += 1
             _finish(p, {"ok": True, "output": str(out), "start": rec.start, "end": rec.end, "frames": frames,
                         "frame_check": fc})
+            _clear_deliver_stop(root, day, slug)
             log(f"人工重剪 {slug} {rec.start_clock}-{rec.end_clock} → {out}")
         if changed:
             recs = {k2: Record(**v) for k2, v in state.items()}

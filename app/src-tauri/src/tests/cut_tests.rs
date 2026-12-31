@@ -43,6 +43,7 @@ fn review_round_trips_and_can_be_withdrawn() {
         "20991231",
         "假新聞A",
         "對",
+        None,
         "PC1",
         "2099-12-31T07:00:00",
     )
@@ -52,6 +53,7 @@ fn review_round_trips_and_can_be_withdrawn() {
         "20991231",
         "假:新聞B",
         "重剪",
+        None,
         "PC1",
         "2099-12-31T07:01:00",
     )
@@ -60,11 +62,12 @@ fn review_round_trips_and_can_be_withdrawn() {
     assert!(day["state"].is_null());
     assert_eq!(day["reviews"]["假新聞A"]["verdict"], "對");
     assert_eq!(day["reviews"]["假:新聞B"]["verdict"], "重剪");
-    save_review(&root, "20991231", "假新聞A", "", "PC1", "x").unwrap();
-    save_review(&root, "20991231", "沒確認過", "", "PC1", "x").unwrap();
+    save_review(&root, "20991231", "假新聞A", "", None, "PC1", "x").unwrap();
+    save_review(&root, "20991231", "沒確認過", "", None, "PC1", "x").unwrap();
     let day = load_day(&root, "20991231").unwrap();
     assert!(day["reviews"].get("假新聞A").is_none());
-    assert!(save_review(&root, "20991231", "x", "亂寫", "PC1", "x").is_err());
+    assert!(save_review(&root, "20991231", "x", "亂寫", None, "PC1", "x").is_err());
+    assert!(save_review(&root, "20991231", "x", "對", Some("bad"), "PC1", "x").is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -497,8 +500,70 @@ fn load_day_and_watch_view_expose_delivery_progress_alerts_and_wake_flag() {
     assert_eq!(w["delivering"]["slug"], "合成進行1800");
 
     // 存審查結果應自動觸發 .wake 喚醒旗標
-    save_review(&root, "20261217", "合成喚醒1800", "對", "PC1", "2026-12-17T18:40:00").unwrap();
+    save_review(&root, "20261217", "合成喚醒1800", "對", None, "PC1", "2026-12-17T18:40:00").unwrap();
     assert!(root.join("delivered").join(".wake").is_file());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_review_deliver_stop_preserves_verdict_and_filters_stale_watch_alerts() {
+    let root = temp_root("deliver-stop");
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::create_dir_all(root.join("delivered")).unwrap();
+    std::fs::write(
+        root.join("state").join("20261217.json"),
+        serde_json::json!({
+            "人工停止1800": { "status": "已剪輯", "check": "人工", "output": "E:\\a.mp4", "start": 64800.0 },
+            "撤回對1800": { "status": "已剪輯", "check": "對上", "output": "E:\\b.mp4", "start": 64860.0 },
+            "保留告警1800": { "status": "已剪輯", "check": "人工", "output": "E:\\c.mp4", "start": 64920.0 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("delivered").join("alert.json"),
+        serde_json::json!({
+            "20261217|人工停止1800": { "day": "20261217", "slug": "人工停止1800", "error_kind": "disk_full", "error": "滿碟" },
+            "20261217|撤回對1800": { "day": "20261217", "slug": "撤回對1800", "error_kind": "disk_full", "error": "滿碟" },
+            "20261217|保留告警1800": { "day": "20261217", "slug": "保留告警1800", "error_kind": "disk_full", "error": "滿碟" },
+            "20261216|跨日告警2400": { "day": "20261216", "slug": "跨日告警2400", "error_kind": "io_error", "error": "斷線" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 停止搬移保留「重剪」與寫入 deliver: "stop" + .wake
+    save_review(&root, "20261217", "人工停止1800", "重剪", Some("stop"), "PC1", "2026-12-17T18:40:00").unwrap();
+    assert!(root.join("delivered").join(".wake").is_file());
+    let rev = load_day(&root, "20261217").unwrap()["reviews"]["人工停止1800"].clone();
+    assert_eq!(rev["verdict"], "重剪");
+    assert_eq!(rev["deliver"], "stop");
+
+    // 再次送出「重剪」（deliver: None）仍保留 deliver: "stop"，直到新片重剪成功或按「對」／繼續搬移
+    save_review(&root, "20261217", "人工停止1800", "重剪", None, "PC1", "2026-12-17T18:41:00").unwrap();
+    let rev2 = load_day(&root, "20261217").unwrap()["reviews"]["人工停止1800"].clone();
+    assert_eq!(rev2["deliver"], "stop");
+
+    // 無 verdict 時按停止搬移仍會建立 review 檔；之後恢復搬移則刪檔
+    save_review(&root, "20261217", "無判斷停止1800", "", Some("stop"), "PC1", "2026-12-17T18:41:00").unwrap();
+    assert_eq!(load_day(&root, "20261217").unwrap()["reviews"]["無判斷停止1800"]["deliver"], "stop");
+    save_review(&root, "20261217", "無判斷停止1800", "", Some(""), "PC1", "2026-12-17T18:42:00").unwrap();
+    assert!(load_day(&root, "20261217").unwrap()["reviews"].get("無判斷停止1800").is_none());
+
+    // 即使背景 watch 未啟動，watch_view() 仍立即過濾已停止與已撤回「對」的告警，但保留其他與跨日告警
+    let w = watch_view(&root, 1000.0);
+    let alerts = w["deliver_alerts"].as_object().unwrap();
+    assert!(!alerts.contains_key("20261217|人工停止1800"));
+    assert!(!alerts.contains_key("20261217|撤回對1800"));
+    assert!(alerts.contains_key("20261217|保留告警1800"));
+    assert!(alerts.contains_key("20261216|跨日告警2400"));
+
+    // 按「對」（deliver: None）會清除 deliver: "stop"
+    save_review(&root, "20261217", "人工停止1800", "對", None, "PC1", "2026-12-17T18:43:00").unwrap();
+    let rev3 = load_day(&root, "20261217").unwrap()["reviews"]["人工停止1800"].clone();
+    assert_eq!(rev3["verdict"], "對");
+    assert!(rev3.get("deliver").is_none());
 
     let _ = std::fs::remove_dir_all(&root);
 }

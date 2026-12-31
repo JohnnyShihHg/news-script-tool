@@ -183,6 +183,9 @@
       delivered: S.cutDay.delivered,
       delivering: S.cutDay.delivering,
       watchAlerts: S.cutWatch?.deliver_alerts,
+      state: S.cutDay.state,
+      reviews: S.cutDay.reviews,
+      day: L.cutDayKey(el("cutDate").value),
       nowMs,
     });
     const liveKeys = new Set(alerts.map((a) => a.key));
@@ -414,10 +417,24 @@
     const btn = el("cutRightBtn");
     if (btn) {
       btn.textContent = L.cutRightButtonText(right, deliver);
-      btn.classList.toggle("deliver-moving", right && (deliver.kind === "queued" || deliver.kind === "copying" || deliver.kind === "retrying"));
+      btn.classList.toggle(
+        "deliver-moving",
+        right && (deliver.kind === "queued" || deliver.kind === "copying" || deliver.kind === "retrying" || deliver.kind === "stopping"),
+      );
       btn.classList.toggle("deliver-paused", right && deliver.kind === "paused");
       btn.classList.toggle("deliver-err", right && deliver.alert);
       btn.title = deliver.text || (right ? "撤回「已確認」" : "這則剪得對（記進正確率）");
+    }
+    const dBtn = el("cutDeliverBtn");
+    if (dBtn) {
+      const ctrl = L.cutDeliverControl(deliver);
+      dBtn.classList.toggle("hidden", !ctrl.show);
+      dBtn.textContent = ctrl.text;
+      dBtn.title = ctrl.title;
+      dBtn.disabled = Boolean(ctrl.disabled);
+      dBtn.dataset.action = ctrl.action;
+      dBtn.classList.toggle("deliver-stop-btn", ctrl.kind === "stop" || ctrl.kind === "stopping");
+      dBtn.classList.toggle("deliver-resume-btn", ctrl.kind === "resume");
     }
     const kv = el("cutDeliverKv");
     if (kv) {
@@ -502,6 +519,7 @@
       <div class="cut-actions">
         <button id="cutRightBtn" class="${right ? "" : "primary"}" ${rec.status === "已剪輯" ? "" : "disabled"}
           title="${right ? "撤回「已確認」" : "這則剪得對（記進正確率）"}">${escapeHtml(L.cutRightButtonText(right, cutDeliverFor(S.cutSelected, rec)))}</button>
+        <button id="cutDeliverBtn" class="hidden"></button>
         ${S.cutEdit ? `<button id="cutRecutBtn" title="用時間軸上的起訖重新輸出影片（舊成品搬到 舊版\\）">▶ 重新輸出影片</button>
         <button id="cutUndoBtn" title="起訖回到目前成品的位置">↺ 還原起訖</button>
         <button id="cutWidenBtn" title="時間軸前後各多 30 秒（起點錯很多時用）">↔ 擴大範圍</button>
@@ -520,23 +538,51 @@
         ${kv("長度", secs === null ? "" : `${secs} 秒`)}
         ${kv("2B 帶子", rec.tape_file)}
         ${kv("片尾檢查", rec.check)}
-        ${kv("人工確認", review ? `${review.verdict}（${review.by || "?"} ${String(review.at || "").slice(11, 16)}）` : "")}
+        ${kv("人工確認", review?.verdict ? `${review.verdict}（${review.by || "?"} ${String(review.at || "").slice(11, 16)}）` : "")}
         <div id="cutDeliverKv" class="cut-kv hidden"><small>上傳搬移</small><span id="cutDeliverVal"></span></div>
         ${kv("成品", rec.output)}
       </div>
       ${notes.length ? `<ul class="cut-notes">${notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("")}</ul>` : ""}`;
     el("cutRightBtn").addEventListener("click", () => cutSaveVerdict(S.cutSelected, right ? "" : "對"));
+    el("cutDeliverBtn").addEventListener("click", () => {
+      const action = el("cutDeliverBtn").dataset.action;
+      if (action) cutSetDeliver(S.cutSelected, action);
+    });
     el("cutRevealBtn").addEventListener("click", () => cutReveal(rec.output));
     if (S.cutEdit) App.cutWireTimeline(rec);
     renderCutDeliverUi();
     App.renderCutRequestNote();
   }
 
+  async function cutSetDeliver(slug, action) {
+    const day = L.cutDayKey(el("cutDate").value);
+    const verdict = S.cutDay.reviews[slug]?.verdict || "";
+    const deliver = action === "stop" ? "stop" : "";
+    try {
+      await invoke("cut_save_review", { day, slug, verdict, deliver });
+      logDecision(`[剪輯] ${deliver === "stop" ? "停止搬移" : "繼續搬移"}：${slug}（${day}）`);
+    } catch (err) {
+      el("cutActionNote").textContent = `⚠ 操作失敗：${err}`;
+      logDecision(`[剪輯] ${deliver === "stop" ? "停止搬移" : "繼續搬移"}失敗：${slug}（${day}）${err}`);
+      return;
+    }
+    await loadCutDay();
+  }
+
   async function cutSaveVerdict(slug, verdict) {
     const day = L.cutDayKey(el("cutDate").value);
+    const rec = S.cutDay.state[slug];
+    const deliverKind = cutDeliverFor(slug, rec).kind;
+    const stopHuman =
+      verdict === "" &&
+      rec?.check === "人工" &&
+      ["queued", "copying", "retrying", "stalled", "error", "paused"].includes(deliverKind);
+    const deliver = stopHuman ? "stop" : "";
     try {
-      await invoke("cut_save_review", { day, slug, verdict });
-      logDecision(`[剪輯] ${verdict ? `人工確認「${verdict}」` : "撤回人工確認"}：${slug}（${day}）`);
+      await invoke("cut_save_review", { day, slug, verdict, deliver });
+      logDecision(
+        `[剪輯] ${verdict ? `人工確認「${verdict}」` : stopHuman ? "撤回人工確認並停止搬移" : "撤回人工確認"}：${slug}（${day}）`,
+      );
     } catch (err) {
       el("cutActionNote").textContent = `⚠ 存不進去：${err}`;
       logDecision(`[剪輯] 人工確認存檔失敗：${slug}（${day}）${err}`);

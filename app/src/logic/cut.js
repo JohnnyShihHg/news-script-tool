@@ -33,9 +33,58 @@
   /** 搬移進度超過幾毫秒沒更新就視為卡住（例如網芳掛住或寫爆無回應）。 */
   const CUT_DELIVER_STALL_MS = 25_000;
 
+  function cutDeliverStopped(review) {
+    return review?.deliver === "stop";
+  }
+
+  function cutCanDeliver(rec, review) {
+    return Boolean(
+      rec &&
+        rec.status === "已剪輯" &&
+        rec.output &&
+        Number.isFinite(rec.start) &&
+        (rec.check === "人工" || review?.verdict === "對"),
+    );
+  }
+
+  function cutDeliverControl(deliver) {
+    const kind = deliver?.kind || "none";
+    if (["queued", "copying", "retrying", "stalled", "error", "paused"].includes(kind)) {
+      return {
+        show: true,
+        action: "stop",
+        text: "⏹ 停止搬移",
+        title: "停止將這則影片搬移／重試到上傳資料夾（不影響已確認或重剪紀錄）",
+        disabled: false,
+        kind: "stop",
+      };
+    }
+    if (kind === "stopping") {
+      return {
+        show: true,
+        action: "",
+        text: "⏹ 停止搬移中…",
+        title: "已送出停止搬移要求，正在中止目前傳輸",
+        disabled: true,
+        kind: "stopping",
+      };
+    }
+    if (kind === "stopped") {
+      return {
+        show: true,
+        action: "resume",
+        text: "▶ 繼續搬移",
+        title: "重新排入這則影片搬移到上傳資料夾",
+        disabled: false,
+        kind: "resume",
+      };
+    }
+    return { show: false, action: "", text: "", title: "", disabled: false, kind: "" };
+  }
+
   /**
    * 單則影片目前的搬移（複製到上傳資料夾）狀態。
-   * kind：`"none" | "paused" | "queued" | "copying" | "retrying" | "stalled" | "error" | "done" | "skipped"`。
+   * kind：`"none" | "paused" | "queued" | "copying" | "retrying" | "stopping" | "stopped" | "stalled" | "error" | "done" | "skipped"`。
    */
   function cutDeliverState(slug, rec, review, opts) {
     const o = opts || {};
@@ -54,55 +103,65 @@
       key: "",
       ...extra,
     });
-    const vouched = Boolean(
-      rec &&
-        rec.status === "已剪輯" &&
-        rec.output &&
-        Number.isFinite(rec.start) &&
-        (rec.check === "人工" || review?.verdict === "對"),
-    );
+    const stopped = cutDeliverStopped(review);
+    const eligible = cutCanDeliver(rec, review);
+    const vouched = eligible && !stopped;
     const act = o.delivering;
     const active = act && act.slug === slug && (!day || !act.day || act.day === day) ? act : null;
     if (active) {
       const pct = Number.isFinite(active.percent) ? Math.max(0, Math.min(100, Math.round(active.percent))) : 0;
       const folder = String(active.folder || "");
-      const updatedMs = Number.isFinite(active.updated_at) ? active.updated_at * 1000 : 0;
-      if (updatedMs > 0 && nowMs - updatedMs >= CUT_DELIVER_STALL_MS) {
-        const secs = Math.max(1, Math.round((nowMs - updatedMs) / 1000));
-        return make("stalled", {
+      if (!vouched) {
+        if (o.watchRunning !== false) {
+          return make("stopping", {
+            busy: true,
+            alert: false,
+            percent: pct,
+            folder,
+            tag: "停止搬移中",
+            rightBtn: "⏹ 停止搬移中…",
+            text: "已要求停止搬移，正在中止目前傳輸…",
+          });
+        }
+      } else {
+        const updatedMs = Number.isFinite(active.updated_at) ? active.updated_at * 1000 : 0;
+        if (updatedMs > 0 && nowMs - updatedMs >= CUT_DELIVER_STALL_MS) {
+          const secs = Math.max(1, Math.round((nowMs - updatedMs) / 1000));
+          return make("stalled", {
+            busy: true,
+            alert: true,
+            percent: pct,
+            folder,
+            errorKind: "stalled",
+            tag: "搬移卡住",
+            rightBtn: "⚠ 搬移卡住（重試搬移中）",
+            text: `搬移至 ${folder || "上傳資料夾"} 超過 ${secs} 秒無進度，請檢查對方空間或連線`,
+            key: `${slug}|stalled|${active.started_at || ""}`,
+          });
+        }
+        if (active.retrying) {
+          return make("retrying", {
+            busy: true,
+            percent: pct,
+            folder,
+            tag: pct > 0 ? `重試搬移 ${pct}%` : "重試搬移中",
+            rightBtn: pct > 0 ? `↻ 重試搬移中 ${pct}%` : "↻ 重試搬移中…",
+            text: `正在重試搬移至 ${folder || "上傳資料夾"}（${pct}%）`,
+          });
+        }
+        return make("copying", {
           busy: true,
-          alert: true,
           percent: pct,
           folder,
-          errorKind: "stalled",
-          tag: "搬移卡住",
-          rightBtn: "⚠ 搬移卡住（重試搬移中）",
-          text: `搬移至 ${folder || "上傳資料夾"} 超過 ${secs} 秒無進度，請檢查對方空間或連線`,
-          key: `${slug}|stalled|${active.started_at || ""}`,
+          tag: pct > 0 ? `搬移中 ${pct}%` : "搬移中",
+          rightBtn: pct > 0 ? `🚚 搬移中 ${pct}%` : "🚚 搬移中…",
+          text: `正在搬移至 ${folder || "上傳資料夾"}（${pct}%）`,
         });
       }
-      if (active.retrying) {
-        return make("retrying", {
-          busy: true,
-          percent: pct,
-          folder,
-          tag: pct > 0 ? `重試搬移 ${pct}%` : "重試搬移中",
-          rightBtn: pct > 0 ? `↻ 重試搬移中 ${pct}%` : "↻ 重試搬移中…",
-          text: `正在重試搬移至 ${folder || "上傳資料夾"}（${pct}%）`,
-        });
-      }
-      return make("copying", {
-        busy: true,
-        percent: pct,
-        folder,
-        tag: pct > 0 ? `搬移中 ${pct}%` : "搬移中",
-        rightBtn: pct > 0 ? `🚚 搬移中 ${pct}%` : "🚚 搬移中…",
-        text: `正在搬移至 ${folder || "上傳資料夾"}（${pct}%）`,
-      });
     }
 
     const entry = (o.delivered || {})[slug];
-    if (entry && entry.status === "error") {
+    if (entry && entry.status === "error" && (vouched || (!rec && !stopped))) {
       const errKind = String(entry.error_kind || "io_error");
       const folder = String(entry.folder || "");
       const msg = String(entry.error || "搬移失敗，背景重試中");
@@ -133,6 +192,15 @@
         text: entry.dest ? `已搬移至 ${entry.dest}` : "已搬移至上傳資料夾",
       });
     }
+    if (eligible && stopped && o.deliverEnabled) {
+      return make("stopped", {
+        busy: false,
+        alert: false,
+        tag: "已停止搬移",
+        rightBtn: "",
+        text: "已停止搬移至上傳資料夾（可按「繼續搬移」重新排入）",
+      });
+    }
     if (vouched && o.deliverEnabled) {
       if (o.watchRunning === false) {
         return make("paused", {
@@ -153,11 +221,20 @@
   }
 
   /** 彙整需要跳 Windows 通知／頂部警示條的搬移異常（滿碟、失敗、卡住）。 */
-  function cutDeliverAlerts({ delivered, delivering, watchAlerts, nowMs } = {}) {
+  function cutDeliverAlerts({ delivered, delivering, watchAlerts, state, reviews, day, nowMs } = {}) {
     const now = Number.isFinite(nowMs) ? nowMs : Date.now();
     const bySlug = new Map();
-    const pushAlert = (slug, errorKind, folder, error, key) => {
-      if (!slug || bySlug.has(slug)) return;
+    const isSuppressed = (slug, itemDay) => {
+      if (itemDay && day && itemDay !== day) return false;
+      const rev = reviews?.[slug];
+      if (cutDeliverStopped(rev)) return true;
+      if (state && Object.prototype.hasOwnProperty.call(state, slug)) {
+        return !cutCanDeliver(state[slug], rev);
+      }
+      return false;
+    };
+    const pushAlert = (slug, errorKind, folder, error, key, itemDay = "") => {
+      if (!slug || bySlug.has(slug) || isSuppressed(slug, itemDay)) return;
       const title =
         errorKind === "disk_full"
           ? "⚠ 剪輯搬移失敗：對方資料夾空間不足"
@@ -173,20 +250,29 @@
         const secs = Math.max(1, Math.round((now - updatedMs) / 1000));
         const folder = String(delivering.folder || "");
         const msg = `搬移至 ${folder || "上傳資料夾"} 超過 ${secs} 秒無進度，請檢查對方空間或網路`;
-        pushAlert(delivering.slug, "stalled", folder, msg, `${delivering.slug}|stalled|${delivering.started_at || ""}`);
+        pushAlert(
+          delivering.slug,
+          "stalled",
+          folder,
+          msg,
+          `${delivering.slug}|stalled|${delivering.started_at || ""}`,
+          String(delivering.day || ""),
+        );
       }
     }
     for (const [slug, entry] of Object.entries(delivered || {})) {
       if (!entry || entry.status !== "error") continue;
       const errKind = String(entry.error_kind || "io_error");
       const msg = String(entry.error || "搬移失敗，背景將自動重試");
-      pushAlert(slug, errKind, String(entry.folder || ""), msg, `${slug}|${errKind}|${entry.first_at || msg}`);
+      pushAlert(slug, errKind, String(entry.folder || ""), msg, `${slug}|${errKind}|${entry.first_at || msg}`, day || "");
     }
-    for (const item of Object.values(watchAlerts || {})) {
+    for (const [rawKey, item] of Object.entries(watchAlerts || {})) {
       if (!item || !item.slug) continue;
+      const keyDay = rawKey.includes("|") ? rawKey.slice(0, rawKey.indexOf("|")) : "";
+      const itemDay = String(item.day || keyDay || "");
       const errKind = String(item.error_kind || "io_error");
       const msg = String(item.error || "搬移失敗，背景將自動重試");
-      pushAlert(item.slug, errKind, String(item.folder || ""), msg, `${item.slug}|${errKind}|${item.first_at || msg}`);
+      pushAlert(item.slug, errKind, String(item.folder || ""), msg, `${item.slug}|${errKind}|${item.first_at || msg}`, itemDay);
     }
     return [...bySlug.values()];
   }
@@ -203,10 +289,13 @@
       if (deliver.kind === "error" || deliver.kind === "stalled") {
         return { text: deliver.tag || "搬移失敗", kind: "deliver-err" };
       }
+      if (deliver.kind === "stopped") {
+        return { text: deliver.tag || "已停止搬移", kind: "deliver-stopped" };
+      }
       if (deliver.kind === "paused") {
         return { text: deliver.tag || "待搬移", kind: "deliver-paused" };
       }
-      if (deliver.kind === "copying" || deliver.kind === "retrying" || deliver.kind === "queued") {
+      if (deliver.kind === "copying" || deliver.kind === "retrying" || deliver.kind === "queued" || deliver.kind === "stopping") {
         return { text: deliver.tag || "搬移中", kind: "moving" };
       }
     }
@@ -1040,6 +1129,9 @@
     cutDefaultDay,
     cutShowHour,
     CUT_DELIVER_STALL_MS,
+    cutDeliverStopped,
+    cutCanDeliver,
+    cutDeliverControl,
     cutDeliverState,
     cutDeliverAlerts,
     cutRightButtonText,

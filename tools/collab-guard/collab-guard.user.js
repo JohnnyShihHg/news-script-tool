@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         協作工具守門員
 // @namespace    news-script-tool
-// @version      2.1.6
+// @version      2.1.7
 // @description  擋住協作工具的毛病：新分頁讀不完要手動重整、改動卡在本機沒上傳、重複行螢光閃爍、捲動被拉回去；並提供視覺化房間抽屜與兩步驟搬家功能。
 // @match        https://*.chatgpt.site/*
 // @match        http://*.chatgpt.site/*
@@ -106,6 +106,8 @@
     disableSpellcheck: true,   // 關掉編輯區的拼字檢查紅色波浪線
     scrollGuardMs: 1200,       // 使用者停止捲動後多久內的程式捲動視為「被拉走」
     scrollGuardMinJumpPx: 80,  // 跳超過這個距離才攔
+    guardOutlineScroll: true,  // 鎖住左側「文件分頁」#outlineList 捲動位置，防止大綱重建、焦點拉動或自動重整造成往上跳動（2.1.7）
+    outlineScrollGuardMinJumpPx: 40, // 左欄非使用者操作跳動超過此距離才攔截／還原（2.1.7）
     coldStartReloadSeconds: 20, // 新開分頁超過這麼久還在「正在載入共同文章」就自動重整一次。0 = 關閉
     // 卡在「待同步」（改動沒推上去）超過這麼久、而且 10 秒沒人操作，就自動重整一次。0 = 關閉。
     // 1.5.0 起預設開 60 秒：11/20 App 寫進去的稿別人看不到，要手動重整 App 的協作視窗才推上去。
@@ -204,7 +206,7 @@
   }
 
   const currentRoom = getCurrentRoom();
-  const publicState = { version: "2.1.6", room: currentRoom, allowUnload: allowNextUnload, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0, receiveStalled: false, staleReason: "", staleSince: 0, backfillInFlight: false, backfillStartedAt: 0, canPush: canNudgePush };
+  const publicState = { version: "2.1.7", room: currentRoom, allowUnload: allowNextUnload, coldBackfillDone: !CONFIG.coldBackfill, coldRequestedAt: 0, coldAttempts: 0, coldLastError: "", autoReload: null, syncedAt: 0, pushedAt: 0, receiveStalled: false, staleReason: "", staleSince: 0, backfillInFlight: false, backfillStartedAt: 0, blockedOutlineScrolls: 0, canPush: canNudgePush };
   window.__collabGuard = publicState;
 
   const RELOAD_MARK_KEY = "collabGuardReloadedAt";
@@ -221,6 +223,7 @@
     console.warn("[守門員] 讀不到自動重整紀錄", e);
   }
   const SCROLL_MARK_KEY = "collabGuardScrollTop";
+  const OUTLINE_SCROLL_MARK_KEY = "collabGuardOutlineScrollTop";
 
   // 比對刻意放寬到整個 chatgpt.site：原本綁死 /helper4 這個路徑，只要網址帶了不同的
   // 路徑或子頁就整支不執行，而且在竄改猴裡只會顯示「尚未執行過」，看不出原因。
@@ -269,6 +272,7 @@
     stuckSince: 0,
     lastHighlightAt: 0,
     blockedScrolls: 0,
+    blockedOutlineScrolls: 0,
     allowScrollUntil: 0,
   };
 
@@ -752,6 +756,7 @@
         (cold.seconds !== null ? `<br>開頁讀取 ${cold.seconds} 秒${cold.reloadedBefore ? "（自動重整後）" : ""}` : "") +
         (cacheInfo.summary ? `<br>${cacheInfo.summary}` : "") +
         (state.blockedScrolls ? `<br>已擋下 ${state.blockedScrolls} 次捲動跳動` : "") +
+        (state.blockedOutlineScrolls ? `<br>左欄擋下 ${state.blockedOutlineScrolls} 次跳動` : "") +
         (state.lastError ? `<br><span style="color:#991b1b">${state.lastError}</span>` : "") +
         (receiveStalled ? `<br><span style="color:#991b1b">收不到別人的內容：${stale.reason}</span>` : "") +
         (backfill.lastDoneAt ? `<br>上次背景補讀 ${ago(backfill.lastDoneAt)}（共 ${backfill.count} 次）` : "") +
@@ -775,7 +780,7 @@
       if (Date.now() - lastReload > CONFIG.reloadCooldownMinutes * 60_000) {
         writeReloadMark(RELOAD_MARK_KEY, Date.now());
         try {
-          if (scroller) sessionStorage.setItem(SCROLL_MARK_KEY, String(scroller.scrollTop));
+          saveScrollMarksBeforeReload();
           const report = {
             at: new Date().toISOString(),
             status: pageStatus,
@@ -819,7 +824,7 @@
         if (Date.now() - lastReload <= CONFIG.reloadCooldownMinutes * 60_000) return;
         writeReloadMark(RELOAD_MARK_KEY, Date.now());
         try {
-          if (scroller) sessionStorage.setItem(SCROLL_MARK_KEY, String(scroller.scrollTop));
+          saveScrollMarksBeforeReload();
           const report = {
             at: new Date().toISOString(),
             status: pageStatus,
@@ -1257,11 +1262,7 @@
     }
     logStaleEvent("補讀後還是收不到，自動重整", { reason: stale.reason });
     writeReloadMark(STALE_RELOAD_KEY, Date.now());
-    try {
-      if (scroller) sessionStorage.setItem(SCROLL_MARK_KEY, String(scroller.scrollTop));
-    } catch (e) {
-      /* 存不進去只是重整後回到頁首 */
-    }
+    saveScrollMarksBeforeReload();
     safeReload();
   }
 
@@ -1301,7 +1302,12 @@
   //   - updateSearchMatches：開著搜尋列時每 150ms 全文掃描 quill.getText()
   let lastSnapBlockedLogAt = 0;
   const DEFERRED_TIMEOUT_RULES = {
-    renderOutline: () => ({ deferMs: CONFIG.typingOutlineDeferMs, maxDeferMs: 5000, skipWhenHidden: false }),
+    renderOutline: () => ({
+      deferMs: CONFIG.typingOutlineDeferMs,
+      maxDeferMs: 5000,
+      skipWhenHidden: false,
+      wrapOutlineScroll: CONFIG.guardOutlineScroll,
+    }),
     publishServerSnapshot: () => ({
       deferMs: CONFIG.typingSnapshotDeferMs,
       maxDeferMs: 10000,
@@ -1315,10 +1321,22 @@
     const name = typeof callback === "function" ? callback.name : "";
     if (name && Object.prototype.hasOwnProperty.call(DEFERRED_TIMEOUT_RULES, name)) {
       const rule = DEFERRED_TIMEOUT_RULES[name]();
-      if (rule.deferMs > 0 || rule.blockWhenNotReady) {
+      if (rule.deferMs > 0 || rule.blockWhenNotReady || rule.wrapOutlineScroll) {
         const extraArgs = arguments.length > 2 ? Array.prototype.slice.call(arguments, 2) : [];
         const scheduledAt = Date.now();
         let outerId = 0;
+        const invokeCallback = () => {
+          if (rule.wrapOutlineScroll) {
+            const snap = beforeOutlineRender();
+            try {
+              callback.apply(window, extraArgs);
+            } finally {
+              afterOutlineRender(snap);
+            }
+            return;
+          }
+          callback.apply(window, extraArgs);
+        };
         const runOrDefer = () => {
           // 2.1.5：落後或尚未補讀完成時，絕不讓舊畫面壓成整份快照覆蓋伺服器。
           if (rule.blockWhenNotReady && !canNudgePush()) {
@@ -1332,7 +1350,7 @@
           }
           if (rule.skipWhenHidden && document.hidden) {
             deferredTimers.delete(outerId);
-            callback.apply(window, extraArgs);
+            invokeCallback();
             return;
           }
           const wait = typingWaitMs(rule.deferMs, rule.maxDeferMs, Date.now() - scheduledAt);
@@ -1342,7 +1360,7 @@
             return;
           }
           deferredTimers.delete(outerId);
-          callback.apply(window, extraArgs);
+          invokeCallback();
         };
         outerId = originalSetTimeout.call(window, runOrDefer, delay);
         return outerId;
@@ -1738,6 +1756,404 @@
     });
   }
 
+  // ---- 5b. 文件分頁（#outlineList）捲動防跳與錨點維持（2.1.7）----------------
+  // 小幫手每次 text-change 後 260ms 都會執行 el.outlineList.innerHTML = "" 整欄重建，
+  // 且未保存／還原 scrollTop：清空期間重排、短暫空標題、上方插入新標題、焦點拉動或自動
+  // 重整都會讓左欄定期往上跳或歸零。這裡獨立於 .workspace 維護左欄基準位置與可視錨點，
+  // 只放行真正的使用者操作（滾輪／觸控／拖捲軸／導覽鍵），其餘一律擋下或拉回。
+  const OUTLINE_SCROLL_KEYS = new Set([
+    "ArrowUp",
+    "ArrowDown",
+    "PageUp",
+    "PageDown",
+    "Home",
+    "End",
+    " ",
+    "Spacebar",
+  ]);
+  const outlineScroll = {
+    list: null,
+    observer: null,
+    lastUserAt: 0,
+    pointerDown: false,
+    savedTop: 0,
+    anchor: null,
+    restoring: false,
+    lastRestoreAt: 0,
+    lastRestoreTop: 0,
+    pendingRaf: 0,
+    pendingSnapshot: null,
+    reloadRestoring: false,
+  };
+
+  function rawGetScrollTop(node) {
+    return scrollTopDescriptor && node ? scrollTopDescriptor.get.call(node) : 0;
+  }
+
+  function rawSetScrollTop(node, value) {
+    if (scrollTopDescriptor && node) scrollTopDescriptor.set.call(node, value);
+  }
+
+  function getOutlineList() {
+    return document.getElementById("outlineList") || document.querySelector(".outline-list");
+  }
+
+  function isOutlineUserScrolling(now = Date.now()) {
+    return outlineScroll.pointerDown || (outlineScroll.lastUserAt > 0 && now - outlineScroll.lastUserAt < 700);
+  }
+
+  function recordBlockedOutlineScroll(reason, detail) {
+    state.blockedOutlineScrolls += 1;
+    publicState.blockedOutlineScrolls = state.blockedOutlineScrolls;
+    if (CONFIG.debugScroll) {
+      console.warn(`[守門員] 擋下左欄捲動（${reason}）`, detail || "", new Error("來源").stack);
+    }
+  }
+
+  function captureOutlineAnchor(list, top) {
+    const items = list.querySelectorAll(".outline-item");
+    if (!items.length) return null;
+    let idx = -1;
+    for (let i = 0; i < items.length; i += 1) {
+      if (items[i].offsetTop + items[i].offsetHeight > top + 0.5) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) idx = items.length - 1;
+    const item = items[idx];
+    const textOf = (el) => (el ? (el.textContent || "").trim() : "");
+    return {
+      top,
+      index: idx,
+      total: items.length,
+      text: textOf(item),
+      prevText: idx > 0 ? textOf(items[idx - 1]) : "",
+      nextText: idx + 1 < items.length ? textOf(items[idx + 1]) : "",
+      offsetInItem: top - item.offsetTop,
+    };
+  }
+
+  function resolveOutlineTargetTop(list, savedTop, anchor) {
+    const items = list.querySelectorAll(".outline-item");
+    if (!items.length) return null;
+    const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
+    const clamp = (v) => Math.min(maxTop, Math.max(0, v));
+    if (anchor && anchor.text) {
+      const textOf = (el) => (el ? (el.textContent || "").trim() : "");
+      if (anchor.index >= 0 && anchor.index < items.length) {
+        const same = items[anchor.index];
+        const samePrev = anchor.index > 0 ? textOf(items[anchor.index - 1]) : "";
+        const sameNext = anchor.index + 1 < items.length ? textOf(items[anchor.index + 1]) : "";
+        if (textOf(same) === anchor.text && samePrev === anchor.prevText && sameNext === anchor.nextText) {
+          return clamp(same.offsetTop + anchor.offsetInItem);
+        }
+      }
+      // 僅於鄰近索引 ±20 內尋找同文字項目，避免跨日同名標題（例如兩個 ==== 07 ====）誤跳回前一天。
+      const lo = Math.max(0, anchor.index - 20);
+      const hi = Math.min(items.length - 1, anchor.index + 20);
+      let bestIdx = -1;
+      let bestScore = -Infinity;
+      for (let j = lo; j <= hi; j += 1) {
+        if (textOf(items[j]) !== anchor.text) continue;
+        const prevMatch = anchor.prevText && j > 0 && textOf(items[j - 1]) === anchor.prevText ? 1 : 0;
+        const nextMatch = anchor.nextText && j + 1 < items.length && textOf(items[j + 1]) === anchor.nextText ? 1 : 0;
+        const score = (prevMatch + nextMatch) * 100 - Math.abs(j - anchor.index);
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = j;
+        }
+      }
+      if (bestIdx >= 0) {
+        return clamp(items[bestIdx].offsetTop + anchor.offsetInItem);
+      }
+    }
+    return clamp(savedTop);
+  }
+
+  function applyOutlineRestore(list, targetTop, countAsBlocked, reason, fromTop) {
+    if (!list || !scrollTopDescriptor || !Number.isFinite(targetTop)) return;
+    const cur = rawGetScrollTop(list);
+    if (Math.abs(cur - targetTop) < 1) return;
+    outlineScroll.restoring = true;
+    outlineScroll.lastRestoreAt = Date.now();
+    outlineScroll.lastRestoreTop = targetTop;
+    try {
+      rawSetScrollTop(list, targetTop);
+    } finally {
+      outlineScroll.restoring = false;
+    }
+    if (countAsBlocked) {
+      recordBlockedOutlineScroll(reason, { from: fromTop ?? cur, to: targetTop });
+    }
+  }
+
+  function beforeOutlineRender() {
+    if (!CONFIG.guardOutlineScroll) return null;
+    const list = getOutlineList();
+    if (!list || !scrollTopDescriptor) return null;
+    if (list !== outlineScroll.list) attachOutlineList(list);
+    if (list.clientHeight === 0) {
+      return {
+        list,
+        savedTop: outlineScroll.savedTop,
+        anchor: outlineScroll.anchor,
+        userAtStart: isOutlineUserScrolling(),
+      };
+    }
+    const curTop = rawGetScrollTop(list);
+    const hasItems = list.querySelectorAll(".outline-item").length > 0;
+    const userScrolling = isOutlineUserScrolling();
+    if (hasItems && !outlineScroll.reloadRestoring && (userScrolling || (outlineScroll.savedTop === 0 && curTop > 0))) {
+      outlineScroll.savedTop = curTop;
+      outlineScroll.anchor = captureOutlineAnchor(list, curTop);
+    }
+    const snapTop = hasItems && !outlineScroll.reloadRestoring ? curTop : outlineScroll.savedTop;
+    const snapAnchor =
+      hasItems && !outlineScroll.reloadRestoring
+        ? captureOutlineAnchor(list, curTop)
+        : outlineScroll.anchor;
+    if (hasItems && curTop > 0 && !outlineScroll.reloadRestoring) {
+      outlineScroll.savedTop = curTop;
+      outlineScroll.anchor = snapAnchor;
+    }
+    return {
+      list,
+      savedTop: snapTop,
+      anchor: snapAnchor,
+      userAtStart: userScrolling,
+    };
+  }
+
+  function afterOutlineRender(snap, opts = {}) {
+    if (!CONFIG.guardOutlineScroll || !snap || !snap.list) return;
+    const list = snap.list;
+    if (snap.userAtStart || isOutlineUserScrolling()) {
+      if (list.clientHeight > 0 && list.querySelectorAll(".outline-item").length > 0) {
+        const cur = rawGetScrollTop(list);
+        outlineScroll.savedTop = cur;
+        outlineScroll.anchor = captureOutlineAnchor(list, cur);
+      }
+      return;
+    }
+    if (list.clientHeight === 0) return;
+    if (!list.querySelectorAll(".outline-item").length) return;
+    const want = resolveOutlineTargetTop(list, snap.savedTop, snap.anchor);
+    if (want === null) return;
+    const cur = rawGetScrollTop(list);
+    if (Math.abs(cur - want) >= 1) {
+      applyOutlineRestore(list, want, Boolean(opts.countAsBlocked), opts.reason || "大綱重建", cur);
+    }
+    outlineScroll.savedTop = want;
+    outlineScroll.anchor = captureOutlineAnchor(list, want);
+    if (!opts.skipRaf) {
+      outlineScroll.pendingSnapshot = { list, savedTop: want, anchor: outlineScroll.anchor };
+      if (!outlineScroll.pendingRaf) {
+        outlineScroll.pendingRaf = originalRaf.call(window, () => {
+          outlineScroll.pendingRaf = 0;
+          const pending = outlineScroll.pendingSnapshot;
+          outlineScroll.pendingSnapshot = null;
+          if (!pending || isOutlineUserScrolling()) return;
+          const pList = pending.list;
+          if (!pList.isConnected || pList.clientHeight === 0) return;
+          if (!pList.querySelectorAll(".outline-item").length) return;
+          const pWant = resolveOutlineTargetTop(pList, pending.savedTop, pending.anchor);
+          if (pWant === null) return;
+          const pCur = rawGetScrollTop(pList);
+          if (Math.abs(pCur - pWant) >= 1) {
+            applyOutlineRestore(pList, pWant, false, "大綱重建補驗", pCur);
+          }
+          outlineScroll.savedTop = pWant;
+          outlineScroll.anchor = captureOutlineAnchor(pList, pWant);
+        });
+      }
+    }
+  }
+
+  function restoreOutlineIfCollapsedBack() {
+    if (!CONFIG.guardOutlineScroll) return;
+    const list = outlineScroll.list || getOutlineList();
+    if (!list || list.clientHeight === 0 || outlineScroll.savedTop <= 0) return;
+    if (isOutlineUserScrolling()) return;
+    if (!list.querySelectorAll(".outline-item").length) return;
+    const cur = rawGetScrollTop(list);
+    const want = resolveOutlineTargetTop(list, outlineScroll.savedTop, outlineScroll.anchor);
+    if (want !== null && Math.abs(cur - want) >= 1) {
+      applyOutlineRestore(list, want, false, "面板展開還原", cur);
+      outlineScroll.savedTop = want;
+      outlineScroll.anchor = captureOutlineAnchor(list, want);
+    }
+  }
+
+  function attachOutlineList(list) {
+    if (!CONFIG.guardOutlineScroll || !list || !scrollTopDescriptor) return;
+    if (outlineScroll.list === list && list.__collabGuardOutlinePatched) return;
+    if (outlineScroll.observer) {
+      outlineScroll.observer.disconnect();
+      outlineScroll.observer = null;
+    }
+    outlineScroll.list = list;
+    const initialTop = rawGetScrollTop(list);
+    if (initialTop > 0 && !outlineScroll.reloadRestoring) {
+      outlineScroll.savedTop = initialTop;
+      outlineScroll.anchor = captureOutlineAnchor(list, initialTop);
+    }
+
+    if (!list.__collabGuardOutlinePatched) {
+      list.__collabGuardOutlinePatched = true;
+      Object.defineProperty(list, "scrollTop", {
+        configurable: true,
+        get() {
+          return rawGetScrollTop(this);
+        },
+        set(value) {
+          const from = rawGetScrollTop(this);
+          const to = Number(value) || 0;
+          if (
+            CONFIG.guardOutlineScroll &&
+            !outlineScroll.restoring &&
+            !isOutlineUserScrolling() &&
+            Math.abs(to - from) >= CONFIG.outlineScrollGuardMinJumpPx
+          ) {
+            recordBlockedOutlineScroll("scrollTop 指派", { from, to });
+            return;
+          }
+          rawSetScrollTop(this, value);
+        },
+      });
+
+      const markOutlineUser = () => {
+        outlineScroll.lastUserAt = Date.now();
+      };
+      ["wheel", "touchstart", "touchmove"].forEach((type) =>
+        list.addEventListener(type, markOutlineUser, { passive: true, capture: true }),
+      );
+      const onOutlinePointerDown = (e) => {
+        // 只認直接點在 #outlineList 本身（捲軸軌道／滑塊／上下鈕），排除點擊子項 .outline-item。
+        if (e.target === list) {
+          outlineScroll.pointerDown = true;
+          outlineScroll.lastUserAt = Date.now();
+        }
+      };
+      list.addEventListener("pointerdown", onOutlinePointerDown, { passive: true, capture: true });
+      list.addEventListener("mousedown", onOutlinePointerDown, { passive: true, capture: true });
+      list.addEventListener(
+        "keydown",
+        (e) => {
+          if (OUTLINE_SCROLL_KEYS.has(e.key)) {
+            outlineScroll.lastUserAt = Date.now();
+          }
+        },
+        { capture: true },
+      );
+      list.addEventListener(
+        "scroll",
+        () => {
+          if (!CONFIG.guardOutlineScroll || outlineScroll.restoring) return;
+          const now = Date.now();
+          const curTop = rawGetScrollTop(list);
+          if (now - outlineScroll.lastRestoreAt < 50 && Math.abs(curTop - outlineScroll.lastRestoreTop) < 2) {
+            return;
+          }
+          if (list.clientHeight === 0) return;
+          if (!list.querySelectorAll(".outline-item").length) return;
+          if (isOutlineUserScrolling(now)) {
+            outlineScroll.reloadRestoring = false;
+            outlineScroll.savedTop = curTop;
+            outlineScroll.anchor = captureOutlineAnchor(list, curTop);
+            return;
+          }
+          if (outlineScroll.reloadRestoring) return;
+          if (outlineScroll.savedTop <= 0) {
+            if (curTop > 0) {
+              outlineScroll.savedTop = curTop;
+              outlineScroll.anchor = captureOutlineAnchor(list, curTop);
+            }
+            return;
+          }
+          const want = resolveOutlineTargetTop(list, outlineScroll.savedTop, outlineScroll.anchor);
+          if (want === null) return;
+          const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
+          if (Math.abs(curTop - want) >= CONFIG.outlineScrollGuardMinJumpPx) {
+            applyOutlineRestore(list, want, true, "原生跳動", curTop);
+          } else if (curTop === maxTop && outlineScroll.savedTop > maxTop) {
+            outlineScroll.savedTop = curTop;
+            outlineScroll.anchor = captureOutlineAnchor(list, curTop);
+          }
+        },
+        { passive: true },
+      );
+    }
+
+    const observer = new MutationObserver(() => {
+      if (!CONFIG.guardOutlineScroll || outlineScroll.restoring) return;
+      if (list.clientHeight === 0) return;
+      if (!list.querySelectorAll(".outline-item").length) return;
+      if (isOutlineUserScrolling()) {
+        const cur = rawGetScrollTop(list);
+        outlineScroll.savedTop = cur;
+        outlineScroll.anchor = captureOutlineAnchor(list, cur);
+        return;
+      }
+      if (outlineScroll.savedTop <= 0) return;
+      const want = resolveOutlineTargetTop(list, outlineScroll.savedTop, outlineScroll.anchor);
+      if (want === null) return;
+      const cur = rawGetScrollTop(list);
+      if (Math.abs(cur - want) >= 1) {
+        applyOutlineRestore(list, want, false, "大綱變動還原", cur);
+        outlineScroll.savedTop = want;
+        outlineScroll.anchor = captureOutlineAnchor(list, want);
+      }
+    });
+    observer.observe(list, { childList: true });
+    outlineScroll.observer = observer;
+  }
+
+  function saveScrollMarksBeforeReload() {
+    try {
+      if (scroller) sessionStorage.setItem(SCROLL_MARK_KEY, String(scroller.scrollTop));
+    } catch (e) {
+      /* 存不進去只是重整後回到頁首 */
+    }
+    try {
+      const list = getOutlineList();
+      const cur = list && list.clientHeight > 0 ? rawGetScrollTop(list) : 0;
+      const top = cur > 0 ? cur : outlineScroll.savedTop;
+      if (top > 0) sessionStorage.setItem(OUTLINE_SCROLL_MARK_KEY, String(Math.round(top)));
+      else sessionStorage.removeItem(OUTLINE_SCROLL_MARK_KEY);
+    } catch (e) {
+      /* 存不進去只是重整後左欄回到頁首 */
+    }
+  }
+
+  if (CONFIG.guardOutlineScroll) {
+    const endOutlinePointer = () => {
+      if (outlineScroll.pointerDown) {
+        outlineScroll.pointerDown = false;
+        outlineScroll.lastUserAt = Date.now();
+      }
+    };
+    window.addEventListener("pointerup", endOutlinePointer, { passive: true, capture: true });
+    window.addEventListener("mouseup", endOutlinePointer, { passive: true, capture: true });
+    window.addEventListener("blur", endOutlinePointer);
+    attachOutlineList(getOutlineList());
+    const mainLayout = document.querySelector(".main");
+    if (mainLayout) {
+      new MutationObserver(() => {
+        if (!mainLayout.classList.contains("outline-collapsed")) {
+          restoreOutlineIfCollapsedBack();
+          originalRaf.call(window, restoreOutlineIfCollapsedBack);
+        }
+      }).observe(mainLayout, { attributes: true, attributeFilter: ["class"] });
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        restoreOutlineIfCollapsedBack();
+        originalRaf.call(window, restoreOutlineIfCollapsedBack);
+      }
+    });
+  }
+
   let scroller = findScroller();
   guardScroller(scroller);
   setInterval(() => {
@@ -1746,11 +2162,26 @@
       scroller = next;
       guardScroller(scroller);
     }
+    if (CONFIG.guardOutlineScroll) {
+      const nextOutline = getOutlineList();
+      if (nextOutline && nextOutline !== outlineScroll.list) {
+        attachOutlineList(nextOutline);
+      }
+    }
   }, 5000);
 
   // scrollIntoView 不經過 scrollTop，單獨擋一次：遠端更新後把游標捲回視野就是走這條。
   const originalScrollIntoView = Element.prototype.scrollIntoView;
   Element.prototype.scrollIntoView = function (...args) {
+    if (
+      CONFIG.guardOutlineScroll &&
+      outlineScroll.list &&
+      outlineScroll.list.contains(this) &&
+      !isOutlineUserScrolling()
+    ) {
+      recordBlockedOutlineScroll("scrollIntoView");
+      return;
+    }
     if (
       scroller &&
       scroller.contains(this) &&
@@ -2010,26 +2441,67 @@
   }
 
   function restoreScrollAfterReload() {
-    let saved;
+    let saved = null;
+    let savedOutline = null;
     try {
       saved = sessionStorage.getItem(SCROLL_MARK_KEY);
       sessionStorage.removeItem(SCROLL_MARK_KEY);
     } catch (e) {
-      return;
+      /* 儲存被封鎖時略過主區還原 */
     }
-    if (!saved) return;
-    // 自動重載把你的捲動位置弄丟了，補回去。等文件載完才有高度可捲。
-    let tries = 0;
-    const tick = () => {
-      const target = Number(saved);
-      if (scroller && scroller.scrollHeight > target) {
-        allowProgrammaticScrollBriefly(); // 這次捲動是「還原」，不要被防跳攔下來
-        scroller.scrollTop = target;
-        return;
+    try {
+      savedOutline = sessionStorage.getItem(OUTLINE_SCROLL_MARK_KEY);
+      sessionStorage.removeItem(OUTLINE_SCROLL_MARK_KEY);
+    } catch (e) {
+      /* 儲存被封鎖時略過左欄還原 */
+    }
+    if (saved) {
+      // 自動重載把你的捲動位置弄丟了，補回去。等文件載完才有高度可捲。
+      let tries = 0;
+      const tick = () => {
+        const target = Number(saved);
+        if (scroller && scroller.scrollHeight > target) {
+          allowProgrammaticScrollBriefly(); // 這次捲動是「還原」，不要被防跳攔下來
+          scroller.scrollTop = target;
+          return;
+        }
+        if (++tries < 40) originalSetTimeout.call(window, tick, 250);
+      };
+      tick();
+    }
+    if (CONFIG.guardOutlineScroll && savedOutline) {
+      const target = Number(savedOutline);
+      if (Number.isFinite(target) && target > 0) {
+        outlineScroll.savedTop = target;
+        outlineScroll.anchor = null;
+        outlineScroll.reloadRestoring = true;
+        let tries = 0;
+        const tickOutline = () => {
+          if (isOutlineUserScrolling()) {
+            outlineScroll.reloadRestoring = false;
+            return;
+          }
+          const list = getOutlineList();
+          if (list && list !== outlineScroll.list) attachOutlineList(list);
+          if (list && list.clientHeight > 0 && list.querySelectorAll(".outline-item").length > 0) {
+            const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
+            if (list.scrollHeight > target || maxTop > 0) {
+              const finalTop = Math.min(maxTop, target);
+              applyOutlineRestore(list, finalTop, false, "重整還原", rawGetScrollTop(list));
+              outlineScroll.savedTop = finalTop;
+              outlineScroll.anchor = captureOutlineAnchor(list, finalTop);
+              if (list.scrollHeight > target || ++tries >= 40) {
+                outlineScroll.reloadRestoring = false;
+                return;
+              }
+            }
+          }
+          if (++tries < 40) originalSetTimeout.call(window, tickOutline, 250);
+          else outlineScroll.reloadRestoring = false;
+        };
+        tickOutline();
       }
-      if (++tries < 40) setTimeout(tick, 250);
-    };
-    tick();
+    }
   }
 
   // ---- 8. 重整後恢復「自動載入 TXT」的勾選（1.8.0）-----------------------------

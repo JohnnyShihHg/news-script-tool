@@ -463,6 +463,26 @@
   border-color: #256a3e;
 }
 
+[data-theme="warm-studio"] #cutDeliverBtn.deliver-stop-btn {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+[data-theme="warm-studio"] #cutDeliverBtn.deliver-stop-btn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+[data-theme="warm-studio"] #cutDeliverBtn.deliver-resume-btn {
+  background: var(--info-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+[data-theme="warm-studio"] #cutDeliverBtn.deliver-resume-btn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
 [data-theme="warm-studio"] #cutRecutBtn.primary {
   background: var(--accent);
   border-color: var(--accent);
