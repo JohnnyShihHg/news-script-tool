@@ -350,8 +350,10 @@ class RapidOcrTests(unittest.TestCase):
             ):
                 rep_win = cli_main.check_machine()
             win_item = next(i for i in rep_win["items"] if "文字辨識" in i["name"])
-            self.assertEqual(win_item["name"], "繁中文字辨識（Windows OCR）")
-            self.assertTrue(win_item["ok"])
+            self.assertEqual(win_item["name"], "繁中文字辨識（RapidOCR）")
+            self.assertFalse(win_item["ok"])
+            self.assertFalse(win_item["need"])
+            self.assertIn("Windows OCR", win_item["detail"])
 
     def test_rapidocr_disables_angle_cls_when_supported(self) -> None:
         seen_kwargs: list[dict] = []

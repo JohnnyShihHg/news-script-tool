@@ -20,14 +20,96 @@
 
   let cutFilter = "all";
   let cutShownSig = "";
+  let lastCutListHtml = "";
   let cutTimer = null;
   let cutLoading = false;
   let cutReloadQueued = false;
   const cutDeliverAlertSeen = new Map();
   let cutMsgIsDeliverAlert = false;
   let cutResultsSeen = null;
+  let cutRuntimeInstallPromise = null;
+  let cutRuntimeAutoAttempted = false;
+  let cutRuntimeProgressText = "";
+  const cutRuntimeProgressListeners = new Set();
 
   const cutMsg = (text, kind = "") => setBanner("cutMsg", text, kind);
+
+  function notifyCutRuntimeProgress(text) {
+    cutRuntimeProgressText = text;
+    for (const fn of cutRuntimeProgressListeners) {
+      try {
+        fn(text);
+      } catch (err) {
+        logDecision(`[剪輯] 更新剪輯元件進度失敗：${err}`);
+      }
+    }
+    if (S.viewMode === "cut") renderCutWatch();
+  }
+
+  function isCutRuntimeInstalling() {
+    return Boolean(cutRuntimeInstallPromise);
+  }
+
+  async function installCutRuntimeOnce({ onProgress, logPrefix = "[剪輯]" } = {}) {
+    if (onProgress) {
+      cutRuntimeProgressListeners.add(onProgress);
+      if (cutRuntimeProgressText) onProgress(cutRuntimeProgressText);
+    }
+    if (!cutRuntimeInstallPromise) {
+      notifyCutRuntimeProgress("準備下載剪輯元件…");
+      cutRuntimeInstallPromise = (async () => {
+        const stop = await listen("cut-runtime-progress", (e) => {
+          notifyCutRuntimeProgress(L.cutRuntimeProgressText(e.payload));
+        });
+        try {
+          logDecision(`${logPrefix} 下載剪輯元件`);
+          await invoke("cut_runtime_install");
+          logDecision(`${logPrefix} 剪輯元件下載完成`);
+        } finally {
+          stop();
+          cutRuntimeInstallPromise = null;
+          cutRuntimeProgressText = "";
+          if (S.viewMode === "cut") renderCutWatch();
+        }
+      })();
+    }
+    try {
+      return await cutRuntimeInstallPromise;
+    } finally {
+      if (onProgress) cutRuntimeProgressListeners.delete(onProgress);
+    }
+  }
+
+  async function switchCustomPythonToRuntime() {
+    const cfg = await invoke("get_config");
+    cfg.cut = { ...(cfg.cut || {}), python: "" };
+    await invoke("save_config", { config: cfg });
+    logDecision("[剪輯] 已清空自訂 Python 設定，改用內建剪輯元件");
+    return await invoke("cut_runtime_status");
+  }
+
+  async function ensureCutRuntimeAuto() {
+    if (!S.cutEnabled || cutRuntimeAutoAttempted || cutRuntimeInstallPromise) return;
+    cutRuntimeAutoAttempted = true;
+    try {
+      const rt = await invoke("cut_runtime_status");
+      const step = L.cutRuntimeStep(rt);
+      if (step === "download") {
+        logDecision("[剪輯] 首次啟用剪輯，背景自動下載安裝剪輯元件");
+        await installCutRuntimeOnce({ logPrefix: "[剪輯]" });
+        if (S.viewMode === "cut" && !cutMsgIsDeliverAlert) {
+          cutMsg("✅ 剪輯元件已自動安裝完成");
+        }
+      } else if (step === "custom_no_rapidocr") {
+        logDecision("[剪輯] 偵測到自訂 Python 缺少 RapidOCR，將於啟動時提醒改用內建剪輯元件");
+      }
+    } catch (err) {
+      logDecision(`[剪輯] 背景自動安裝剪輯元件失敗：${err}`);
+      if (S.viewMode === "cut" && !cutMsgIsDeliverAlert) {
+        cutMsg(`⚠ 背景下載剪輯元件失敗：${err}（可按啟動重試，或於設定頁離線安裝）`, "error");
+      }
+    }
+  }
 
   function scheduleCutWatchBgPoll() {
     clearTimeout(S.cutWatchBgTimer);
@@ -48,8 +130,9 @@
       S.cutWatch = null;
       if (S.viewMode === "cut") App.setMode("script");
       App.syncInewsRefreshLoop("已關閉剪輯分頁");
-    } else if (S.viewMode === "cut") {
-      loadCutDay();
+    } else {
+      if (S.viewMode === "cut") loadCutDay();
+      ensureCutRuntimeAuto();
     }
     scheduleCutWatchBgPoll();
   }
@@ -65,6 +148,7 @@
     }
     if (!el("cutDate").value) el("cutDate").value = L.cutDefaultDay(new Date(), S.inewsCfg.broadcast_day_start);
     loadCutDay();
+    ensureCutRuntimeAuto();
   }
 
   function cutWatchRunningForDeliver() {
@@ -153,6 +237,8 @@
     cutReloadQueued = false;
     const day = L.cutDayKey(el("cutDate").value);
     const before = S.cutDay.results;
+    let nextMsg = "";
+    let nextMsgKind = "";
     try {
       const data = await invoke("cut_load_day", { day });
       S.cutDay = {
@@ -166,13 +252,12 @@
         deliverEnabled: Boolean(data.deliver_enabled),
       };
       cutLogNewResults(before, S.cutDay.results);
-      cutMsgIsDeliverAlert = false;
-      cutMsg(data.state ? "" : `${el("cutDate").value} 還沒有自動剪輯的紀錄。`);
+      nextMsg = data.state ? "" : `${el("cutDate").value} 還沒有自動剪輯的紀錄。`;
       el("cutUpdated").textContent = new Date().toTimeString().slice(0, 8);
     } catch (err) {
       S.cutDay = { state: {}, reviews: {}, root: "", pending: [], results: {}, delivered: {}, delivering: null, deliverEnabled: false };
-      cutMsgIsDeliverAlert = false;
-      cutMsg(`⚠ 讀不到自動剪輯資料：${err}（設定 → 剪輯 可以改資料夾）`, "error");
+      nextMsg = `⚠ 讀不到自動剪輯資料：${err}（設定 → 剪輯 可以改資料夾）`;
+      nextMsgKind = "error";
     } finally {
       cutLoading = false;
     }
@@ -183,6 +268,7 @@
     await loadCutWatch();
     renderCut();
     syncCutDeliverAlerts();
+    if (!cutMsgIsDeliverAlert) cutMsg(nextMsg, nextMsgKind);
     cutScheduleReload();
   }
 
@@ -206,7 +292,10 @@
   function renderCutWatch() {
     const v = L.cutWatchView(S.cutWatch, Date.now() < S.cutWatchStartingUntil, App.cutRefreshNote());
     el("cutWatch").className = `cut-watch cut-watch-${v.kind}`;
-    el("cutWatchText").textContent = v.text;
+    el("cutWatchText").textContent =
+      cutRuntimeInstallPromise && !S.cutWatch?.running
+        ? cutRuntimeProgressText || "自動剪輯：背景安裝剪輯元件中…"
+        : v.text;
     const btn = el("cutWatchBtn");
     btn.textContent = v.button;
     btn.disabled = !v.action;
@@ -218,24 +307,28 @@
     const btn = el("cutWatchBtn");
     btn.disabled = true;
     try {
-      const rt = await invoke("cut_runtime_status");
-      const step = L.cutRuntimeStep(rt);
+      let rt = await invoke("cut_runtime_status");
+      let step = L.cutRuntimeStep(rt);
+      if (step === "custom_no_rapidocr") {
+        if (window.confirm(L.cutRuntimeSwitchConfirmText(rt, "cut"))) {
+          rt = await switchCustomPythonToRuntime();
+          step = L.cutRuntimeStep(rt);
+        } else {
+          logDecision("[剪輯] 使用者維持自訂 Python（缺少 RapidOCR，將退回 Windows OCR）");
+        }
+      }
       if (step === "unavailable") {
         cutMsg(L.cutRuntimeUnavailableText(rt), "error");
         return false;
       }
       if (step === "download") {
-        if (!window.confirm(L.cutRuntimeConfirmText(rt, "cut"))) return false;
-        const stop = await listen("cut-runtime-progress", (e) => {
-          el("cutWatchText").textContent = L.cutRuntimeProgressText(e.payload);
+        if (!isCutRuntimeInstalling() && !window.confirm(L.cutRuntimeConfirmText(rt, "cut"))) return false;
+        await installCutRuntimeOnce({
+          onProgress: (txt) => {
+            el("cutWatchText").textContent = txt;
+          },
+          logPrefix: "[剪輯]",
         });
-        try {
-          logDecision("[剪輯] 下載剪輯元件");
-          await invoke("cut_runtime_install");
-          logDecision("[剪輯] 剪輯元件下載完成");
-        } finally {
-          stop();
-        }
       }
       el("cutWatchText").textContent = "自動剪輯：檢查這台能不能跑…";
       const sum = L.cutCheckSummary(await invoke("cut_check"));
@@ -271,12 +364,13 @@
     el("cutStatsLine").title = `人工看過 ${s.seen} 則：對 ${s.right}、重剪 ${s.wrong}`;
     const rows = L.cutRows(S.cutDay.state, S.cutDay.reviews, { filter: cutFilter, showSkipped: el("cutShowSkipped").checked });
     const list = el("cutList");
+    let nextHtml = "";
     if (!rows.length) {
-      list.innerHTML = `<div class="empty-state">${cutFilter === "all" ? "沒有稿。" : "這個篩選沒有稿。"}</div>`;
+      nextHtml = `<div class="empty-state">${cutFilter === "all" ? "沒有稿。" : "這個篩選沒有稿。"}</div>`;
     } else {
       const pendingSlugs = new Set((S.cutDay.pending || []).map((p) => p.slug));
       const nowMs = Date.now();
-      list.innerHTML = rows
+      nextHtml = rows
         .map((r) => {
           if (r.type === "divider") return `<div class="cut-divider">==== ${escapeHtml(r.hour || "？")} ====</div>`;
           const secs = L.cutSeconds(r.rec);
@@ -292,6 +386,12 @@
           </button>`;
         })
         .join("");
+    }
+    if (nextHtml !== lastCutListHtml) {
+      const prevTop = list.scrollTop;
+      list.innerHTML = nextHtml;
+      list.scrollTop = prevTop;
+      lastCutListHtml = nextHtml;
     }
     renderCutDetail();
     renderCutDeliverUi();
@@ -486,6 +586,7 @@
       const row = e.target.closest(".cut-row");
       if (!row || row.dataset.slug === S.cutSelected || !App.cutLeaveOk()) return;
       S.cutSelected = row.dataset.slug;
+      lastCutListHtml = "";
       for (const r of el("cutList").querySelectorAll(".cut-row")) r.classList.toggle("selected", r === row);
       renderCutDetail();
     });
@@ -513,6 +614,9 @@
     loadCutDay,
     loadCutWatch,
     renderCutWatch,
+    installCutRuntimeOnce,
+    isCutRuntimeInstalling,
+    switchCustomPythonToRuntime,
     initCutPage,
   });
 })(window);

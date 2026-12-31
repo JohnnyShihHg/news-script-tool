@@ -2710,6 +2710,55 @@ test("cutRuntimeConfirmText／cutRuntimeStatusView／cutRuntimeUnavailableText�
   assert.equal(vNull.canDownload, false);
 });
 
+test("自訂 Python 缺 RapidOCR：偵測步驟、提示文案與一鍵切換狀態", () => {
+  const customNoOcr = {
+    installed: false,
+    needed: false,
+    custom_python_missing_rapidocr: true,
+    available: true,
+    version: "2",
+    zip_name: "cutter-runtime-2.zip",
+    size_mb: 170,
+    has_old_version: false,
+    dir: "C:\\rt\\2",
+  };
+  const customNoOcrInstalled = { ...customNoOcr, installed: true };
+  const customWithOcr = { ...customNoOcr, custom_python_missing_rapidocr: false };
+
+  assert.equal(L.cutRuntimeStep(customNoOcr), "custom_no_rapidocr");
+  assert.equal(L.cutRuntimeStep(customNoOcrInstalled), "custom_no_rapidocr");
+  assert.equal(L.cutRuntimeStep(customWithOcr), "ready");
+
+  const vMissing = L.cutRuntimeStatusView(customNoOcr);
+  assert.equal(vMissing.kind, "custom_no_rapidocr");
+  assert.equal(vMissing.badgeClass, "pending");
+  assert.equal(vMissing.label, "自訂 Python 缺 RapidOCR");
+  assert.equal(vMissing.suggestSwitch, true);
+  assert.equal(vMissing.canDownload, true);
+  assert.match(vMissing.detail, /rapidocr_onnxruntime/);
+  assert.match(vMissing.detail, /170 MB/);
+
+  const vInstalled = L.cutRuntimeStatusView(customNoOcrInstalled);
+  assert.equal(vInstalled.kind, "custom_no_rapidocr");
+  assert.equal(vInstalled.badgeClass, "pending");
+  assert.equal(vInstalled.suggestSwitch, true);
+  assert.equal(vInstalled.canDownload, false);
+  assert.match(vInstalled.detail, /已備妥內建元件 v2/);
+
+  const cutPrompt = L.cutRuntimeSwitchConfirmText(customNoOcr, "cut");
+  assert.match(cutPrompt, /自動剪輯/);
+  assert.match(cutPrompt, /RapidOCR/);
+  assert.match(cutPrompt, /170 MB/);
+
+  const evPrompt = L.cutRuntimeSwitchConfirmText(customNoOcrInstalled, "evening");
+  assert.match(evPrompt, /晚報剪輯/);
+  assert.match(evPrompt, /已安裝的內建剪輯元件 v2/);
+
+  const setPrompt = L.cutRuntimeSwitchConfirmText(customNoOcrInstalled, "settings");
+  assert.match(setPrompt, /剪輯設定/);
+  assert.match(setPrompt, /清空自訂 Python 設定/);
+});
+
 test("collab health: white window on another PC (12/09) is told apart: no reply / reloading / blank / login / ok", () => {
   const base = { webview: "158.0.4370.61", openedSecs: 20, started: 1, finished: 0 };
   const noLoad = L.collabHealthView({ ...base, probe: null });
@@ -5393,6 +5442,76 @@ test("confirmSynced 同批 peer 確認與 hasReadySyncWindow：同批一則已�
   solo.matchedLine = null;
   assert.deepEqual(L.confirmSynced([solo], sync, { pushedAt: 2_001_000, syncedAt: 2_004_000 }), []);
   assert.equal(sync.synced.has("S:1|v1"), false);
+});
+
+test("720p 防抖動回歸檢查：單列 topbar／cut-transport、隱藏捲軸 overflow-x:hidden、固定影片高度、浮動進度條與 JS 去重更新", () => {
+  if (typeof process === "undefined" || !process.versions?.node) return;
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const read = (rel) => fs.readFileSync(path.join(__dirname, "..", "src", rel), "utf8");
+
+  const styles = read("styles.css");
+  const warm = read("theme-warm-studio.css");
+  const sharedJs = read("app/shared.js");
+  const cutPageJs = read("app/cut-page.js");
+  const collabJs = read("app/collab.js");
+  const inewsAutoJs = read("app/inews-auto.js");
+  const scriptListJs = read("app/script-list.js");
+
+  // 根視窗高度與捲軸穩定鎖定
+  assert.match(styles, /html\s*\{[^}]*height:\s*100%;[^}]*scrollbar-gutter:\s*stable;/s);
+  assert.match(styles, /html:has\(body\.script-mode\),\s*html:has\(body\.cut-mode\)\s*\{[^}]*overflow:\s*hidden;/s);
+  assert.match(styles, /body\.script-mode\s*\{[^}]*height:\s*100%;[^}]*max-height:\s*100%;/s);
+  assert.match(styles, /body\.cut-mode\s*\{[^}]*height:\s*100%;[^}]*max-height:\s*100%;/s);
+
+  // statusbar / toolbar 單列不折行（toolbar 不可加 overflow:hidden 以免裁切下拉選單）
+  assert.match(styles, /\.statusbar\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow:\s*hidden;/s);
+  const toolbarBlock = styles.match(/\.toolbar\s*\{[^}]*\}/s)?.[0] ?? "";
+  assert.match(toolbarBlock, /flex-wrap:\s*nowrap;/);
+  assert.equal(/overflow\s*:/.test(toolbarBlock), false, ".toolbar 不可設 overflow 以免裁切下拉選單");
+  assert.match(styles, /@media\s*\(max-width:\s*1320px\)/);
+  assert.match(styles, /@media\s*\(max-width:\s*1080px\)/);
+
+  // 進度條改 fixed 浮動不推擠版面
+  assert.match(styles, /\.progress-wrap\s*\{[^}]*position:\s*fixed;[^}]*top:\s*var\(--top-h,\s*92px\);/s);
+
+  // 所有隱藏捲軸容器明確加 overflow-x: hidden
+  for (const re of [
+    /body\.script-mode\s+#inewsStatus\s*\{[^}]*overflow-x:\s*hidden;[^}]*scrollbar-width:\s*none;/s,
+    /body\.script-mode\s+#compareStatus\s*\{[^}]*overflow-x:\s*hidden;[^}]*scrollbar-width:\s*none;/s,
+    /body\.script-mode\s+#list\s*\{[^}]*overflow-x:\s*hidden;[^}]*scrollbar-width:\s*none;/s,
+    /body\.script-mode\s+\.editor-panel\s*\{[^}]*overflow-x:\s*hidden;/s,
+    /\.search-modal\s+\.modal-body\s*\{[^}]*overflow-x:\s*hidden;[^}]*scrollbar-width:\s*none;/s,
+    /\.cut-list\s*\{[^}]*overflow-x:\s*hidden;[^}]*scrollbar-width:\s*none;/s,
+    /\.cut-detail\s*\{[^}]*overflow-x:\s*hidden;[^}]*scrollbar-width:\s*none;/s,
+  ]) {
+    assert.match(styles, re);
+  }
+  assert.equal(/body\.script-mode\s+\.editor-panel\s*\{[^}]*scrollbar-width:\s*thin;/s.test(styles), false);
+
+  // 全主題 cut-transport 固定單列高度且不建立橫向捲軸
+  assert.match(styles, /\.cut-transport\s*\{[^}]*height:\s*36px;[^}]*flex-wrap:\s*nowrap;[^}]*overflow:\s*hidden;/s);
+  assert.match(warm, /\[data-theme="warm-studio"\]\s+\.cut-transport\s*\{[^}]*height:\s*34px;[^}]*flex-wrap:\s*nowrap;[^}]*overflow:\s*hidden;/s);
+  assert.equal(/cut-transport::-webkit-scrollbar/.test(warm), false);
+
+  // 影片容器固定明確 height（避免載入前後或切換來源高度跳動）
+  assert.match(styles, /\.cut-video\s*\{[^}]*height:\s*clamp\(160px,[^;]+;\s*max-height:\s*clamp\(160px,/s);
+  assert.match(styles, /\.cut-novideo\s*\{[^}]*height:\s*clamp\(160px,[^;]+;\s*max-height:\s*clamp\(160px,/s);
+  assert.match(warm, /\[data-theme="warm-studio"\]\s+\.cut-novideo\s*\{[^}]*height:\s*clamp\(160px,/s);
+
+  // send-up 動畫改用 transform，不動畫 top 觸發版面重算
+  const sendUpBlock = styles.match(/@keyframes\s+send-up\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(sendUpBlock.includes("transform:"));
+  assert.equal(/\btop\s*:/.test(sendUpBlock), false);
+
+  // JS 防抖動：--top-h 去重、cutMsg 不在 loadCutWatch 前清空、清單重繪去重並保 scrollTop、keepBanner
+  assert.match(sharedJs, /lastTopH/);
+  assert.match(cutPageJs, /await loadCutWatch\(\);\s*renderCut\(\);\s*syncCutDeliverAlerts\(\);\s*if \(!cutMsgIsDeliverAlert\) cutMsg\(nextMsg, nextMsgKind\);/);
+  assert.match(cutPageJs, /lastCutListHtml/);
+  assert.match(collabJs, /keepBanner\s*=\s*false/);
+  assert.match(inewsAutoJs, /keepBanner:\s*true/);
+  assert.match(scriptListJs, /lastListRowsHtml/);
+  assert.match(scriptListJs, /lastEditorHtml/);
 });
 
 

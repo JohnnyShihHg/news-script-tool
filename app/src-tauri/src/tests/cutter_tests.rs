@@ -210,3 +210,10 @@ fn offline_install_command_verifies_sha256_and_preserves_user_file() {
     assert!(!body.contains("extract_runtime_zip("), "離線安裝不可略過驗證直接呼叫 extract_runtime_zip");
     assert!(!body.contains("remove_file("), "離線安裝不可刪除使用者挑的壓縮檔");
 }
+
+#[test]
+fn python_has_rapidocr_returns_false_for_empty_or_missing_exe() {
+    assert!(!python_has_rapidocr(""));
+    assert!(!python_has_rapidocr("   "));
+    assert!(!python_has_rapidocr(r"C:\nonexistent-nst-python-99999\python.exe"));
+}

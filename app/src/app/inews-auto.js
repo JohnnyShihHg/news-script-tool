@@ -584,7 +584,7 @@
   async function runInewsPipeline() {
     const observe = isObserveMode();
     try {
-      await App.compareWithCollabDoc({ silent: false, skipUnknownReview: observe });
+      await App.compareWithCollabDoc({ silent: false, skipUnknownReview: observe, keepBanner: true });
       const res = L.resolveCompareOutcome(S.compareTimeoutStreak, { ok: true, observe });
       S.compareTimeoutStreak = res.streak;
       if (res.logLine) logDecision(res.logLine);

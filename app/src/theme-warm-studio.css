@@ -354,6 +354,7 @@
 [data-theme="warm-studio"] .cut-editor .cut-video,
 [data-theme="warm-studio"] .cut-detail > .cut-video,
 [data-theme="warm-studio"] .cut-novideo {
+  height: clamp(160px, calc(100vh - var(--top-h, 92px) - 415px), 58vh);
   max-height: clamp(160px, calc(100vh - var(--top-h, 92px) - 415px), 58vh);
   object-fit: contain;
 }
@@ -361,14 +362,10 @@
 [data-theme="warm-studio"] .cut-transport {
   gap: 8px;
   padding: 4px 10px;
-  min-height: 32px;
+  height: 34px;
+  min-height: 34px;
   flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-[data-theme="warm-studio"] .cut-transport::-webkit-scrollbar {
-  display: none;
+  overflow: hidden;
 }
 
 [data-theme="warm-studio"] .cut-tc {

@@ -221,9 +221,26 @@ impl Cutter {
     }
 }
 
-/// 剪輯頁用：剪輯元件裝了沒、需不需要。
+/// 檢查自訂 Python 是否裝有 `rapidocr_onnxruntime`。找不到執行檔或沒有套件一律回 `false`。
+pub(super) fn python_has_rapidocr(python: &str) -> bool {
+    let exe = python.trim();
+    if exe.is_empty() {
+        return false;
+    }
+    hidden(exe)
+        .args([
+            "-X",
+            "utf8",
+            "-c",
+            "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('rapidocr_onnxruntime') else 1)",
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// 剪輯頁用：剪輯元件裝了沒、需不需要、自訂 Python 是否缺少 RapidOCR。
 #[tauri::command]
-pub fn cut_runtime_status(
+pub async fn cut_runtime_status(
     window: tauri::Window,
     app: tauri::AppHandle,
     state: tauri::State<'_, super::AppState>,
@@ -231,13 +248,24 @@ pub fn cut_runtime_status(
     super::require_main_window(&window)?;
     let cfg = super::lock_or_recover(&state.config).cut.clone();
     let rt = runtime_dir(&app)?;
+    let installed = runtime_complete(&rt);
+    let needed = wants_runtime_python(&cfg.python);
     let has_old = rt
         .parent()
         .is_some_and(|base| has_old_version_in(base, RUNTIME_VERSION));
+    let custom_python_missing_rapidocr = if needed {
+        false
+    } else {
+        let py = cfg.python.clone();
+        tauri::async_runtime::spawn_blocking(move || !python_has_rapidocr(&py))
+            .await
+            .unwrap_or(false)
+    };
     Ok(serde_json::json!({
-        "installed": runtime_complete(&rt),
+        "installed": installed,
         // 設定指定了自己的 Python（例：這台的桌面版）就不需要元件
-        "needed": wants_runtime_python(&cfg.python),
+        "needed": needed,
+        "custom_python_missing_rapidocr": custom_python_missing_rapidocr,
         "available": !RUNTIME_SHA256.is_empty(),
         "version": RUNTIME_VERSION,
         "zip_name": format!("cutter-runtime-{RUNTIME_VERSION}.zip"),

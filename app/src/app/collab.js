@@ -368,14 +368,16 @@
     }
   }
 
-  async function compareWithCollabDoc({ silent = false, skipUnknownReview = false } = {}) {
+  async function compareWithCollabDoc({ silent = false, skipUnknownReview = false, keepBanner = false } = {}) {
     if (L.isCollabRoomSwitchBlocked(S.collabRoomSwitch)) {
       const msg = L.collabRoomSwitchBlockedMessage(S.collabRoomSwitch);
       renderCollabRoomSwitchAlert();
       App.noteOnce("collab-room-switch-blocked", `[協作] ${msg}`);
       return;
     }
-    setBanner("compareStatus", "比對中…");
+    if (!keepBanner || !el("compareStatus")?.textContent?.trim()) {
+      setBanner("compareStatus", "比對中…");
+    }
     S.hasCompared = false;
 
     const targets = S.items.filter((i) => L.canOutputBucket(i.bucket));

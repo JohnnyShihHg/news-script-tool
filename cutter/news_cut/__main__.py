@@ -59,8 +59,13 @@ def check_machine() -> dict:
             if getattr(ocr, "handles_color", False):
                 add("繁中文字辨識（RapidOCR）", True, "可用")
             else:
-                detail = f"可用（{ocr_logs[0]}）" if ocr_logs else "可用"
-                add("繁中文字辨識（Windows OCR）", True, detail)
+                reason = ocr_logs[0] if ocr_logs else "未安裝 rapidocr_onnxruntime"
+                add(
+                    "繁中文字辨識（RapidOCR）",
+                    False,
+                    f"目前退回 Windows OCR（{reason}），標題辨識率較低；建議清空「設定 → 剪輯 → Python」改用內建剪輯元件",
+                    need=False,
+                )
     except Exception as e:  # noqa: BLE001 — shown to the user as is
         add("繁中文字辨識（Windows OCR）", False,
             f"{e}；請在 Windows 設定 → 時間與語言 → 語言 加入「中文（台灣）」並勾選光學字元辨識")

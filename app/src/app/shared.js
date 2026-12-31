@@ -271,8 +271,13 @@
       }
     });
 
+    let lastTopH = 0;
     new ResizeObserver(([entry]) => {
-      document.documentElement.style.setProperty("--top-h", `${Math.ceil(entry.target.getBoundingClientRect().height)}px`);
+      const h = Math.round(entry.target.getBoundingClientRect().height);
+      if (h > 0 && h !== lastTopH) {
+        lastTopH = h;
+        document.documentElement.style.setProperty("--top-h", `${h}px`);
+      }
     }).observe(document.querySelector(".topbar"));
 
     document.querySelectorAll("details.more").forEach((menu) => {

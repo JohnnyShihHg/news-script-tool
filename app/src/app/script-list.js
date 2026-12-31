@@ -21,6 +21,9 @@
   } = App;
 
   let selectedId = null;
+  let lastSelectedId = null;
+  let lastListRowsHtml = "";
+  let lastEditorHtml = "";
   let selectedByUser = false;
   let visibleOrder = [];
   let glideFor = null;
@@ -69,6 +72,9 @@
     S.inewsVersions = new Map();
     App.hideInewsConfirm();
     S.hasCompared = false;
+    lastListRowsHtml = "";
+    lastEditorHtml = "";
+    lastSelectedId = null;
     el("listRows").innerHTML = "";
     el("editor").innerHTML = `<div class="editor-empty">還沒有稿件。</div>`;
     placeGlide();
@@ -364,17 +370,36 @@
     visibleOrder = rows.filter((r) => r.item).map((r) => r.item.id);
     if (!visibleOrder.includes(selectedId)) selectedByUser = false;
     if (!selectedByUser) selectedId = L.defaultSelection(rows.filter((r) => r.item).map((r) => r.item));
-    el("listRows").innerHTML = rows
+    const nextRowsHtml = rows
       .map((r) => (r.divider
         ? `<div class="rundown-divider"><span class="mono">==== ${escapeHtml(r.divider.slice(0, 2))} ====</span><span>${escapeHtml(r.divider)} 節</span></div>`
         : cardHtml(r.item).row))
       .join("");
-    el("listRows").style.setProperty("--phase", `${-(Date.now() % 1400) / 1000}s`);
-    placeGlide();
+    const listRowsEl = el("listRows");
+    const listEl = el("list");
+    const rowsChanged = nextRowsHtml !== lastListRowsHtml;
+    if (rowsChanged) {
+      const prevListTop = listEl.scrollTop;
+      listRowsEl.innerHTML = nextRowsHtml;
+      listEl.scrollTop = prevListTop;
+      lastListRowsHtml = nextRowsHtml;
+      listRowsEl.style.setProperty("--phase", `${-(Date.now() % 1400) / 1000}s`);
+    }
+    if (rowsChanged || selectedId !== lastSelectedId) {
+      lastSelectedId = selectedId;
+      placeGlide();
+    }
     const sel = S.items.find((i) => i.id === selectedId);
-    el("editor").innerHTML = sel
+    const nextEditorHtml = sel
       ? cardHtml(sel).editor
       : `<div class="editor-empty">${S.items.length ? "點左邊任一則稿，標題、內文、關鍵字會在這裡編輯。也可以用 ↑↓ 換。" : "還沒有稿件。"}</div>`;
+    if (nextEditorHtml !== lastEditorHtml) {
+      const editorEl = el("editor");
+      const prevEditorTop = editorEl.scrollTop;
+      editorEl.innerHTML = nextEditorHtml;
+      editorEl.scrollTop = prevEditorTop;
+      lastEditorHtml = nextEditorHtml;
+    }
 
     updateKeywordButton();
     updateOutputButtons();

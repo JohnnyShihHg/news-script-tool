@@ -890,7 +890,9 @@
   }
 
   function cutRuntimeStep(rt) {
-    if (!rt || !rt.needed || rt.installed) return "ready";
+    if (!rt) return "ready";
+    if (!rt.needed && rt.custom_python_missing_rapidocr) return "custom_no_rapidocr";
+    if (!rt.needed || rt.installed) return "ready";
     return rt.available ? "download" : "unavailable";
   }
 
@@ -919,6 +921,15 @@
       : `這台第一次用自動剪輯，要先下載剪輯元件 ${ver}（Python、ffmpeg、OCR 與語音模型，${sizeText}，${zip}，只要一次；裝在 App 自己的資料夾，不動系統）。現在下載？`;
   }
 
+  function cutRuntimeSwitchConfirmText(rt, mode = "cut") {
+    const { ver, sizeText } = cutRuntimeMeta(rt);
+    const action = rt?.installed
+      ? `改用本機已安裝的內建剪輯元件 ${ver}`
+      : `改用內建剪輯元件 ${ver}（${sizeText}，首次會自動下載一次）`;
+    const prefix = mode === "evening" ? "晚報剪輯" : mode === "settings" ? "剪輯設定" : "自動剪輯";
+    return `${prefix}偵測到目前指定的自訂 Python 缺少 RapidOCR，會退回準確度較低的 Windows OCR。\n\n要清空自訂 Python 設定並${action}嗎？（按「取消」會維持自訂 Python 繼續）`;
+  }
+
   function cutRuntimeUnavailableText(rt) {
     const { ver, zip } = cutRuntimeMeta(rt);
     return `⚠ 這台還沒有剪輯元件 ${ver}，目前版本尚未開放線上元件下載。請到「設定 → 剪輯 → 程式」從本機 ${zip} 離線安裝，或指定 Python 和 ffmpeg。`;
@@ -935,6 +946,20 @@
         detail: "讀不到剪輯元件狀態（預覽模式或後端未就緒）。",
         canDownload: false,
         downloadLabel: "下載／更新剪輯元件",
+        offlineHint,
+      };
+    }
+    if (!rt.needed && rt.custom_python_missing_rapidocr) {
+      return {
+        kind: "custom_no_rapidocr",
+        badgeClass: "pending",
+        label: "自訂 Python 缺 RapidOCR",
+        detail: rt.installed
+          ? `目前「Python」欄位指定的自訂環境缺少 rapidocr_onnxruntime，會退回 Windows OCR；本機已備妥內建元件 ${ver}，建議改用內建剪輯元件。`
+          : `目前「Python」欄位指定的自訂環境缺少 rapidocr_onnxruntime，會退回 Windows OCR；建議改用內建剪輯元件 ${ver}（${sizeText}）。`,
+        canDownload: !rt.installed && Boolean(rt.available),
+        downloadLabel: rt.installed ? "已安裝最新元件" : "下載／更新剪輯元件",
+        suggestSwitch: true,
         offlineHint,
       };
     }
@@ -1087,6 +1112,7 @@
     cutWatchView,
     cutRuntimeStep,
     cutRuntimeConfirmText,
+    cutRuntimeSwitchConfirmText,
     cutRuntimeUnavailableText,
     cutRuntimeStatusView,
     cutCheckSummary,

@@ -297,24 +297,26 @@
     let stopProgress = null;
     try {
       await saveEveningNow();
-      const rt = await invoke("cut_runtime_status");
-      const step = L.cutRuntimeStep(rt);
+      let rt = await invoke("cut_runtime_status");
+      let step = L.cutRuntimeStep(rt);
+      if (step === "custom_no_rapidocr") {
+        if (window.confirm(L.cutRuntimeSwitchConfirmText(rt, "evening"))) {
+          rt = await App.switchCustomPythonToRuntime();
+          step = L.cutRuntimeStep(rt);
+        } else {
+          logDecision("[晚報剪輯] 使用者維持自訂 Python（缺少 RapidOCR，將退回 Windows OCR）");
+        }
+      }
       if (step === "unavailable") {
         evStatus(L.cutRuntimeUnavailableText(rt), true);
         return;
       }
       if (step === "download") {
-        if (!window.confirm(L.cutRuntimeConfirmText(rt, "evening"))) return;
-        const stopDl = await listen("cut-runtime-progress", (e) => {
-          evStatus(L.cutRuntimeProgressText(e.payload));
+        if (!App.isCutRuntimeInstalling?.() && !window.confirm(L.cutRuntimeConfirmText(rt, "evening"))) return;
+        await App.installCutRuntimeOnce({
+          onProgress: (txt) => evStatus(txt),
+          logPrefix: "[晚報剪輯]",
         });
-        try {
-          logDecision("[晚報剪輯] 下載剪輯元件");
-          await invoke("cut_runtime_install");
-          logDecision("[晚報剪輯] 剪輯元件下載完成");
-        } finally {
-          stopDl();
-        }
       }
       if (evCutStopping) {
         evStatus(L.formatEveningCutSummary({ cancelled: true }), false);

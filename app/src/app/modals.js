@@ -523,6 +523,7 @@ ${sec("cut", "剪輯", `
                 <label>剪輯元件狀態：<span id="cutRuntimeStatusBadge" class="badge ${escapeHtml(rtView.badgeClass)}">${escapeHtml(rtView.label)}</span></label>
                 <div id="cutRuntimeStatusDetail" class="muted">${escapeHtml(rtView.detail)}</div>
                 <div class="keywords-row">
+                  <button id="cutUseRuntimeBtn" type="button" class="${rtView.suggestSwitch ? "" : "hidden"}">改用內建剪輯元件</button>
                   <button id="cutDownloadRuntimeBtn" type="button" ${rtView.canDownload ? "" : "disabled"}>${escapeHtml(rtView.downloadLabel)}</button>
                   <button id="cutInstallZipBtn" type="button">從本機 .zip 離線安裝剪輯元件</button>
                 </div>
@@ -785,6 +786,11 @@ ${sec("misc", "提醒、外觀與維護", `
       }
       const detail = el("cutRuntimeStatusDetail");
       if (detail) detail.textContent = view.detail;
+      const useBtn = el("cutUseRuntimeBtn");
+      if (useBtn) {
+        useBtn.classList.toggle("hidden", !view.suggestSwitch);
+        useBtn.disabled = cutRuntimeBusy;
+      }
       const dlBtn = el("cutDownloadRuntimeBtn");
       if (dlBtn) {
         dlBtn.textContent = view.downloadLabel;
@@ -793,30 +799,85 @@ ${sec("misc", "提醒、外觀與維護", `
       const hint = el("cutRuntimeOfflineHint");
       if (hint) hint.textContent = view.offlineHint;
     };
+    const setCutRuntimeBtnsDisabled = (disabled) => {
+      const useBtn = el("cutUseRuntimeBtn");
+      const dlBtn = el("cutDownloadRuntimeBtn");
+      const zipBtn = el("cutInstallZipBtn");
+      if (useBtn) useBtn.disabled = disabled;
+      if (dlBtn) dlBtn.disabled = disabled;
+      if (zipBtn) zipBtn.disabled = disabled;
+    };
+    el("cutUseRuntimeBtn").addEventListener("click", async () => {
+      if (cutRuntimeBusy) return;
+      const rt = await fetchCutRuntimeStatus();
+      applyCutRuntimeView(rt);
+      if (!window.confirm(L.cutRuntimeSwitchConfirmText(rt, "settings"))) return;
+      const out = el("cutRuntimeActionStatus");
+      cutRuntimeBusy = true;
+      setCutRuntimeBtnsDisabled(true);
+      out.textContent = "正在切換為內建剪輯元件…";
+      out.style.color = "var(--muted)";
+      try {
+        const nextRt = await App.switchCustomPythonToRuntime();
+        config.cut.python = "";
+        const pyInput = document.querySelector('[data-cfg="cut.python"]');
+        if (pyInput) pyInput.value = "";
+        if (L.cutRuntimeStep(nextRt) === "unavailable") {
+          const statusEl = el("cutRuntimeActionStatus");
+          if (statusEl) {
+            statusEl.textContent = L.cutRuntimeUnavailableText(nextRt);
+            statusEl.style.color = "var(--danger)";
+          }
+          return;
+        }
+        if (L.cutRuntimeStep(nextRt) === "download") {
+          await App.installCutRuntimeOnce({
+            onProgress: (txt) => {
+              const statusEl = el("cutRuntimeActionStatus");
+              if (statusEl) statusEl.textContent = txt;
+            },
+            logPrefix: "[設定]",
+          });
+        }
+        const statusEl = el("cutRuntimeActionStatus");
+        if (statusEl) {
+          statusEl.textContent = "✅ 已改用內建剪輯元件";
+          statusEl.style.color = "var(--ok)";
+        }
+      } catch (err) {
+        const statusEl = el("cutRuntimeActionStatus");
+        if (statusEl) {
+          statusEl.textContent = `⚠ 切換失敗：${err}`;
+          statusEl.style.color = "var(--danger)";
+        }
+        logDecision(`[設定] 切換內建剪輯元件失敗：${err}`);
+      } finally {
+        cutRuntimeBusy = false;
+        const zipBtnAfter = el("cutInstallZipBtn");
+        if (zipBtnAfter) zipBtnAfter.disabled = false;
+        applyCutRuntimeView(await fetchCutRuntimeStatus());
+      }
+    });
     el("cutDownloadRuntimeBtn").addEventListener("click", async () => {
       if (cutRuntimeBusy) return;
       const rt = await fetchCutRuntimeStatus();
       applyCutRuntimeView(rt);
       const view = L.cutRuntimeStatusView(rt);
       if (!view.canDownload) return;
-      if (!window.confirm(L.cutRuntimeConfirmText(rt, "settings"))) return;
-      const dlBtn = el("cutDownloadRuntimeBtn");
-      const zipBtn = el("cutInstallZipBtn");
+      if (!App.isCutRuntimeInstalling?.() && !window.confirm(L.cutRuntimeConfirmText(rt, "settings"))) return;
       const out = el("cutRuntimeActionStatus");
       cutRuntimeBusy = true;
-      dlBtn.disabled = true;
-      zipBtn.disabled = true;
+      setCutRuntimeBtnsDisabled(true);
       out.textContent = "準備下載剪輯元件…";
       out.style.color = "var(--muted)";
-      let stop = null;
       try {
-        stop = await listen("cut-runtime-progress", (e) => {
-          const statusEl = el("cutRuntimeActionStatus");
-          if (statusEl) statusEl.textContent = L.cutRuntimeProgressText(e.payload);
+        await App.installCutRuntimeOnce({
+          onProgress: (txt) => {
+            const statusEl = el("cutRuntimeActionStatus");
+            if (statusEl) statusEl.textContent = txt;
+          },
+          logPrefix: "[設定]",
         });
-        logDecision("[設定] 下載／更新剪輯元件");
-        await invoke("cut_runtime_install");
-        logDecision("[設定] 剪輯元件下載／更新完成");
         const statusEl = el("cutRuntimeActionStatus");
         if (statusEl) {
           statusEl.textContent = "✅ 剪輯元件安裝完成";
@@ -830,7 +891,6 @@ ${sec("misc", "提醒、外觀與維護", `
         }
         logDecision(`[設定] 下載／更新剪輯元件失敗：${err}`);
       } finally {
-        if (stop) stop();
         cutRuntimeBusy = false;
         const zipBtnAfter = el("cutInstallZipBtn");
         if (zipBtnAfter) zipBtnAfter.disabled = false;
@@ -839,12 +899,9 @@ ${sec("misc", "提醒、外觀與維護", `
     });
     el("cutInstallZipBtn").addEventListener("click", async () => {
       if (cutRuntimeBusy) return;
-      const dlBtn = el("cutDownloadRuntimeBtn");
-      const zipBtn = el("cutInstallZipBtn");
       const out = el("cutRuntimeActionStatus");
       cutRuntimeBusy = true;
-      dlBtn.disabled = true;
-      zipBtn.disabled = true;
+      setCutRuntimeBtnsDisabled(true);
       out.textContent = "解壓安裝中…";
       out.style.color = "var(--muted)";
       try {
